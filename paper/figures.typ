@@ -67,38 +67,38 @@
       "139.6 MB · BI-12L SOUP-50",
       [
         • Syllable-sync `TokenPinyinIndex` (36K)\
-        • Native Metal *SNLM* sparse gather ($M$ rows)\
-        • Exact BPE `logaddexp` + `RouteABeamCache`\
-        • Personal entities + Jianpin + code-switch\
-        • 12L SNLM-anchored Multi-LoRA (4.1 MB)
+        • Sparse *SNLM* row gather ($M << |V|$)\
+        • Exact BPE `logaddexp` + lossless cache\
+        • Dynamic personal spans + code-switch\
+        • Q4/SNLM-anchored Multi-LoRA (4.1 MB)
       ],
       blue-soft,
       blue,
     ),
     text(size: 10pt, weight: "bold", fill: blue)[$arrow.r$],
     arch-box(
-      "3. Shared Heads & <500 MB T2",
+      "3. Shared Heads & QAT T2",
       "Async + 14.5% Gate",
       [
-        • Async `EAGLE-1L` Ghost Tab (8.3 MB 4b)\
-        • Async `SmartPunct` (1.1 MB, $<0.2$ ms)\
-        • Opt. `14B-BI-16L` QAT (481 MB, $tau=2.2$)\
-        • Batched `[5, L]` pass + `{的, 地, 得}` guard\
-        • 5-min idle auto-unload (0 MB idle RAM)
+        • Shared-$h_t$ `EAGLE-1L` continuation (8.3 MB)\
+        • Shared-$h_t$ `SmartPunct` MLP (1.1 MB)\
+        • Optional `14B-BI-16L` QAT (481 MB)\
+        • Margin gate ($Delta s < 2.2$) + `{的, 地, 得}`\
+        • Single batched `[5, L]` Metal pass
       ],
       violet-soft,
       violet,
     ),
     text(size: 10pt, weight: "bold", fill: violet)[$arrow.r$],
     arch-box(
-      "4. UI & Offline Voice",
-      "Swift 6 + MLX ASR",
+      "4. Unified Metal Runtime",
+      "Text + Opt. ASR",
       [
-        • Session anchor + 60 ms freeze\
-        • Opt. `--voice-worker` (0 MB pkg)\
-        • `Qwen3-ASR` `a4e8d4` (527 MB)\
-        • `RTF 0.013` · 120s idle exit\
-        • 0-byte telemetry
+        • Single-actor GPU execution\
+        • Keystroke preemption\
+        • Opt. `Qwen3-ASR` (`a4e8d4`)\
+        • Batched AuT + `async_eval`\
+        • 100% offline execution
       ],
       emerald-soft,
       emerald,
@@ -114,7 +114,7 @@
   )[
     #set par(justify: true, leading: 0.42em)
     #text(size: 6.95pt, fill: ink)[
-      *Compact Offline Bundle & Process-Isolated Voice*: Pruning Tier-1 to 12L `SOUP-50 + SNLM` (139.6 MB) keeps the entire Apple-notarized `v0.19.1` `.pkg` at *155 MB* even with `EAGLE-1L` (8.3 MB), `SmartPunctHead` (1.1 MB), and the pure-Rust `mlx-rs` voice runtime (`+2 MB` binary, 0 MB bundled voice weights). Optional `14B-BI-16L` Tier-2 (481 MB, 5-min idle eviction) and on-demand `Qwen3-ASR-0.6B a4e8d4` (`--voice-worker`, 120s idle exit) reclaim 100% of unified GPU memory when idle.
+      *Unified Mixed-Precision & Representation-Sharing Principle*: Across both 12-layer Tier-1 (`e8_l4`, 139.6 MB) and optional `Qwen3-ASR-0.6B` (`a4e8d4`, 526.9 MB), protecting tied `embed_tokens/lm_head` at 8-bit while quantizing transformer blocks to 4-bit preserves rare-token fidelity. Reusing Tier-1's final hidden state $h_t$ powers `EAGLE-1L` and `SmartPunct` with zero keystroke-path overhead, while margin-gated `14B-BI-16L` QAT escalates only 14.5% of uncertain queries.
     ]
   ]
 ]
@@ -135,7 +135,7 @@
       fill: white,
     )[
       #align(center)[
-        #text(size: 7.5pt, weight: "bold", fill: ink)[(a) End-to-End Top-1 Accuracy Across Generations (%)]
+        #text(size: 7.5pt, weight: "bold", fill: ink)[(a) End-to-End Top-1 Accuracy Across Architectures (%)]
       ]
       #v(4pt)
       #let w = 220pt
@@ -158,13 +158,13 @@
           // Vertical divider: BI-12L SNLM era
           #let x_v17 = 24pt + (5.5 / nsteps) * w
           #place(dx: x_v17, dy: 0pt, line(end: (0pt, h), stroke: (thickness: 0.65pt, paint: teal, dash: "dashed")))
-          #place(dx: x_v17 + 2.5pt, dy: 2.5pt, text(size: 5.5pt, fill: teal, weight: "bold")[v0.17+])
+          #place(dx: x_v17 + 2.5pt, dy: 2.5pt, text(size: 5.5pt, fill: teal, weight: "bold")[SNLM+QAT])
 
           // Axes
           #place(dx: 24pt, dy: 0pt, line(end: (0pt, h), stroke: 0.7pt + ink))
           #place(dx: 24pt, dy: h, line(length: w, stroke: 0.7pt + ink))
 
-          #let labels = ("v0.8\n6L", "v0.12\n8L", "v0.13\n8L-A", "v0.14\n28L", "v0.15.5\n18L", "v0.16\n+4B", "v0.18\n12L", "v0.18\n+16L")
+          #let labels = ("6L\nRerank", "8L\nRerank", "8L\nRoute A", "28L\nDistill", "BI-18L\nCache", "18L\n+4B", "BI-12L\nSNLM", "12L\n+16L")
           #for i in range(0, 8) {
             let x = 24pt + (i / nsteps) * w
             place(dx: x - 13.5pt, dy: h + 3pt, box(width: 27pt, align(center, text(size: 5.3pt, fill: muted)[#labels.at(i)])))
@@ -313,14 +313,14 @@
           #plot-pt(p_16l, 3.9pt, teal)
 
           // Clean non-overlapping labels
-          #place(dx: 24pt + ((83.0 - xmin) / (xmax - xmin)) * w, dy: h - ((95.92 - ymin) / (ymax - ymin)) * h, text(size: 5.6pt, weight: "bold", fill: teal)[v0.18 + 16L (481 MB T2 · 94.55%)])
+          #place(dx: 24pt + ((83.0 - xmin) / (xmax - xmin)) * w, dy: h - ((95.92 - ymin) / (ymax - ymin)) * h, text(size: 5.6pt, weight: "bold", fill: teal)[12L + 16L QAT (481 MB · 94.55%)])
           #place(dx: 24pt + ((111.0 - xmin) / (xmax - xmin)) * w, dy: h - ((95.22 - ymin) / (ymax - ymin)) * h, text(size: 5.3pt, fill: muted)[Ref: 12L + 4B-44K (1.96 GB)])
-          #place(dx: 24pt + ((154.0 - xmin) / (xmax - xmin)) * w, dy: h - ((94.60 - ymin) / (ymax - ymin)) * h, text(size: 5.4pt, weight: "bold", fill: crimson)[v0.16 + 4B (2.27 GB T2)])
-          #place(dx: 24pt + ((161.0 - xmin) / (xmax - xmin)) * w, dy: h - ((93.96 - ymin) / (ymax - ymin)) * h - 1pt, text(size: 5.4pt, fill: blue)[v0.16 + 1.7B (984 MB T2)])
+          #place(dx: 24pt + ((154.0 - xmin) / (xmax - xmin)) * w, dy: h - ((94.60 - ymin) / (ymax - ymin)) * h, text(size: 5.4pt, weight: "bold", fill: crimson)[18L + 4B (2.27 GB T2)])
+          #place(dx: 24pt + ((161.0 - xmin) / (xmax - xmin)) * w, dy: h - ((93.96 - ymin) / (ymax - ymin)) * h - 1pt, text(size: 5.4pt, fill: blue)[18L + 1.7B (984 MB T2)])
           #place(dx: 24pt + ((100.0 - xmin) / (xmax - xmin)) * w, dy: h - ((94.34 - ymin) / (ymax - ymin)) * h, text(size: 4.9pt, weight: "bold", fill: teal)[-36% p50 · 4.7×])
-          #place(dx: 24pt + ((97.5 - xmin) / (xmax - xmin)) * w, dy: h - ((93.72 - ymin) / (ymax - ymin)) * h, text(size: 5.5pt, weight: "bold", fill: emerald)[v0.18 12L Solo (94.06%)])
-          #place(dx: 24pt + ((154.0 - xmin) / (xmax - xmin)) * w, dy: h - ((92.48 - ymin) / (ymax - ymin)) * h, text(size: 5.4pt, fill: ink)[v0.15.5 18L (190 MB)])
-          #place(dx: 24pt + ((172.0 - xmin) / (xmax - xmin)) * w, dy: h - ((90.22 - ymin) / (ymax - ymin)) * h, text(size: 5.4pt, fill: muted)[v0.14 28L (257 MB)])
+          #place(dx: 24pt + ((97.5 - xmin) / (xmax - xmin)) * w, dy: h - ((93.72 - ymin) / (ymax - ymin)) * h, text(size: 5.5pt, weight: "bold", fill: emerald)[BI-12L SNLM Solo (94.06%)])
+          #place(dx: 24pt + ((154.0 - xmin) / (xmax - xmin)) * w, dy: h - ((92.48 - ymin) / (ymax - ymin)) * h, text(size: 5.4pt, fill: ink)[BI-18L (190 MB)])
+          #place(dx: 24pt + ((172.0 - xmin) / (xmax - xmin)) * w, dy: h - ((90.22 - ymin) / (ymax - ymin)) * h, text(size: 5.4pt, fill: muted)[28L Distill (257 MB)])
         ]
       ]
     ],
