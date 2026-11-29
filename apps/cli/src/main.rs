@@ -257,6 +257,14 @@ enum Commands {
         /// Optional path to write detailed failure rows TSV.
         #[arg(long)]
         failures_out: Option<PathBuf>,
+        /// Optional path to write per-query Top-5 candidate JSONL (Route A diagnostics / reranker
+        /// eval).
+        #[arg(long)]
+        dump_cands: Option<PathBuf>,
+        /// Optional TSV of personal/session entities (`pinyin\tsurface[\tboost]`) injected into
+        /// Route A.
+        #[arg(long)]
+        entities: Option<PathBuf>,
         /// Optional JSONL ledger path (`benchmarks/history.jsonl`) to append continuous tracking
         /// scores.
         #[arg(long)]
@@ -678,6 +686,8 @@ fn main() -> Result<()> {
             tier2_alpha,
             tier2_no_dedide_guard,
             failures_out,
+            dump_cands,
+            entities,
             record,
             tag,
             route_a,
@@ -703,6 +713,8 @@ fn main() -> Result<()> {
                 neural.as_deref(),
                 tier2_opt,
                 failures_out.as_deref(),
+                dump_cands.as_deref(),
+                entities.as_deref(),
                 record.as_deref(),
                 &tag,
                 route_a,
@@ -1319,6 +1331,7 @@ fn run_golden_eval(
                     beam_width: 8,
                     extra_stage1_candidates: extra,
                     session_entities: Vec::new(),
+                    dynamic_entities: Vec::new(),
                 };
                 route_a_worker
                     .decode_route_a_with_budget(req, std::time::Duration::from_millis(250))
@@ -1568,6 +1581,8 @@ fn run_large_bench(
     neural_path: Option<&Path>,
     tier2_spec: Option<(&Path, chime_neural::Tier2Config)>,
     failures_out: Option<&Path>,
+    dump_cands_out: Option<&Path>,
+    entities_path: Option<&Path>,
     record_path: Option<&Path>,
     tag: &str,
     route_a: bool,
@@ -1606,8 +1621,39 @@ fn run_large_bench(
     } else {
         LatticeDecoder::new()
     };
-    let user_store = chime_lexicon::UserStore::new();
+    let raw_dyn_entities: Vec<(String, String, f32)> = if let Some(ep) = entities_path {
+        fs::read_to_string(ep)
+            .with_context(|| format!("failed to read entities TSV {}", ep.display()))?
+            .lines()
+            .filter_map(|ln| {
+                let t = ln.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    return None;
+                }
+                let cols: Vec<&str> = t.split('\t').collect();
+                if cols.len() >= 2 {
+                    let boost = cols
+                        .get(2)
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(2.80);
+                    Some((
+                        cols[0].trim().to_string(),
+                        cols[1].trim().to_string(),
+                        boost,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let prepared_dyn_entities: Vec<chime_neural::DynamicEntity> = route_a_slm
+        .as_ref()
+        .map_or_default(|slm| slm.prepare_dynamic_entities(&raw_dyn_entities));
 
+    let user_store = chime_lexicon::UserStore::new();
     let mut cat_order: Vec<String> = Vec::new();
     let mut cat_map: std::collections::HashMap<String, CatStats> = std::collections::HashMap::new();
     let mut all_latencies: Vec<u64> = Vec::new();
@@ -1619,6 +1665,7 @@ fn run_large_bench(
     let mut mrr_sum = 0.0_f64;
     let mut failure_lines =
         String::from("category\tscheme\tleft_ctx\tkeys\texpected\tfound_rank\ttop5_candidates\n");
+    let mut dump_lines: Vec<String> = Vec::new();
 
     let wall_t0 = Instant::now();
     for (line_no, raw_line) in raw_tsv.lines().enumerate() {
@@ -1755,7 +1802,7 @@ fn run_large_bench(
                     }
                 }
             }
-            let ncands = slm.decode_constrained_with_proposals(
+            let ncands = slm.decode_constrained_with_proposals_and_entities(
                 left_ctx,
                 app,
                 keys,
@@ -1765,10 +1812,55 @@ fn run_large_bench(
                 mode,
                 beam_width,
                 &extra_items,
+                &prepared_dyn_entities,
             );
             if incremental && scheme == ShuangpinScheme::Full {
                 let kus = u64::try_from(final_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 keystroke_latencies.push(kus);
+            }
+            if dump_cands_out.is_some() {
+                fn esc(s: &str) -> String {
+                    let mut out = String::with_capacity(s.len() + 2);
+                    out.push('"');
+                    for ch in s.chars() {
+                        match ch {
+                            '"' => out.push_str("\\\""),
+                            '\\' => out.push_str("\\\\"),
+                            '\n' => out.push_str("\\n"),
+                            '\r' => out.push_str("\\r"),
+                            '\t' => out.push_str("\\t"),
+                            c => out.push(c),
+                        }
+                    }
+                    out.push('"');
+                    out
+                }
+                let c_json: Vec<String> = ncands
+                    .iter()
+                    .take(5)
+                    .map(|c| {
+                        format!(
+                            "{{\"text\":{},\"score\":{:.5},\"lm\":{:.5},\"chan\":{:.5},\"exact\":\
+                             {}}}",
+                            esc(&c.text),
+                            c.score,
+                            c.lm_log_prob,
+                            c.channel_cost,
+                            c.is_exact,
+                        )
+                    })
+                    .collect();
+                let exp_json: Vec<String> = expected_alts.iter().map(|e| esc(e)).collect();
+                dump_lines.push(format!(
+                    "{{\"category\":{},\"scheme\":{},\"left_ctx\":{},\"keys\":{},\"expected\":\
+                     [{}],\"cands\":[{}]}}",
+                    esc(category),
+                    esc(cols[1].trim()),
+                    esc(left_ctx),
+                    esc(keys),
+                    exp_json.join(","),
+                    c_json.join(","),
+                ));
             }
             ncands.into_iter().map(|c| c.text).collect()
         } else {
@@ -1847,6 +1939,12 @@ fn run_large_bench(
             fs::create_dir_all(parent)?;
         }
         fs::write(f_path, &failure_lines)?;
+    }
+    if let Some(d_path) = dump_cands_out {
+        if let Some(parent) = d_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(d_path, dump_lines.join("\n") + "\n")?;
     }
 
     writeln!(

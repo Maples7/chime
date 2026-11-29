@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Chime 拼音 — macOS Apple Silicon 端侧神经输入法与 LoRA 卡带中心</title>
-  <meta name="description" content="100% 离线、零遥测的 macOS 15+ Apple Silicon 中文拼音输入法。BI-12L SOUP-50 + SNLM 底座（139.6 MB / 逐键 13.1 ms）+ EAGLE-1L 灰字 Tab 联想 + 智能标点 + 可选 481 MB 14B-BI-16L 盲测 94.36%。" />
+  <meta name="description" content="100% 离线、零遥测的 macOS 14+ Apple Silicon 中文拼音输入法。BI-12L SOUP-50 + SNLM 底座（139.6 MB / 逐键 13.1 ms）+ 动态个人实体直注 + 半简拼 + EAGLE-1L 灰字 Tab + 可选 481 MB 14B-BI-16L 盲测 94.55%。" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
       <a class="brand" href="#">
         <span class="brand-badge">中</span>
         <span class="brand-text">Chime <span class="brand-sub">拼音</span></span>
-        <span class="version-pill">v0.17.2</span>
+        <span class="version-pill">v0.18.0</span>
       </a>
       <nav class="nav-links">
         <a href="#demo" data-i18n="nav.demo">交互演示</a>
@@ -33,14 +33,14 @@
       <div class="container hero-grid">
         <div class="hero-copy">
           <p class="eyebrow" data-i18n="hero.eyebrow">macOS 14+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0</p>
-          <h1 data-i18n="hero.title">139.6 MB 十二层 SNLM + EAGLE 灰字联想，安装包瘦身至 154 MB，盲测冲上 94.36%。</h1>
+          <h1 data-i18n="hero.title">139.6 MB 十二层 SNLM 单模型破 94%，+481 MB Tier-2 盲测冲上 94.55%。</h1>
           <p class="lead" data-i18n="hero.lead">
-            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法（Rust + Swift 6）。<code>v0.17.0</code> 升级至全新 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>，内置零阻塞 <strong>EAGLE-1L 灰字 Tab 续写（8.3 MB）</strong>与<strong>智能标点提示（1.1 MB）</strong>，单模型盲测飙至 <strong>93.76%</strong>；按需挂载 <strong>481 MB <code>14B-BI-16L</code></strong> 可选 Tier-2 后，以 <code>1/4.7</code> 体积追平 <code>2.27 GB 4B</code> 的 <strong>94.36%</strong>（<code>dev_suite 96.26%</code>）。
+            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法（Rust + Swift 6）。<code>v0.18.0</code> 在 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>基础上新增<strong>动态个人实体直注 <code>Route A</code></strong>、<strong>半简拼解码</strong>与<strong>中英混输纠错</strong>，纯单模型盲测首次突破 <strong>94.06%</strong>（<code>code_switch_mixed +5.08%</code>）；挂载 <strong>481 MB <code>14B-BI-16L</code></strong> 可选 Tier-2 后，盲测刷新历史新高 <strong>94.55%</strong>（<code>MRR 0.9560</code>）。
           </p>
           <div class="cta-row">
             <a class="btn btn-primary" id="dl-pkg" href="https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg">
               <span class="btn-main" data-i18n="hero.dlPkg">下载 macOS 安装包 (.pkg)</span>
-              <span class="btn-meta">Chime v0.17.2 · Apple Notarized · 154 MB · macOS 14+ 全兼容</span>
+              <span class="btn-meta">Chime v0.18.0 · Apple Notarized · 154 MB · macOS 14+ 全兼容</span>
             </a>
             <a class="btn btn-secondary" id="dl-zip" href="https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip">
               <span class="btn-main" data-i18n="hero.dlZip">便携版 Chime.app (.zip)</span>
@@ -53,7 +53,7 @@
               <span class="metric-lbl" data-i18n="m.base">BI-12L SNLM 底座 (-26.6%)</span>
             </div>
             <div class="metric">
-              <span class="metric-val">93.76% / 94.36%</span>
+              <span class="metric-val">94.06% / 94.55%</span>
               <span class="metric-lbl" data-i18n="m.holdout">单模型 / +481MB T2 盲测</span>
             </div>
             <div class="metric">
@@ -143,7 +143,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（22,328 条真实用例）</p>
-          <h2 data-i18n="bench.title">端到端首项准确率演进（v0.10.0 → v0.17.0）</h2>
+          <h2 data-i18n="bench.title">端到端首项准确率演进（v0.10.0 → v0.18.0）</h2>
           <p data-i18n="bench.desc">
             覆盖 5 套官方测试集，包含两套严格盲测集（<code>test_holdout</code> 1,010 条 + <code>test_holdout_10k</code> 10,000 条开放域长短句），全程从未查阅单条样本或用于任何训练。
           </p>
@@ -202,19 +202,35 @@
                 <td class="num">147.0 ms</td>
                 <td class="num">84.58% (Hit@5 91.05%)</td>
               </tr>
-              <tr class="highlight">
+              <tr>
                 <td><code>v0.17.0</code> · BI-12L <code>SOUP-50 + SNLM</code> 纯单模型</td>
-                <td class="num"><strong>139.6 MB (-26.6%)</strong></td>
-                <td class="num"><strong>95.31%</strong> (Hit@5 99.1%)</td>
-                <td class="num"><strong>93.76%</strong> (+1.48%)</td>
-                <td class="num"><strong>91.9 ms</strong></td>
-                <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
+                <td class="num">139.6 MB (-26.6%)</td>
+                <td class="num">95.31% (Hit@5 99.1%)</td>
+                <td class="num">93.76% (+1.48%)</td>
+                <td class="num">91.9 ms</td>
+                <td class="num">82.07% (Hit@5 91.25%)</td>
+              </tr>
+              <tr>
+                <td><code>v0.17.0</code> · + 可选 <code>&lt;500 MB</code> <code>14B-BI-16L</code> Tier-2 (14.8%)</td>
+                <td class="num">139.6 MB (+481 MB)</td>
+                <td class="num">96.26% (MRR 0.976)</td>
+                <td class="num">94.36% (MRR 0.9543)</td>
+                <td class="num">93.4 ms</td>
+                <td class="num">—</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.17.0</code> · + 可选 <code>&lt;500 MB</code> <code>14B-BI-16L</code> Tier-2 (14.8%)</td>
+                <td><code>v0.18.0</code> · 动态个人实体 + 半简拼 + 混输纠错（纯单模型）</td>
+                <td class="num"><strong>139.6 MB</strong></td>
+                <td class="num"><strong>95.31%</strong> (MRR 0.9707)</td>
+                <td class="num"><strong>94.06%</strong> (MRR 0.9530)</td>
+                <td class="num"><strong>91.9 ms</strong></td>
+                <td class="num">—</td>
+              </tr>
+              <tr class="highlight">
+                <td><code>v0.18.0</code> · + 可选 <code>&lt;500 MB</code> <code>14B-BI-16L</code> Tier-2 (14.5%)</td>
                 <td class="num"><strong>139.6 MB (+481 MB)</strong></td>
-                <td class="num"><strong>96.26%</strong> (MRR 0.976)</td>
-                <td class="num"><strong>94.36%</strong> (MRR 0.9543)</td>
+                <td class="num"><strong>96.10%</strong> (MRR 0.9746)</td>
+                <td class="num"><strong>94.55%</strong> (MRR 0.9560)</td>
                 <td class="num"><strong>93.4 ms</strong></td>
                 <td class="num">—</td>
               </tr>
@@ -348,7 +364,7 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
 
   <footer class="footer">
     <div class="container footer-inner">
-      <p>Chime 拼音 v0.17.2 · Dual-licensed under MIT OR Apache-2.0 · Built with Rust, Swift 6 &amp; MLX Metal.</p>
+      <p>Chime 拼音 v0.18.0 · Dual-licensed under MIT OR Apache-2.0 · Built with Rust, Swift 6 &amp; MLX Metal.</p>
       <p class="footer-links">
         <a href="https://github.com/tyrchen/chime/releases" target="_blank" rel="noopener">GitHub Releases</a>
         <span>·</span>

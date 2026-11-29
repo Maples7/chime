@@ -18,6 +18,21 @@ use crate::{
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
 };
 
+/// A dynamically injected personal or session-recent entity (colleague name, internal project
+/// codename, user-coined phrase) that receives a guaranteed multi-token span edge directly inside
+/// Route A neural beam search so it cannot be pruned by early-syllable beam width.
+#[derive(Debug, Clone)]
+pub struct DynamicEntity {
+    /// Compact lowercase Pinyin reading without spaces (e.g. `"chenxiaolan"`, `"qiaopang"`).
+    pub pinyin: String,
+    /// Target surface text (e.g. `"陈晓岚"`, `"乔胖"`).
+    pub surface: String,
+    /// Pre-tokenized 36K student vocabulary IDs used to advance the Transformer KV-Cache.
+    pub token_ids: Vec<u32>,
+    /// Log-probability prior boost applied to the span edge (`+1.8..+4.2 nats`).
+    pub bonus: f32,
+}
+
 /// Decoded candidate returned by Route A neural beam search.
 #[derive(Debug, Clone)]
 pub struct NeuralBeamCandidate {
@@ -538,7 +553,8 @@ impl RouteABeamCache {
 }
 
 /// Runs Route A syllable-synchronous Pinyin-constrained autoregressive neural beam search with
-/// optional incremental keystroke KV-Cache reuse (`cache`).
+/// optional incremental keystroke KV-Cache reuse (`cache`) and dynamically injected personal
+/// entities (`dynamic_entities`).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn decode_constrained_beam(
     mlx_model: &MlxTransformer,
@@ -558,6 +574,7 @@ pub fn decode_constrained_beam(
     beam_width: usize,
     is_pinyin_conditioned: bool,
     beam_cache: Option<&mut RouteABeamCache>,
+    dynamic_entities: &[DynamicEntity],
 ) -> Vec<NeuralBeamCandidate> {
     let n = raw_input.len();
     if n == 0 || beam_width == 0 {
@@ -593,10 +610,13 @@ pub fn decode_constrained_beam(
         bcfg,
         ChannelConfig::default(),
         None,
-        // A new key can change Shuangpin syllable boundaries before the cached prefix.
-        beam_cache.filter(|_| scheme == ShuangpinScheme::Full),
+        // A new key can change Shuangpin syllable boundaries before the cached prefix; skip cache
+        // reuse when dynamic personal entities are active so newly learned entities appear at
+        // once.
+        beam_cache.filter(|_| scheme == ShuangpinScheme::Full && dynamic_entities.is_empty()),
         true,
         None,
+        dynamic_entities,
     );
 
     let make_resume = |resume_pos: usize, max_dst: usize| -> Option<PrefixResume<'_>> {
@@ -687,6 +707,7 @@ pub fn decode_constrained_beam(
             None,
             false,
             None,
+            dynamic_entities,
         );
         let prev_top_score = primary_out
             .cands
@@ -761,6 +782,7 @@ pub fn decode_constrained_beam(
             None,
             false,
             wide_resume,
+            dynamic_entities,
         );
         let prev_top_score = primary_out
             .cands
@@ -777,17 +799,21 @@ pub fn decode_constrained_beam(
     }
 
     // 2. Localized Surprisal-Spike Canonical Typo Rescue (NeighborKey + AdjacentSwap):
-    // Fires ONLY when the sentence STILL exhibits strong semantic distress after garden-path
-    // re-expansion and is NOT a fluent Chinese-English code-switching sentence.
+    // Fires when the sentence STILL exhibits strong semantic distress after garden-path
+    // re-expansion. Code-switching sentences (`iPhone`, `Xcode`) are also allowed to rescue
+    // localized Chinese spikes (`zaiiphoneshangceshixinjieko`, `yongxcodepenxieswiftuiyemian`)
+    // because `in_non_pinyin_en` already protects the English spans!
     let top_ppl_catastrophic = is_ppl_catastrophic(&primary_out);
     let has_ascii_code_switch = !top_ppl_catastrophic
         && primary_out
             .cands
             .first()
             .is_some_and(|c| c.text.bytes().any(|b| b.is_ascii_alphabetic()));
+    let code_switch_has_chinese_spike =
+        has_ascii_code_switch && primary_out.top_spike1.surprisal >= bcfg.spike_rescue_threshold;
     if scheme == ShuangpinScheme::Full
         && n >= 4
-        && !has_ascii_code_switch
+        && (!has_ascii_code_switch || code_switch_has_chinese_spike)
         && lower_input.bytes().all(|b| b.is_ascii_lowercase())
         && is_distressed(&primary_out)
     {
@@ -833,6 +859,7 @@ pub fn decode_constrained_beam(
             None,
             false,
             neighbor_resume,
+            dynamic_entities,
         );
         let prev_top_score = primary_out
             .cands
@@ -903,6 +930,7 @@ pub fn decode_constrained_beam(
                     None,
                     false,
                     swap_resume,
+                    dynamic_entities,
                 );
                 let adjusted: Vec<NeuralBeamCandidate> = rep_out
                     .cands
@@ -977,6 +1005,7 @@ pub fn decode_constrained_beam(
                     None,
                     false,
                     swap_resume,
+                    dynamic_entities,
                 );
                 let adjusted: Vec<NeuralBeamCandidate> = rep_out
                     .cands
@@ -992,6 +1021,60 @@ pub fn decode_constrained_beam(
                 merge_into_primary(&mut primary_out.cands, adjusted);
             }
         }
+    }
+
+    // 4. Mixed Full-Pinyin + Jianpin (半简拼) Recovery (`wobzd -> 我不知道`, `wjintianqu ->
+    // 我今天去`, `nzaigm -> 你在干嘛`, `jintianwsm -> 今天为什么`, `w'jintian'qu`,
+    // `tongguohomebrewanzhuangxbanben -> 通过 Homebrew 安装新版本`):
+    // Triggered ONLY when full-Pinyin could not segment canonically AND either failed to reach
+    // the end, had catastrophic perplexity / severe spike, or contains an explicit apostrophe
+    // isolating a 1-letter initial — guaranteeing ZERO overhead and ZERO regression on standard
+    // full-Pinyin sentences!
+    let has_apostrophe_initial = raw_input.contains('\'')
+        && lower_input
+            .split('\'')
+            .any(|seg| seg.len() == 1 && seg.bytes().all(|b| b.is_ascii_lowercase()));
+    let needs_mixed_jianpin = scheme == ShuangpinScheme::Full
+        && !is_pinyin_conditioned
+        && n >= 3
+        && !is_strict_canonical
+        && (primary_out.cands.is_empty()
+            || has_apostrophe_initial
+            || is_ppl_catastrophic(&primary_out)
+            || primary_out.top_spike1.surprisal >= 9.5);
+    if needs_mixed_jianpin {
+        let jianpin_cfg = ChannelConfig {
+            allow_mixed_jianpin: true,
+            ..ChannelConfig::default()
+        };
+        let jp_out = decode_constrained_beam_single(
+            mlx_model,
+            kv_cache,
+            pinyin_index,
+            left_context,
+            app_bundle_id,
+            prefix_ids,
+            lora_scales,
+            closure_token_ids,
+            closure_weight,
+            raw_input,
+            &lower_input,
+            scheme,
+            fuzzy,
+            pangu_spacing,
+            mode,
+            beam_width.min(6),
+            allow_traditional,
+            is_pinyin_conditioned,
+            bcfg,
+            jianpin_cfg,
+            None,
+            None,
+            false,
+            None,
+            dynamic_entities,
+        );
+        merge_into_primary(&mut primary_out.cands, jp_out.cands);
     }
 
     primary_out.cands
@@ -1027,6 +1110,7 @@ fn decode_constrained_beam_single(
     beam_cache: Option<&mut RouteABeamCache>,
     capture_snapshot: bool,
     prefix_resume: Option<PrefixResume<'_>>,
+    dynamic_entities: &[DynamicEntity],
 ) -> SingleDecodeOut {
     let empty_out = || SingleDecodeOut {
         cands: Vec::new(),
@@ -1124,6 +1208,49 @@ fn decode_constrained_beam_single(
         }
     }
 
+    // Match dynamically injected personal/session entities (`陈晓岚`, `乔胖`, internal project
+    // codenames) directly onto byte spans `(start..end)` of `lower_input` (ignoring `'`), giving
+    // them guaranteed multi-token span edges inside Route A beam search!
+    let mut dyn_by_start: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    if !dynamic_entities.is_empty() && scheme == ShuangpinScheme::Full {
+        let mut matched_spans = 0usize;
+        for (ent_idx, ent) in dynamic_entities.iter().enumerate() {
+            if ent.pinyin.len() < 4 || ent.token_ids.is_empty() || ent.surface.is_empty() {
+                continue;
+            }
+            let p_bytes = ent.pinyin.as_bytes();
+            for start in 0..n {
+                if raw_bytes[start] == b'\'' || lower_input.as_bytes()[start] != p_bytes[0] {
+                    continue;
+                }
+                let mut bi = start;
+                let mut pi = 0usize;
+                let lb = lower_input.as_bytes();
+                while bi < n && pi < p_bytes.len() {
+                    if lb[bi] == b'\'' {
+                        bi += 1;
+                        continue;
+                    }
+                    if lb[bi] != p_bytes[pi] {
+                        break;
+                    }
+                    bi += 1;
+                    pi += 1;
+                }
+                if pi == p_bytes.len() {
+                    dyn_by_start[start].push((bi, ent_idx));
+                    matched_spans += 1;
+                    if matched_spans >= 24 {
+                        break;
+                    }
+                }
+            }
+            if matched_spans >= 24 {
+                break;
+            }
+        }
+    }
+
     // Exact backward-reachability DP (2 microseconds): skip 100% of dead-end intermediate byte
     // positions that cannot possibly reach `n`, cutting Metal GPU calls by 2x-3x with ZERO loss!
     let mut can_reach_end = vec![false; n + 1];
@@ -1132,7 +1259,8 @@ fn decode_constrained_beam_single(
         if raw_bytes[i] == b'\'' {
             can_reach_end[i] = can_reach_end[i + 1];
         } else {
-            can_reach_end[i] = token_edges[i].iter().any(|e| can_reach_end[e.end]);
+            can_reach_end[i] = token_edges[i].iter().any(|e| can_reach_end[e.end])
+                || dyn_by_start[i].iter().any(|&(end, _)| can_reach_end[end]);
         }
     }
     // Also mark `can_reach_end[0]` reachable if any healed token lands on a reachable position!
@@ -1327,6 +1455,38 @@ fn decode_constrained_beam_single(
                 is_exact: edge.is_exact,
                 last_was_english: edge.is_english,
                 spike1: root_spike,
+                src_pos: 0,
+            });
+        }
+
+        // Inject dynamically matched personal/session entities starting at `pos = 0`.
+        for &(end, ent_idx) in &dyn_by_start[0] {
+            if !can_reach_end[end] {
+                continue;
+            }
+            let ent = &dynamic_entities[ent_idx];
+            let Some(&lp0) = root_lps.get(ent.token_ids[0] as usize) else {
+                continue;
+            };
+            let (parent_kv, pending_token, lp) = if ent.token_ids.len() >= 2
+                && let Some((mkv, last_tid, full_lp)) =
+                    advance_en_multi(mlx_model, &root_kv, &ent.token_ids, lp0, lora_scales)
+            {
+                (Some(mkv), last_tid, full_lp)
+            } else {
+                (None, ent.token_ids[0], lp0)
+            };
+            let tot = lp + ent.bonus;
+            buckets[end].push(BeamHyp {
+                text: ent.surface.clone(),
+                parent_kv,
+                pending_token,
+                lm_lp: lp,
+                channel_cost: ent.bonus,
+                best_path_total: tot,
+                is_exact: true,
+                last_was_english: false,
+                spike1: SurprisalSpike::default(),
                 src_pos: 0,
             });
         }
@@ -1529,7 +1689,8 @@ fn decode_constrained_beam_single(
         }
 
         let next_edges: &[TokenEdge] = &token_edges[pos];
-        if next_edges.is_empty() {
+        let next_dyn: &[(usize, usize)] = &dyn_by_start[pos];
+        if next_edges.is_empty() && next_dyn.is_empty() {
             continue;
         }
 
@@ -1537,6 +1698,12 @@ fn decode_constrained_beam_single(
             .iter()
             .filter(|e| can_reach_end[e.end])
             .map(|e| e.token_id)
+            .chain(
+                next_dyn
+                    .iter()
+                    .filter(|&&(end, _)| can_reach_end[end])
+                    .map(|&(_, ent_idx)| dynamic_entities[ent_idx].token_ids[0]),
+            )
             .collect();
         allowed_ids.sort_unstable();
         allowed_ids.dedup();
@@ -1602,11 +1769,10 @@ fn decode_constrained_beam_single(
                     (new_kv.clone(), edge.token_id, step_lp0)
                 };
                 // Penalize phantom English-to-English word splits when the user typed contiguous
-                // lowercase letters without pressing Space (`vs` + `code` vs `VSCode`, `Cloud` +
-                // `Fl` + `are` vs `Cloudflare`, `Swift` + `UI` vs `SwiftUI`, `GR` + `PC` vs
-                // `gRPC`).
+                // lowercase letters without pressing Space (`vs` + `code` vs `VSCode`, `clip` +
+                // `py` vs `Clippy`, `cop` + `il` + `ot` vs `Copilot`, `Swift` + `UI` vs `SwiftUI`).
                 let en_split_pen = if parent.last_was_english && edge.is_english {
-                    -3.60
+                    -5.20
                 } else {
                     0.0
                 };
@@ -1622,7 +1788,11 @@ fn decode_constrained_beam_single(
                     pinyin_index,
                 );
                 let step_surprisal = -(step_lp + edge.channel_cost + en_split_pen);
-                let spike1 = parent.with_recorded_step(step_surprisal, pos, edge.end);
+                let spike1 = if edge.is_english {
+                    parent.spike1
+                } else {
+                    parent.with_recorded_step(step_surprisal, pos, edge.end)
+                };
                 buckets[edge.end].push(BeamHyp {
                     text,
                     parent_kv: Some(next_kv),
@@ -1633,6 +1803,50 @@ fn decode_constrained_beam_single(
                     is_exact: parent.is_exact && edge.is_exact,
                     last_was_english: edge.is_english,
                     spike1,
+                    src_pos: pos,
+                });
+            }
+
+            // Expand dynamically matched personal/session entities from `pos` with full multi-token
+            // KV-Cache advancement so subsequent tokens condition accurately on the entity.
+            for &(end, ent_idx) in next_dyn {
+                if !can_reach_end[end] {
+                    continue;
+                }
+                let ent = &dynamic_entities[ent_idx];
+                let Some(&slot) = id_to_slot.get(&ent.token_ids[0]) else {
+                    continue;
+                };
+                let step_lp0 = row_slice[slot];
+                let (next_kv, pending_token, step_lp) = if ent.token_ids.len() >= 2
+                    && let Some((mkv, last_tid, full_lp)) =
+                        advance_en_multi(mlx_model, &new_kv, &ent.token_ids, step_lp0, lora_scales)
+                {
+                    (mkv, last_tid, full_lp)
+                } else {
+                    (new_kv.clone(), ent.token_ids[0], step_lp0)
+                };
+                let new_lm_lp = parent.lm_lp + step_lp;
+                let new_chan = parent.channel_cost + ent.bonus;
+                let new_tot = new_lm_lp + new_chan;
+                let text = append_token_surface(
+                    &parent.text,
+                    &ent.surface,
+                    false,
+                    pangu_spacing,
+                    &lower_input[pos..end],
+                    pinyin_index,
+                );
+                buckets[end].push(BeamHyp {
+                    text,
+                    parent_kv: Some(next_kv),
+                    pending_token,
+                    lm_lp: new_lm_lp,
+                    channel_cost: new_chan,
+                    best_path_total: new_tot,
+                    is_exact: parent.is_exact,
+                    last_was_english: false,
+                    spike1: parent.spike1,
                     src_pos: pos,
                 });
             }

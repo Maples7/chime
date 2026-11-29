@@ -38,6 +38,11 @@ pub struct ChannelConfig {
     /// Optional byte window `(start, end)` restricting canonical neighbor-key expansion to the
     /// localized surprisal-spike region (`None` expands across the full buffer).
     pub canonical_neighbor_window: Option<(usize, usize)>,
+    /// When `true`, injects mixed full-Pinyin + Jianpin (initial-letter skeleton) edges so users
+    /// can freely mix full syllables with abbreviations (`wobzd -> 我不知道`, `wjintianqu ->
+    /// 我今天去`, `nzaigm -> 你在干嘛`, `tongguohomebrewanzhuangxbanben -> 通过 Homebrew
+    /// 安装新版本`).
+    pub allow_mixed_jianpin: bool,
 }
 
 impl Default for ChannelConfig {
@@ -52,6 +57,7 @@ impl Default for ChannelConfig {
             max_typos_per_token: 1,
             enable_canonical_neighbor_typos: false,
             canonical_neighbor_window: None,
+            allow_mixed_jianpin: false,
         }
     }
 }
@@ -826,6 +832,67 @@ impl TokenPinyinIndex {
                             ));
                             if en_pen > entry.0 {
                                 *entry = (en_pen, true, true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Optional Mixed Jianpin (半简拼) edges: multi-letter initial skeletons (`bzd`,
+            //    `wsm`, `rgzn`, `srf`) and single-consonant initials (`w`, `n`, `x`, `z`) mixed
+            //    freely with full syllables and English words (`wobzd`, `wjintianqu`, `xbanben`).
+            if cfg.allow_mixed_jianpin
+                && scheme == ShuangpinScheme::Full
+                && bytes[start].is_ascii_lowercase()
+                && !in_non_pinyin_en[start]
+            {
+                let max_sk = (start + 4).min(n);
+                for end in (start + 1)..=max_sk {
+                    if !bytes[end - 1].is_ascii_lowercase() {
+                        break;
+                    }
+                    let slice = &lower[start..end];
+                    if end - start == 1 {
+                        let b = bytes[start];
+                        let is_consonant = !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v');
+                        let has_apostrophe_boundary = (start > 0 && bytes[start - 1] == b'\'')
+                            || (end < n && bytes[end] == b'\'');
+                        if is_consonant || has_apostrophe_boundary {
+                            for &tid in &self.skeleton_single[(b - b'a') as usize] {
+                                let pen = if has_apostrophe_boundary {
+                                    -1.85
+                                } else {
+                                    -2.45
+                                };
+                                let entry = best_map.entry((tid, end)).or_insert((
+                                    f32::NEG_INFINITY,
+                                    false,
+                                    false,
+                                ));
+                                if pen > entry.0 {
+                                    *entry = (pen, false, false);
+                                }
+                            }
+                        }
+                    } else if !can_segment_exact(slice)
+                        && let Some(tids) = self.skeleton_exact.get(slice)
+                    {
+                        #[allow(clippy::cast_precision_loss)]
+                        let sk_pen = -1.65 - 0.35 * ((end - start).saturating_sub(2) as f32);
+                        for &tid in tids {
+                            let trad_pen = if !allow_traditional && self.is_traditional_token(tid) {
+                                -cfg.traditional_penalty
+                            } else {
+                                0.0
+                            };
+                            let eff = sk_pen + trad_pen;
+                            let entry = best_map.entry((tid, end)).or_insert((
+                                f32::NEG_INFINITY,
+                                false,
+                                false,
+                            ));
+                            if eff > entry.0 {
+                                *entry = (eff, false, false);
                             }
                         }
                     }

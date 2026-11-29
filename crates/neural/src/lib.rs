@@ -18,8 +18,8 @@ use thiserror::Error;
 
 pub use crate::{
     beam_decoder::{
-        BeamSearchConfig, NeuralBeamCandidate, RouteABeamCache, apply_session_entity_bonus,
-        decode_constrained_beam,
+        BeamSearchConfig, DynamicEntity, NeuralBeamCandidate, RouteABeamCache,
+        apply_session_entity_bonus, decode_constrained_beam,
     },
     mlx_backend::{
         EagleGhostHead, LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache,
@@ -520,11 +520,35 @@ impl SafetensorsReranker {
             pangu_spacing,
             mode,
             beam_width,
+            &[],
         );
         if let Some(t2) = &mut self.tier2 {
             t2.rerank_candidates(left_context, raw_input, scheme, mode, &mut cands);
         }
         cands
+    }
+
+    /// Pre-tokenizes personal/session entity pairs `(compact_pinyin, surface, boost)` into
+    /// [`DynamicEntity`] entries ready for direct Route A beam injection.
+    #[must_use]
+    pub fn prepare_dynamic_entities(&self, raw: &[(String, String, f32)]) -> Vec<DynamicEntity> {
+        let unk = self.vocab.unk_token;
+        raw.iter()
+            .filter_map(|(py, surf, boost)| {
+                let ids = self.vocab.encode(surf, false);
+                if ids.is_empty() || ids.contains(&unk) {
+                    return None;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let scaled_bonus = (*boost * (ids.len().max(1) as f32)).min(9.5);
+                Some(DynamicEntity {
+                    pinyin: py.to_ascii_lowercase(),
+                    surface: surf.clone(),
+                    token_ids: ids,
+                    bonus: scaled_bonus,
+                })
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -538,6 +562,7 @@ impl SafetensorsReranker {
         pangu_spacing: bool,
         mode: ScoringMode,
         beam_width: usize,
+        dynamic_entities: &[DynamicEntity],
     ) -> Vec<NeuralBeamCandidate> {
         let Some(pinyin_index) = &self.pinyin_index else {
             return Vec::new();
@@ -578,6 +603,7 @@ impl SafetensorsReranker {
             beam_width,
             is_pc,
             cache_opt,
+            dynamic_entities,
         )
     }
 
@@ -598,7 +624,7 @@ impl SafetensorsReranker {
         beam_width: usize,
         extra_stage1_candidates: &[(String, f32, bool)],
     ) -> Vec<NeuralBeamCandidate> {
-        let mut ncands = self.decode_constrained_with_proposals_tier1_only(
+        self.decode_constrained_with_proposals_and_entities(
             left_context,
             app_bundle_id,
             raw_input,
@@ -608,6 +634,36 @@ impl SafetensorsReranker {
             mode,
             beam_width,
             extra_stage1_candidates,
+            &[],
+        )
+    }
+
+    /// Dual-Proposal Route A decoding with dynamically injected personal/session entities.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn decode_constrained_with_proposals_and_entities(
+        &mut self,
+        left_context: &str,
+        app_bundle_id: &str,
+        raw_input: &str,
+        scheme: ShuangpinScheme,
+        fuzzy: FuzzyConfig,
+        pangu_spacing: bool,
+        mode: ScoringMode,
+        beam_width: usize,
+        extra_stage1_candidates: &[(String, f32, bool)],
+        dynamic_entities: &[DynamicEntity],
+    ) -> Vec<NeuralBeamCandidate> {
+        let mut ncands = self.decode_constrained_with_proposals_and_entities_tier1_only(
+            left_context,
+            app_bundle_id,
+            raw_input,
+            scheme,
+            fuzzy,
+            pangu_spacing,
+            mode,
+            beam_width,
+            extra_stage1_candidates,
+            dynamic_entities,
         );
         self.rerank_with_tier2(left_context, raw_input, scheme, mode, &mut ncands);
         ncands
@@ -629,6 +685,36 @@ impl SafetensorsReranker {
         beam_width: usize,
         extra_stage1_candidates: &[(String, f32, bool)],
     ) -> Vec<NeuralBeamCandidate> {
+        self.decode_constrained_with_proposals_and_entities_tier1_only(
+            left_context,
+            app_bundle_id,
+            raw_input,
+            scheme,
+            fuzzy,
+            pangu_spacing,
+            mode,
+            beam_width,
+            extra_stage1_candidates,
+            &[],
+        )
+    }
+
+    /// Tier-1-only Route A + Stage-1 proposal fusion with dynamically injected personal/session
+    /// entities.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn decode_constrained_with_proposals_and_entities_tier1_only(
+        &mut self,
+        left_context: &str,
+        app_bundle_id: &str,
+        raw_input: &str,
+        scheme: ShuangpinScheme,
+        fuzzy: chime_phonetics::FuzzyConfig,
+        pangu_spacing: bool,
+        mode: ScoringMode,
+        beam_width: usize,
+        extra_stage1_candidates: &[(String, f32, bool)],
+        dynamic_entities: &[DynamicEntity],
+    ) -> Vec<NeuralBeamCandidate> {
         let mut ncands = self.decode_constrained_inner(
             left_context,
             app_bundle_id,
@@ -638,6 +724,7 @@ impl SafetensorsReranker {
             pangu_spacing,
             mode,
             beam_width,
+            dynamic_entities,
         );
         if extra_stage1_candidates.is_empty() {
             return ncands;

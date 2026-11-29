@@ -525,6 +525,80 @@ impl UserStore {
         delta
     }
 
+    /// Returns top recently used or user-coined personal entities `(compact_pinyin, surface,
+    /// log_prob_boost)` suitable for direct injection into Route A neural beam search so rare
+    /// names, internal project codenames, and repeated multi-character terms survive early
+    /// beam pruning inside long sentences.
+    #[must_use]
+    pub fn active_personal_entities(
+        &self,
+        now_secs: u64,
+        limit: usize,
+    ) -> Vec<(String, String, f32)> {
+        if limit == 0 || self.habits.is_empty() {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(f32, String, String, f32)> = Vec::new();
+        for ((reading, surface), habit) in &self.habits {
+            let char_cnt = surface.chars().count();
+            if !(2..=6).contains(&char_cnt)
+                || reading.len() < 4
+                || !reading.bytes().all(|b| b.is_ascii_lowercase())
+            {
+                continue;
+            }
+            let all_cjk = surface
+                .chars()
+                .all(|c| ('\u{4E00}'..='\u{9FA5}').contains(&c));
+            if !all_cjk {
+                continue;
+            }
+            if surface.chars().any(|c| {
+                matches!(
+                    c,
+                    '的' | '了'
+                        | '是'
+                        | '在'
+                        | '我'
+                        | '你'
+                        | '他'
+                        | '她'
+                        | '它'
+                        | '这'
+                        | '那'
+                        | '就'
+                        | '都'
+                        | '也'
+                        | '很'
+                        | '不'
+                        | '有'
+                        | '没'
+                        | '和'
+                        | '把'
+                        | '被'
+                        | '吗'
+                        | '呢'
+                        | '吧'
+                        | '啊'
+                )
+            }) {
+                continue;
+            }
+            let w = Self::decay_weight(habit.weight, habit.last_used_epoch_secs, now_secs);
+            if w <= 0.15 {
+                continue;
+            }
+            let boost = (2.10 + (1.0 + w).ln() * 0.90).min(4.20);
+            ranked.push((w, reading.clone(), surface.clone(), boost));
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.truncate(limit);
+        ranked
+            .into_iter()
+            .map(|(_, py, surf, boost)| (py, surf, boost))
+            .collect()
+    }
+
     /// Returns the number of learned `(reading, surface)` habits in RAM.
     #[must_use]
     pub fn habit_count(&self) -> usize {

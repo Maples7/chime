@@ -12,25 +12,25 @@
 
 **Chime** is a 100% offline, zero-telemetry neural Chinese Pinyin Input Method Editor (IME) for **macOS 15+ on Apple Silicon**, written in **Rust** and **Swift 6**.
 
-In **`v0.17.0`**, Chime delivers a generational **"smaller, faster, smarter"** leap on Apple Silicon: every keystroke gets `< 0.8 ms` instant feedback from the lossless-slimmed `mmap` lattice (`CHIMED02`, `19.7 MB`), while the async Metal actor runs our new **BI-12L `SOUP-50 + SNLM` mixed-precision MLX `Qwen3` (`139.6 MB`, `-26.6%` smaller and `~30%` faster than `v0.16`'s 18L)** — combining `Qwen3-14B-Base` Born-Again distillation, native **Self-Normalizing LM Head (`SNLM`) sparse candidate gathering**, **`EAGLE-1L` neural ghost-Tab continuation (`8.3 MB` 4-bit, `80.36%` Top-5 agreement)**, and **`SmartPunctHead` post-commit punctuation hints (`1.1 MB` FP16, `< 0.2 ms`)** — shrinking the full installer from `192 MB` down to **`154 MB`**! Solo Tier-1 achieves **`95.31%` Dev / `93.76%` blind holdout (`+1.48%`, `p50 = 13.1 ms/keystroke`) / `82.07%` on 10k blind holdout (`Hit@5 91.25%`)**. Mounting our optional **`< 500 MB` `14B-BI-16L` 4-bit QAT Tier-2 (`481 MB`, `4.7×` smaller than `2.27 GB 4B`)** escalates only `14.8%` of uncertain sentences to match `2.27 GB 4B` at **`94.36%`** blind holdout (**higher `MRR 0.9543`**, **`96.26%` Dev**, `p50 = 93.4 ms`, auto-unloads after 5 min idle).
+In **`v0.18.0`**, Chime builds on its **`139.6 MB` BI-12L `SOUP-50 + SNLM`** backbone with **direct `Route A` dynamic personal entity injection, per-app cross-sentence rolling context fallback, mixed Full-Pinyin + Jianpin (`半简拼`) decoding, and code-switching split & typo recovery**: solo `139.6 MB` Tier-1 crosses `94%` on blind holdout for the first time at **`94.06%`** (`MRR 0.9530`, matching `v0.16 + 2.27 GB 4B`, with `code_switch_mixed` jumping **`+5.08%`** to **`93.22%`**), and pairing with our optional **`481 MB 14B-BI-16L`** Tier-2 sets a new all-time record of **`94.55%`** (`MRR 0.9560`, `14.5%` escalation, `13.1 ms/keystroke p50`). Everything ships inside a **`154 MB`** Apple-notarized installer alongside `< 0.8 ms` `mmap` lattice feedback, `8.3 MB` `EAGLE-1L` Ghost Tab, and `1.1 MB` `SmartPunctHead`.
 
 - **Website & Interactive Live Demo**: [https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **Research Paper (v3 PDF)**: [*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf) ([Typst sources in `paper/`](paper/))
-- **Latest macOS Installer & Cartridges (`v0.17.2`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **Latest macOS Installer & Cartridges (`v0.18.0`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## Download & Installation (`v0.17.2`)
+## Download & Installation (`v0.18.0`)
 
 Requires **macOS 14.0 (Sonoma) / macOS 15 (Sequoia) / macOS 26 (Tahoe) or newer** on **Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`)**.
 
 | Artifact | Direct Download | Size | Notes |
 | :--- | :--- | ---: | :--- |
-| **macOS Installer (`.pkg`)** | [**`Chime-v0.17.2-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | Bundles `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` SmartPunct (`macOS 14.0+` compatible Metal library); installs to `~/Library/Input Methods/Chime.app` with boot-time TIS self-healing for **passwordless silent future updates** |
-| **Portable App Bundle (`.zip`)** | [**`Chime-v0.17.2-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
+| **macOS Installer (`.pkg`)** | [**`Chime-v0.18.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | Bundles `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` SmartPunct (`macOS 14.0+` compatible Metal library) with dynamic personal entity injection, mixed Jianpin & code-switch recovery; installs to `~/Library/Input Methods/Chime.app` for **passwordless silent future updates** |
+| **Portable App Bundle (`.zip`)** | [**`Chime-v0.18.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
 | **Classical Poetry & Guwen Pack** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/classics-poetry.imepack.zip) | `15 MB` | `266,816` classical entries + `231,593` `Tab` chains + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
 | **Developer Bilingual Pack** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/tech-developer.imepack.zip) | `3.8 MB` | Systems/AI/Cloud bilingual lexicon + exact casing + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
-| **Optional `< 500 MB` Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` distilled BI-16L 4-bit QAT (`0.0049 nats` quant gap) — **`94.36%`** blind holdout, auto-unloads after 5 min idle |
+| **Optional `< 500 MB` Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` distilled BI-16L 4-bit QAT (`0.0049 nats` quant gap) — **`94.55%`** blind holdout on `v0.18.0`, auto-unloads after 5 min idle |
 | **SHA-256 Checksums** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `650 B` | Release integrity checksums |
 
 > **Apple Notarized + Seamless Passwordless Future Upgrades (`v0.14.0`)**:
@@ -106,13 +106,15 @@ Keystrokes + Sliding 96-Char Context + Host Bundle ID
 | `v0.15.0` · BI-18L `e8_l4` Mixed-Precision + Dual-Proposal Route A | `190.3 MB` (`-26%`) | `93.33%+` | `93.80%` (`Hit@5 98.4%`) | `90.59%` (`Hit@5 95.5%`) | `81.82%` (`Hit@5 91.5%`) | `80.93%` (`Hit@5 90.6%`) |
 | `v0.15.5` · Lossless `RouteABeamCache` + Shuangpin Omission | `190.3 MB` | `95.0%+` | `95.31%` (`Hit@5 98.9%`) | `92.28%` (`Hit@5 96.3%`) | — | `81.55%` (`Hit@5 91.1%`) |
 | `v0.16.0` · + Optional Two-Tier `Qwen3-4B 4-bit` (18.7% gated) | `190.3 MB` (+2.27 GB) | `96.7%+` | `95.63%` (`Hit@5 98.9%`) | `94.36%` (`p50 147 ms`) | — | `84.58%` (`Hit@5 91.05%`) |
-| **`v0.17.0` · BI-12L `SOUP-50 + SNLM` Solo Tier-1** | **`139.6 MB` (`-26.6%`)** | **`95.0%+`** | **`95.31%`** (`Hit@5 99.1%`) | **`93.76%`** (**`+1.48%`**, `p50 91.9 ms`) | — | **`82.07%`** (**`Hit@5 91.25%`**, `p50 90.5 ms`) |
-| **`v0.17.0` · + Optional `<500 MB` `14B-BI-16L` Tier-2 (14.8%)** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.26%`** (**`MRR 0.976`**) | **`94.36%`** (**`MRR 0.9543`**, `p50 93.4 ms`) | — | — |
+| `v0.17.0` · BI-12L `SOUP-50 + SNLM` Solo Tier-1 | `139.6 MB` (`-26.6%`) | `95.0%+` | `95.31%` (`Hit@5 99.1%`) | `93.76%` (`+1.48%`, `p50 91.9 ms`) | — | `82.07%` (`Hit@5 91.25%`, `p50 90.5 ms`) |
+| `v0.17.0` · + Optional `<500 MB` `14B-BI-16L` Tier-2 (14.8%) | `139.6 MB` (+481 MB) | `96.7%+` | `96.26%` (`MRR 0.976`) | `94.36%` (`MRR 0.9543`, `p50 93.4 ms`) | — | — |
+| **`v0.18.0` · Dynamic Entities + Mixed Jianpin + Code-Switch (Solo)** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (`MRR 0.9707`) | **`94.06%`** (**`MRR 0.9530`**, `code_switch +5.08%`) | — | — |
+| **`v0.18.0` · + Optional `<500 MB` `14B-BI-16L` Tier-2 (14.5%)** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.10%`** (`MRR 0.9746`) | **`94.55%`** (**New Record · `MRR 0.9560`**) | — | — |
 
-- **`v0.17.0` Highlights (Apple M5 Pro Metal)**:
-  - **Solo Tier-1 Leap**: `139.6 MB` `BI-12L SOUP-50 + SNLM` hits **`93.76%`** blind holdout (`+1.48%` vs `v0.16` 18L), `13.1 ms/keystroke` incremental `p50`, and **`91.25%` `Hit@5`** on 10,000 blind sentences (beating `v0.16 + 2.27 GB 4B`'s `91.05%` while cutting `p99` latency **4.3×**!).
-  - **`< 500 MB` Matches `2.27 GB 4B`**: `481 MB` `14B-BI-16L` 4-bit QAT ties `v0.16 + 2.27 GB 4B` (`94.36%`) at **`4.7×` smaller Tier-2 size**, with higher `MRR` (`0.9543` vs `0.9531`), `36%` faster `p50` (`93.4 ms`), `41%` faster `p99`, and **`96.26%`** on `dev_suite.tsv`.
-  - **Lighter Full Installer**: Even with `EAGLE-1L` (`8.3 MB`) and `SmartPunctHead` (`1.1 MB`) bundled, `.pkg` shrinks from `192 MB → 154 MB` (`-38 MB`).
+- **`v0.18.0` Highlights (Apple M5 Pro Metal)**:
+  - **Solo `139.6 MB` Breaks `94%`**: Blind holdout climbs to **`94.06%`** (`MRR 0.9530`, matching `v0.16 + 2.27 GB 4B`), driven by a **`+5.08%`** jump on `code_switch_mixed` (`88.14% → 93.22%`); pairing with `481 MB 14B-BI-16L` Tier-2 sets a new all-time record of **`94.55%`** (`MRR 0.9560`).
+  - **Direct `Route A` Personal Entity Injection + Per-App Rolling Context**: Learned personal names and internal codenames inject multi-token KV-Cache-advancing span edges directly into beam search (`0.00% → 73.33%` Top-1, `93.33%` Hit@3, `42%` lower latency on unseen rare entities), backed by a per-app 3-minute rolling context fallback for terminals and Electron apps.
+  - **Mixed Jianpin & Code-Switch Typo Recovery**: Decodes mixed full-pinyin + initial skeletons (`wobzd → 我不知道`, `zhegesrfhenhaoyong → 这个输入法很好用`, `73.33%` Top-1 / `86.67%` Hit@5), fixes unspaced English over-splitting (`Clippy`, `Copilot`), and recovers dropped trailing vowels inside code-switching sentences (`zaiiphoneshangceshixinjieko → 在 iPhone 上测试新接口`).
 
 ---
 

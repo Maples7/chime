@@ -45,6 +45,10 @@ pub struct RouteADecodeRequest {
     /// Recently committed cross-window session entities (`2..=6` chars, RAM-only) boosted cleanly
     /// on exact-pinyin matches without polluting Transformer `left_context`.
     pub session_entities: Vec<String>,
+    /// Personal/session entities `(compact_pinyin, surface, boost)` injected directly as
+    /// multi-token span edges inside Route A neural beam search so rare names and project
+    /// codenames survive early pruning inside long sentences.
+    pub dynamic_entities: Vec<(String, String, f32)>,
 }
 
 /// Asynchronous rerank job dispatched off the synchronous keystroke hot path.
@@ -910,7 +914,8 @@ fn run_route_a_request(
     reranker: &mut SafetensorsReranker,
     req: &RouteADecodeRequest,
 ) -> Vec<NeuralBeamCandidate> {
-    let mut out = reranker.decode_constrained_with_proposals(
+    let dyn_ents = reranker.prepare_dynamic_entities(&req.dynamic_entities);
+    let mut out = reranker.decode_constrained_with_proposals_and_entities(
         &req.left_context,
         &req.app_bundle_id,
         &req.raw_input,
@@ -920,6 +925,7 @@ fn run_route_a_request(
         req.scoring_mode,
         req.beam_width,
         &req.extra_stage1_candidates,
+        &dyn_ents,
     );
     crate::apply_session_entity_bonus(&req.session_entities, &mut out);
     out
@@ -929,7 +935,8 @@ fn run_route_a_tier1_only(
     reranker: &mut SafetensorsReranker,
     req: &RouteADecodeRequest,
 ) -> Vec<NeuralBeamCandidate> {
-    let mut out = reranker.decode_constrained_with_proposals_tier1_only(
+    let dyn_ents = reranker.prepare_dynamic_entities(&req.dynamic_entities);
+    let mut out = reranker.decode_constrained_with_proposals_and_entities_tier1_only(
         &req.left_context,
         &req.app_bundle_id,
         &req.raw_input,
@@ -939,6 +946,7 @@ fn run_route_a_tier1_only(
         req.scoring_mode,
         req.beam_width,
         &req.extra_stage1_candidates,
+        &dyn_ents,
     );
     crate::apply_session_entity_bonus(&req.session_entities, &mut out);
     out

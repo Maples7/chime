@@ -173,6 +173,26 @@ pub fn generate_typo_variants(token: &str) -> SmallVec<[(SyllableId, TypoEdit); 
         }
     }
 
+    // 4. Dropped trailing vowel/nasal on non-canonical spans (`ko -> kou` in `jieko -> 接口`, `pe
+    //    -> pei`, `me -> mei`, `fe -> fei`, `ho -> hou`). Strictly skipped for canonical syllables
+    //    so valid inputs pay zero ambiguity.
+    if bytes.len() >= 2 && bytes.len() <= 5 && lookup_syllable(token).is_none() {
+        let mut ext = Vec::with_capacity(bytes.len() + 1);
+        ext.extend_from_slice(bytes);
+        ext.push(0);
+        for &tail in b"uiaoeng" {
+            if let Some(slot) = ext.last_mut() {
+                *slot = tail;
+            }
+            if let Ok(candidate) = std::str::from_utf8(&ext)
+                && let Some(id) = lookup_syllable(candidate)
+                && !out.iter().any(|(existing, _)| *existing == id)
+            {
+                out.push((id, TypoEdit::NeighborKey { cost: 1.55 }));
+            }
+        }
+    }
+
     out
 }
 

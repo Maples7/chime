@@ -11,7 +11,7 @@ pub mod punctuation;
 pub mod sanitize;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -303,6 +303,10 @@ pub struct ChimeEngine {
     /// RAM-only cross-window entity hot-memory `(entity, last_committed_at)` (max 64 entries,
     /// 30-min TTL, zero disk persistence).
     recent_entities: VecDeque<(String, Instant)>,
+    /// RAM-only per-app cross-sentence rolling committed context `(app_bundle_id -> (tail_text,
+    /// last_commit_at))` (3-min TTL) used as fallback whenever macOS AX returns empty
+    /// `left_context` (common in terminals, Electron apps, and web inputs).
+    app_rolling_context: HashMap<String, (String, Instant)>,
 }
 
 impl Default for ChimeEngine {
@@ -330,6 +334,7 @@ impl ChimeEngine {
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
             recent_entities: VecDeque::with_capacity(64),
+            app_rolling_context: HashMap::new(),
         }
     }
 
@@ -368,6 +373,7 @@ impl ChimeEngine {
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
             recent_entities: VecDeque::with_capacity(64),
+            app_rolling_context: HashMap::new(),
         };
         engine.reload_assets();
         Ok(engine)
@@ -1500,9 +1506,16 @@ impl ChimeEngine {
         }
 
         let raw_clone = self.sessions[idx].raw_buffer.clone();
-        let mut effective_left = self.sessions[idx].left_context.clone();
-        effective_left.push_str(&self.sessions[idx].partial_prefix);
         let app_clone = self.sessions[idx].app_bundle_id.clone();
+        let mut effective_left = self.sessions[idx].left_context.clone();
+        if effective_left.trim().is_empty()
+            && !app_clone.is_empty()
+            && let Some((rolling, ts)) = self.app_rolling_context.get(&app_clone)
+            && Instant::now().saturating_duration_since(*ts) < Duration::from_secs(180)
+        {
+            effective_left.push_str(rolling);
+        }
+        effective_left.push_str(&self.sessions[idx].partial_prefix);
 
         let ctx = DecodeContext {
             left_context: &effective_left,
@@ -1687,6 +1700,7 @@ impl ChimeEngine {
             },
             extra_stage1_candidates,
             session_entities: self.active_session_entities(),
+            dynamic_entities: self.active_dynamic_entities(now_epoch_secs),
         };
         let Some(ncands) =
             worker.decode_route_a_timed_or_async(session_id, generation_id, req, sync_budget)
@@ -2145,11 +2159,36 @@ impl ChimeEngine {
         );
         self.sessions[idx].last_auto_committed = Some((learn_key.clone(), final_text));
         self.sessions[idx].record_emitted_text(&spaced_output);
+        let rolling_app = self.sessions[idx].app_bundle_id.clone();
+        self.record_app_rolling_context(&rolling_app, &spaced_output);
         self.sessions[idx].clear_composing();
         self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
         self.maybe_dispatch_neural_ghost(idx);
 
         self.build_snapshot(idx, true, spaced_output)
+    }
+
+    fn record_app_rolling_context(&mut self, app_bundle_id: &str, text: &str) {
+        if app_bundle_id.is_empty() || text.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let entry = self
+            .app_rolling_context
+            .entry(app_bundle_id.to_string())
+            .or_insert_with(|| (String::new(), now));
+        if now.saturating_duration_since(entry.1) >= Duration::from_secs(180) {
+            entry.0.clear();
+        }
+        entry.0.push_str(text);
+        let char_cnt = entry.0.chars().count();
+        if char_cnt > 48 {
+            let drop_n = char_cnt - 48;
+            if let Some((byte_idx, _)) = entry.0.char_indices().nth(drop_n) {
+                entry.0.drain(..byte_idx);
+            }
+        }
+        entry.1 = now;
     }
 
     fn effective_page_size(&self, idx: usize) -> usize {
@@ -2243,6 +2282,23 @@ impl ChimeEngine {
             .filter(|(_, ts)| now.saturating_duration_since(*ts) < Duration::from_mins(30))
             .map(|(e, _)| e.clone())
             .collect()
+    }
+
+    fn active_dynamic_entities(&self, now_epoch_secs: u64) -> Vec<(String, String, f32)> {
+        let mut out = self.user_store.active_personal_entities(now_epoch_secs, 48);
+        let overrides: HashMap<&str, &str> = HashMap::new();
+        for ent in self.active_session_entities() {
+            if out.iter().any(|(_, s, _)| s == &ent) {
+                continue;
+            }
+            if let Some(py_spaced) = chime_lexicon::annotate_chinese_word(&ent, &overrides) {
+                let compact: String = py_spaced.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact.len() >= 4 {
+                    out.push((compact, ent, 2.80));
+                }
+            }
+        }
+        out
     }
 
     fn compute_ghost_for_session(&self, idx: usize) -> Option<String> {

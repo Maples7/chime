@@ -12,25 +12,25 @@
 
 **Chime** 是一款专为 **macOS 15+（Apple Silicon）** 打造的 **100% 本地离线、零遥测**中文神经拼音输入法，使用 **Rust** 编写核心解码与推理引擎、**Swift 6** 编写原生 `InputMethodKit` 界面。
 
-在 **`v0.17.0`** 中，Chime 实现了端侧模型**「更小、更快、更准」**的全面代差跃迁：敲击任意按键时由 `< 0.8 ms` 的无损瘦身 `mmap` 双轨词图（`CHIMED02`，`19.7 MB`）瞬间出字；后台异步线程在 Apple Silicon 统一内存上运行全新 **BI-12L `SOUP-50 + SNLM` 混合精度 MLX `Qwen3`（`139.6 MB`，比 v0.16 18L 缩小 `-26.6%`、提速 `~30%`）**——结合 `Qwen3-14B-Base` Born-Again 蒸馏、原生 **Self-Normalizing LM Head (`SNLM`) 稀疏候选行收集**、**`EAGLE-1L` 神经灰字 `Tab` 续写（`8.3 MB` 4-bit，Top-5 一致率 `80.36%`）**与 **`SmartPunctHead` 智能标点提示（`1.1 MB` FP16，`< 0.2 ms`）**，全功能安装包反而从 `192 MB` 瘦身至 **`154 MB`**！纯单模型即可达到 **`95.31%` Dev / `93.76%` 盲测（`+1.48%`）/ `82.07%` 万条盲测（`Hit@5 91.25%`，逐键 `p50 = 13.1 ms`）**；按需挂载全新严格 `< 500 MB` 的 **`14B-BI-16L` 4-bit QAT 可选 Tier-2（`481 MB`，体积仅为 4B 的 `1/4.7`）**后，仅对 `14.8%` 纠结句触发，即可在严格盲测追平 `2.27 GB 4B` 的 **`94.36%`**（`MRR 0.9543` 反超，`dev_suite 96.26%`，`p50 = 93.4 ms` 零额外延迟）。
+在 **`v0.18.0`** 中，Chime 在 **`139.6 MB` BI-12L `SOUP-50 + SNLM`** 底座之上进一步打通**「动态个人实体直注 `Route A` 束搜索 + 跨句按应用隔离滚动上下文 + 半简拼解码 + 中英无空格切分与混输纠错」**：纯 `139.6 MB` 单模型盲测首次突破 94% 达 **`94.06%`**（`MRR 0.9530`，追平 `v0.16 + 2.27 GB 4B` 的 MRR，`code_switch_mixed` 飙升 `+5.08%` 至 `93.22%`）；按需挂载 **`481 MB 14B-BI-16L`** 可选 Tier-2 后，盲测刷新历史新高 **`94.55%`**（`MRR 0.9560`，仅 `14.5%` 触发率，逐键 `p50 = 13.1 ms`）。同时保留 `< 0.8 ms` 的 `mmap` 双轨词图（`CHIMED02`）、零阻塞 **`EAGLE-1L` 神经灰字 `Tab` 续写（`8.3 MB`）**与 **`SmartPunctHead` 智能标点提示（`1.1 MB`）**，全功能 `.pkg` 安装包仅 **`154 MB`**。
 
 - **在线交互体验与下载中心**：[https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **学术论文预印本（v3 PDF）**：[*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf)（Typst 源码位于 [`paper/`](paper/)）
-- **最新发布版本（`v0.17.2`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **最新发布版本（`v0.18.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## 下载与安装（`v0.17.2`）
+## 下载与安装（`v0.18.0`）
 
 系统要求：**macOS 14.0（Sonoma）/ macOS 15（Sequoia）/ macOS 26（Tahoe）及以上**，搭载 **Apple Silicon（`M1` / `M2` / `M3` / `M4` / `M5`）** 的 Mac。
 
 | 发布产物 | 下载直链 | 体积 | 说明 |
 | :--- | :--- | ---: | :--- |
-| **macOS 安装包（`.pkg`）** | [**`Chime-v0.17.2-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | 内置 `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` 智能标点头（`macOS 14.0+` 全兼容 Metal 库）；自动安装至用户态 `~/Library/Input Methods/Chime.app` 并具备升级首次启动自愈刷新，此后升级**无需密码/指纹、静默完成** |
-| **便携版应用包（`.zip`）** | [**`Chime-v0.17.2-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
+| **macOS 安装包（`.pkg`）** | [**`Chime-v0.18.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | 内置 `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` 智能标点头（`macOS 14.0+` 全兼容 Metal 库）；支持动态个人实体直注、半简拼与中英混输纠错；安装至 `~/Library/Input Methods/Chime.app`，此后升级**无需密码/指纹、静默完成** |
+| **便携版应用包（`.zip`）** | [**`Chime-v0.18.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
 | **古诗词曲赋与古文卡带** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/classics-poetry.imepack.zip) | `15 MB` | `266,816` 古典词条 + `231,593` 条全篇 `Tab` 续写链 + 12L SNLM 锚定 Rank-8 古文 LoRA（`4.14 MB`） |
 | **开发者中英双语卡带** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/tech-developer.imepack.zip) | `3.8 MB` | 系统/AI/云原生中英术语 + 精确驼峰大小写 + 12L SNLM 锚定 Rank-8 技术 LoRA（`4.14 MB`） |
-| **可选 `<500 MB` 超级 Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` 蒸馏 BI-16L 4-bit QAT（量化损仅 `0.0049 nats`），解压后在偏好设置指向该目录即可盲测冲上 **`94.36%`**（5 分钟空闲自动卸载） |
+| **可选 `<500 MB` 超级 Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` 蒸馏 BI-16L 4-bit QAT（量化损仅 `0.0049 nats`），解压后在偏好设置指向该目录即可在 `v0.18.0` 上盲测冲上 **`94.55%`**（5 分钟空闲自动卸载） |
 | **SHA-256 校验清单** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `650 B` | 安装包、卡带与 Tier-2 完整性哈希校验值 |
 
 > **Apple 官方公证 + 零密码静默升级体验（v0.14.0 新增）**：
@@ -105,13 +105,15 @@
 | `v0.15.0` · BI-18L `e8_l4` 混合精度 + 贝叶斯双提案 Route A | `190.3 MB` (`-26%`) | `93.33%+` | `93.80%` (`Hit@5 98.4%`) | `90.59%` (`Hit@5 95.5%`) | `81.82%` (`Hit@5 91.5%`) | `80.93%` (`Hit@5 90.6%`) |
 | `v0.15.5` · 无损 `RouteABeamCache` + 解码器深挖 + 双拼省韵 | `190.3 MB` | `95.0%+` | `95.31%` (`Hit@5 98.9%`) | `92.28%` (`Hit@5 96.3%`) | — | `81.55%` (`Hit@5 91.1%`) |
 | `v0.16.0` · + 可选本地 Two-Tier `Qwen3-4B 4-bit`（门控 18.7%） | `190.3 MB` (+2.27 GB) | `96.7%+` | `95.63%` (`Hit@5 98.9%`) | `94.36%` (`p50 147 ms`) | — | `84.58%` (`Hit@5 91.05%`) |
-| **`v0.17.0` · BI-12L `SOUP-50 + SNLM` 纯单模型** | **`139.6 MB` (`-26.6%`)** | **`95.0%+`** | **`95.31%`** (`Hit@5 99.1%`) | **`93.76%`** (**`+1.48%`**, `p50 91.9 ms`) | — | **`82.07%`** (**`Hit@5 91.25%`**, `p50 90.5 ms`) |
-| **`v0.17.0` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.8%）** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.26%`** (**`MRR 0.976`**) | **`94.36%`** (**`MRR 0.9543`**, `p50 93.4 ms`) | — | — |
+| `v0.17.0` · BI-12L `SOUP-50 + SNLM` 纯单模型 | `139.6 MB` (`-26.6%`) | `95.0%+` | `95.31%` (`Hit@5 99.1%`) | `93.76%` (`+1.48%`, `p50 91.9 ms`) | — | `82.07%` (`Hit@5 91.25%`, `p50 90.5 ms`) |
+| `v0.17.0` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.8%） | `139.6 MB` (+481 MB) | `96.7%+` | `96.26%` (`MRR 0.976`) | `94.36%` (`MRR 0.9543`, `p50 93.4 ms`) | — | — |
+| **`v0.18.0` · 动态实体直注 + 半简拼 + 混输纠错（纯单模型）** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (`MRR 0.9707`) | **`94.06%`** (**`MRR 0.9530`**, `code_switch +5.08%`) | — | — |
+| **`v0.18.0` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.5%）** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.10%`** (`MRR 0.9746`) | **`94.55%`** (**历史新高 · `MRR 0.9560`**) | — | — |
 
-- **`v0.17.0` 实测亮点（Apple M5 Pro Metal 纯 Rust）**：
-  - **单模型代差**：仅 `139.6 MB` 的 `BI-12L SOUP-50 + SNLM` 盲测飙升至 **`93.76%`**（较 `v0.16` 18L 暴涨 `+1.48%`），逐键增量 `p50 = 13.1 ms`，万条盲测 `Hit@5 = 91.25%` 甚至反超 `v0.16 + 2.27 GB 4B`（`91.05%`），`p99` 快 **4.3 倍**！
-  - **`< 500 MB` 追平 `2.27 GB 4B`**：全新 `481 MB` `14B-BI-16L` 4-bit QAT 在盲测 `test_holdout.tsv` 上以 **`1/4.7` 的 Tier-2 体积**追平 `v0.16 + 2.27 GB 4B` 的 **`94.36%`**，且 `MRR` 反超（`0.9543` vs `0.9531`）、`p50` 快 **`36%`**（`93.4 ms` vs `147.0 ms`）、`p99` 快 **`41%`**，`dev_suite.tsv` 高达 **`96.26%`**！
-  - **整包减重 `-38 MB`**：内置 `139.6 MB` Tier-1 + `8.3 MB` `EAGLE-1L` 灰字联想 + `1.1 MB` 智能标点头后，最终 `.pkg` 安装包仍仅 **`154 MB`**（相比 v0.16 的 `192 MB` 再省 `38 MB`）。
+- **`v0.18.0` 实测亮点（Apple M5 Pro Metal 纯 Rust）**：
+  - **纯 `139.6 MB` 单模型破 `94%`**：盲测 `test_holdout.tsv` 冲至 **`94.06%`**（`MRR 0.9530`，追平 `v0.16 + 2.27 GB 4B`），其中 `code_switch_mixed` 暴涨 **`+5.08%`（`88.14% -> 93.22%`）**；叠加 `481 MB 14B-BI-16L` Tier-2 刷新历史新高 **`94.55%`**（`MRR 0.9560`）！
+  - **动态个人实体直注 `Route A` + 跨句滚动上下文**：本地学到的人名/内部项目代号直接作为多 token 跨度边注入束搜索并推进真实 KV-Cache，15 条未见罕见专名长句从 `0.00% -> 73.33%` Top-1（`Hit@3 93.33%`），延迟反降 `42%`；按 App 隔离的 3 分钟跨句上文兜底解决终端/Electron 无 AX 上下文痛点。
+  - **半简拼与中英混输容错**：原生支持全拼+首字母混打（如 `wobzd -> 我不知道`、`zhegesrfhenhaoyong -> 这个输入法很好用`，专项 `73.33%` Top-1 / `86.67%` Hit@5），并修复连续英文误切（`Clippy`、`Copilot`）及混输句中文末尾漏键恢复（`zaiiphoneshangceshixinjieko -> 在 iPhone 上测试新接口`）。
 
 ---
 
