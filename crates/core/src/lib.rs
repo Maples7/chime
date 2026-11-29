@@ -743,18 +743,26 @@ impl ChimeEngine {
     }
 
     /// Builds a compact, read-only system prompt for offline `Qwen3-ASR-0.6B` context biasing from
-    /// the user's top personal entities and the active session's recent rolling context.
+    /// genuine proper nouns / technical / bilingual entities and the active session's recent
+    /// rolling context. Generic 1-2 char everyday Chinese words are excluded to prevent prompt-echo
+    /// hallucinations during quiet audio onset.
     #[must_use]
     pub fn voice_bias_prompt(&self, session_id: u64, now_epoch_secs: u64) -> String {
         if !self.config.voice.context_biasing {
             return String::new();
         }
-        let mut terms: Vec<String> = Vec::with_capacity(24);
+        let mut terms: Vec<String> = Vec::with_capacity(12);
         for (_reading, surface, _boost) in
-            self.user_store.active_personal_entities(now_epoch_secs, 20)
+            self.user_store.active_personal_entities(now_epoch_secs, 32)
         {
+            if !is_bias_worthy_entity(&surface) {
+                continue;
+            }
             if !terms.contains(&surface) {
                 terms.push(surface);
+                if terms.len() >= 10 {
+                    break;
+                }
             }
         }
         let mut parts = Vec::new();
@@ -765,12 +773,63 @@ impl ChimeEngine {
             let trimmed = sess.left_context.trim();
             if !trimmed.is_empty() {
                 let chars: Vec<char> = trimmed.chars().collect();
-                let start = chars.len().saturating_sub(64);
+                let start = chars.len().saturating_sub(32);
                 let tail: String = chars[start..].iter().collect();
                 parts.push(tail);
             }
         }
         parts.join("\n")
+    }
+
+    /// Post-processes a finalized voice dictation transcript according to `voice.output_style` and
+    /// `voice.custom_fillers`, optionally applying `BI-12L` perplexity-gated semantic filler
+    /// pruning (`< 6 ms` batched Metal GPU forward pass) in `"written_polish"` mode.
+    #[must_use]
+    pub fn polish_voice_transcript(&mut self, session_id: u64, transcript: &str) -> String {
+        let trimmed = transcript.trim();
+        if trimmed.is_empty() || self.config.voice.output_style == "raw" {
+            return trimmed.to_string();
+        }
+
+        let mut text = strip_custom_voice_fillers(trimmed, &self.config.voice.custom_fillers);
+        if self.config.voice.output_style != "written_polish" {
+            return text;
+        }
+
+        let Some(worker) = self.async_reranker.as_ref() else {
+            return text;
+        };
+
+        let mut running_ctx = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map_or_default(|s| s.left_context.clone());
+
+        let sentences = split_voice_sentences(&text);
+        let mut polished = String::with_capacity(text.len());
+        for sent in sentences {
+            let refined = prune_sentence_fillers_with_lm(worker, &running_ctx, sent);
+            polished.push_str(&refined);
+            running_ctx.push_str(&refined);
+            if running_ctx.chars().count() > 128 {
+                let tail: String = running_ctx
+                    .chars()
+                    .rev()
+                    .take(128)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                running_ctx = tail;
+            }
+        }
+        text = polished;
+        if text.trim().is_empty() {
+            trimmed.to_string()
+        } else {
+            text
+        }
     }
 
     /// Toggles Chinese full-width (`。，`) vs ASCII (`.,`) punctuation, persisting to
@@ -2738,6 +2797,312 @@ fn apply_boundary_pangu_spacing(left_context: &str, committed: &str, enabled: bo
     }
 }
 
+fn is_bias_worthy_entity(surface: &str) -> bool {
+    let trimmed = surface.trim();
+    let char_count = trimmed.chars().count();
+    if !(2..=24).contains(&char_count) {
+        return false;
+    }
+    // Keep any term containing ASCII alphanumerics (e.g. `CDN`, `Chime`, `Qwen3`, `A100`) or
+    // multi-character domain phrases (`>= 3` chars), excluding everyday 1-2 char Chinese stopwords
+    // that induce ASR prompt-echoing on quiet audio onset.
+    trimmed.chars().any(|c| c.is_ascii_alphanumeric()) || char_count >= 3
+}
+
+fn is_voice_punct(c: char) -> bool {
+    matches!(
+        c,
+        '，' | ',' | '、' | '。' | '.' | '！' | '!' | '？' | '?' | '；' | ';' | '：' | ':'
+    )
+}
+
+fn is_voice_quote_open(c: char) -> bool {
+    matches!(c, '“' | '「' | '『')
+}
+
+fn is_voice_quote_close(c: char) -> bool {
+    matches!(c, '”' | '」' | '』')
+}
+
+/// Computes a per-char mask marking positions inside quotation marks (`“...”`, `「...」`, `"..."`)
+/// so quoted mentions of filler words (e.g. `我说的词儿是“那个”`) are never pruned.
+fn voice_quoted_mask(chars: &[char]) -> Vec<bool> {
+    let mut mask = vec![false; chars.len()];
+    let mut cjk_depth = 0usize;
+    let mut in_ascii_dq = false;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if is_voice_quote_open(ch) {
+            cjk_depth += 1;
+            mask[idx] = true;
+            continue;
+        }
+        if is_voice_quote_close(ch) {
+            mask[idx] = true;
+            cjk_depth = cjk_depth.saturating_sub(1);
+            continue;
+        }
+        if ch == '"' {
+            in_ascii_dq = !in_ascii_dq;
+            mask[idx] = true;
+            continue;
+        }
+        mask[idx] = cjk_depth > 0 || in_ascii_dq;
+    }
+    mask
+}
+
+fn tidy_voice_clause_punct(raw: &str) -> String {
+    let mut out: Vec<char> = Vec::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '，' | ',' | '、') {
+            let prev = out.iter().rev().copied().find(|c| !c.is_whitespace());
+            if prev.is_none_or(is_voice_punct) {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    while out.last().is_some_and(|c| matches!(c, '，' | ',' | '、')) {
+        out.pop();
+    }
+    out.into_iter().collect::<String>().trim().to_string()
+}
+
+/// Strips user-configured custom filler phrases (`voice.custom_fillers`, separated by `,`/`，`/`、`/
+/// `;`/`；`/newline) outside quotation marks, collapsing any dangling punctuation.
+fn strip_custom_voice_fillers(input: &str, custom_fillers: &str) -> String {
+    let mut fillers: Vec<&str> = custom_fillers
+        .split([',', '，', '、', ';', '；', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if fillers.is_empty() {
+        return input.to_string();
+    }
+    fillers.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
+    fillers.dedup();
+
+    let filler_chars: Vec<Vec<char>> = fillers.iter().map(|s| s.chars().collect()).collect();
+    let chars: Vec<char> = input.chars().collect();
+    let quoted = voice_quoted_mask(&chars);
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if !quoted[i] {
+            let mut matched_len = 0usize;
+            for pat in &filler_chars {
+                let len = pat.len();
+                if i + len <= chars.len()
+                    && !quoted[i..i + len].iter().any(|&q| q)
+                    && chars[i..i + len] == pat[..]
+                {
+                    // Guard ASCII fillers against splitting inside a longer English word.
+                    let ascii_pat = pat.iter().all(char::is_ascii_alphanumeric);
+                    if ascii_pat {
+                        let before_ok = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+                        let after_ok =
+                            i + len >= chars.len() || !chars[i + len].is_ascii_alphanumeric();
+                        if !before_ok || !after_ok {
+                            continue;
+                        }
+                    }
+                    matched_len = len;
+                    break;
+                }
+            }
+            if matched_len > 0 {
+                // If preceded by a clause comma and followed directly by content (e.g.
+                // `可以，那个发布了` -> `可以发布了`), drop the dangling pre-filler comma too.
+                let next_is_punct = chars
+                    .get(i + matched_len)
+                    .is_some_and(|&c| is_voice_punct(c));
+                if !next_is_punct
+                    && out
+                        .last()
+                        .is_some_and(|&c| matches!(c, '，' | ',' | '、'))
+                {
+                    out.pop();
+                }
+                i += matched_len;
+                while i < chars.len() && matches!(chars[i], '，' | ',' | '、') && next_is_punct {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    let cleaned = tidy_voice_clause_punct(&out.into_iter().collect::<String>());
+    if cleaned
+        .chars()
+        .any(|c| !c.is_whitespace() && !is_voice_punct(c))
+    {
+        cleaned
+    } else {
+        input.to_string()
+    }
+}
+
+/// Splits a transcript into sentence segments while preserving trailing terminators (`。？！\n`).
+fn split_voice_sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '\n') {
+            let end = idx + ch.len_utf8();
+            out.push(&text[start..end]);
+            start = end;
+        }
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+/// Generates single-edit deletion proposals for ambiguous spoken fillers (`那个`, `这个`, `就是`,
+/// `其实`, `然后`, `的话`) outside quotes so `BI-12L` can verify whether deleting them strictly
+/// lowers sentence perplexity.
+fn generate_filler_deletion_proposals(sentence: &str) -> Vec<String> {
+    const AMBIGUOUS_FILLERS: &[&str] = &["那个", "这个", "就是", "其实", "然后", "的话"];
+    const FALSE_START_FIRST: &[&str] = &[
+        "如果", "假如", "要是", "因为", "但是", "不过", "或者", "还是", "就是", "其实", "然后",
+    ];
+    const FALSE_START_SECOND: &[&str] = &[
+        "比如", "其实", "就是", "但是", "不过", "所以", "或者", "还是", "应该",
+    ];
+    const MAX_PROPOSALS: usize = 6;
+
+    let chars: Vec<char> = sentence.chars().collect();
+    if chars.len() < 6 {
+        return Vec::new();
+    }
+    let quoted = voice_quoted_mask(&chars);
+    let mut proposals: Vec<String> = Vec::new();
+
+    // 1. Adjacent false-start introducers (`如果比如` / `或者还是` / `因为其实`): propose dropping
+    //    the abandoned first introducer so `BI-12L` verifies perplexity gain.
+    for &first in FALSE_START_FIRST {
+        let f_pat: Vec<char> = first.chars().collect();
+        let f_len = f_pat.len();
+        if chars.len() <= f_len + 3 {
+            continue;
+        }
+        for i in 0..=chars.len() - f_len {
+            if proposals.len() >= MAX_PROPOSALS {
+                return proposals;
+            }
+            if quoted[i..i + f_len].iter().any(|&q| q) || chars[i..i + f_len] != f_pat[..] {
+                continue;
+            }
+            let mut next_pos = i + f_len;
+            if next_pos < chars.len() && matches!(chars[next_pos], '，' | ',' | '、') {
+                next_pos += 1;
+            }
+            let tail: String = chars[next_pos..(next_pos + 3).min(chars.len())]
+                .iter()
+                .collect();
+            if !FALSE_START_SECOND.iter().any(|s| tail.starts_with(s)) {
+                continue;
+            }
+            let mut cand_chars = Vec::with_capacity(chars.len());
+            cand_chars.extend_from_slice(&chars[..i]);
+            cand_chars.extend_from_slice(&chars[next_pos..]);
+            let cand = tidy_voice_clause_punct(&cand_chars.into_iter().collect::<String>());
+            if cand != sentence && cand.chars().count() >= 3 && !proposals.contains(&cand) {
+                proposals.push(cand);
+            }
+        }
+    }
+
+    // 2. Ambiguous discourse fillers (`那个`, `这个`, `就是`, `其实`, `然后`, `的话`).
+    for &filler in AMBIGUOUS_FILLERS {
+        let pat: Vec<char> = filler.chars().collect();
+        let len = pat.len();
+        if chars.len() <= len + 2 {
+            continue;
+        }
+        for i in 0..=chars.len() - len {
+            if proposals.len() >= MAX_PROPOSALS {
+                return proposals;
+            }
+            if quoted[i..i + len].iter().any(|&q| q) || chars[i..i + len] != pat[..] {
+                continue;
+            }
+            let prev_is_comma = i > 0 && matches!(chars[i - 1], '，' | ',' | '、');
+            let next_is_comma = i + len < chars.len() && matches!(chars[i + len], '，' | ',' | '、');
+
+            let mut del_start = i;
+            let mut del_end = i + len;
+            if prev_is_comma && !next_is_comma {
+                del_start -= 1;
+            } else if next_is_comma {
+                del_end += 1;
+            }
+
+            let mut cand_chars = Vec::with_capacity(chars.len());
+            cand_chars.extend_from_slice(&chars[..del_start]);
+            cand_chars.extend_from_slice(&chars[del_end..]);
+            let cand = tidy_voice_clause_punct(&cand_chars.into_iter().collect::<String>());
+            if cand != sentence
+                && cand.chars().count() >= 3
+                && !proposals.contains(&cand)
+            {
+                proposals.push(cand);
+            }
+        }
+    }
+    proposals
+}
+
+/// Applies `BI-12L` perplexity-gated semantic filler pruning to one sentence (`<= 2` passes,
+/// strictly accepting deletions only when per-character mean log-probability improves by at least
+/// `0.14` nats/char).
+fn prune_sentence_fillers_with_lm(
+    worker: &AsyncRerankHandle,
+    left_context: &str,
+    sentence: &str,
+) -> String {
+    const MIN_MEAN_LP_GAIN: f32 = 0.14;
+
+    let mut current = sentence.to_string();
+    for _pass in 0..2 {
+        let proposals = generate_filler_deletion_proposals(&current);
+        if proposals.is_empty() {
+            break;
+        }
+        let mut batch = Vec::with_capacity(1 + proposals.len());
+        batch.push(current.clone());
+        batch.extend(proposals);
+
+        let scores =
+            worker.score_mean_char_logprob_sync(left_context, &batch, Some(Duration::from_millis(45)));
+        let Some(Some(base_lp)) = scores.first().copied() else {
+            break;
+        };
+
+        let mut best_idx = 0usize;
+        let mut best_lp = base_lp;
+        for (idx, score) in scores.iter().enumerate().skip(1) {
+            if let Some(lp) = *score
+                && lp >= base_lp + MIN_MEAN_LP_GAIN
+                && lp > best_lp
+            {
+                best_lp = lp;
+                best_idx = idx;
+            }
+        }
+        if best_idx == 0 {
+            break;
+        }
+        current = batch.swap_remove(best_idx);
+    }
+    current
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3252,6 +3617,34 @@ mod tests {
                 .all(|c| c.kind != MatchKind::Emoji),
             "Disabled config must not inject emojis: {:?}",
             disabled.candidates
+        );
+    }
+
+    #[test]
+    fn test_voice_custom_fillers_and_proposals() {
+        // Custom fillers strip unquoted occurrences and clean dangling commas while preserving
+        // quoted mentions.
+        assert_eq!(
+            strip_custom_voice_fillers("可以，那个发布了。", "那个, 就是说"),
+            "可以发布了。"
+        );
+        assert_eq!(
+            strip_custom_voice_fillers("我说的词儿是“那个”，可以发布了。", "那个"),
+            "我说的词儿是“那个”，可以发布了。"
+        );
+        // Never erase the entire utterance if it only contains the custom filler.
+        assert_eq!(strip_custom_voice_fillers("那个。", "那个"), "那个。");
+
+        // Ambiguous filler proposal generator produces clean deletion variants outside quotes.
+        let props = generate_filler_deletion_proposals("可以，那个发布了。");
+        assert!(
+            props.iter().any(|p| p == "可以发布了。"),
+            "expected filler deletion proposal in {props:?}"
+        );
+        let quoted_props = generate_filler_deletion_proposals("我说的词儿是“那个”。");
+        assert!(
+            quoted_props.is_empty(),
+            "quoted filler must not generate deletion proposals: {quoted_props:?}"
         );
     }
 }

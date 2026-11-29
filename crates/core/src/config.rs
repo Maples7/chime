@@ -81,6 +81,11 @@ pub struct VoiceConfig {
     pub context_biasing: bool,
     /// Maximum single-utterance recording duration in seconds (`10..=600`, default `180`).
     pub max_record_secs: u64,
+    /// Post-processing output style (`"raw"`, `"light_clean"` default, `"written_polish"`).
+    pub output_style: String,
+    /// Optional user-defined spoken filler words/phrases (comma/newline separated) evaluated under
+    /// `written_polish` via resident `BI-12L` semantic scoring.
+    pub custom_fillers: String,
 }
 
 impl Default for VoiceConfig {
@@ -91,6 +96,8 @@ impl Default for VoiceConfig {
             live_preview: true,
             context_biasing: true,
             max_record_secs: 180,
+            output_style: "light_clean".to_string(),
+            custom_fillers: String::new(),
         }
     }
 }
@@ -267,6 +274,8 @@ impl ChimeConfig {
         cfg.tier2_margin_threshold = cfg.tier2_margin_threshold.clamp(0.5, 10.0);
         cfg.tier2_alpha = cfg.tier2_alpha.clamp(0.0, 1.0);
         cfg.voice.max_record_secs = cfg.voice.max_record_secs.clamp(10, 600);
+        cfg.voice.output_style = normalize_voice_output_style(&cfg.voice.output_style);
+        cfg.voice.custom_fillers = cfg.voice.custom_fillers.trim().to_string();
         Ok(cfg)
     }
 
@@ -301,9 +310,19 @@ impl ChimeConfig {
         clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
         clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
         clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 600);
+        clean.voice.output_style = normalize_voice_output_style(&clean.voice.output_style);
+        clean.voice.custom_fillers = clean.voice.custom_fillers.trim().to_string();
         let encoded = toml::to_string_pretty(&clean)?;
         std::fs::write(path, encoded)?;
         Ok(())
+    }
+}
+
+fn normalize_voice_output_style(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "raw" => "raw".to_string(),
+        "written_polish" | "written" | "polish" => "written_polish".to_string(),
+        _ => "light_clean".to_string(),
     }
 }
 
@@ -338,6 +357,8 @@ tier2_alpha = -0.5
         assert!(defaults.voice.context_biasing);
         assert_eq!(defaults.voice.hotkey, "right_option");
         assert_eq!(defaults.voice.max_record_secs, 180);
+        assert_eq!(defaults.voice.output_style, "light_clean");
+        assert_eq!(defaults.voice.custom_fillers, "");
 
         let voice_clamped = ChimeConfig::from_toml_str(
             r#"
@@ -346,12 +367,24 @@ enabled = true
 hotkey = "fn"
 live_preview = false
 max_record_secs = 9999
+output_style = "WRITTEN_POLISH"
+custom_fillers = "  那个, 就是说  "
 "#,
         )?;
         assert!(voice_clamped.voice.enabled);
         assert_eq!(voice_clamped.voice.hotkey, "fn");
         assert!(!voice_clamped.voice.live_preview);
         assert_eq!(voice_clamped.voice.max_record_secs, 600);
+        assert_eq!(voice_clamped.voice.output_style, "written_polish");
+        assert_eq!(voice_clamped.voice.custom_fillers, "那个, 就是说");
+
+        let voice_fallback = ChimeConfig::from_toml_str(
+            r#"
+[voice]
+output_style = "unknown_mode"
+"#,
+        )?;
+        assert_eq!(voice_fallback.voice.output_style, "light_clean");
         Ok(())
     }
 }

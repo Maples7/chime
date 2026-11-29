@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use crate::VoiceError;
+use crate::{VoiceError, VoiceOutputStyle};
 
 /// Maximum single protocol frame size (`16 MiB`, plenty for 1 s PCM chunks or text replies).
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -25,6 +25,9 @@ pub enum HostMsg {
         live_preview: bool,
         /// Maximum recording duration in seconds.
         max_record_secs: u64,
+        /// Post-processing output style (`raw`, `light_clean`, `written_polish`).
+        #[serde(default)]
+        output_style: VoiceOutputStyle,
     },
     /// Appends a chunk of `16 kHz` mono `f32` PCM samples (binary payload follows header).
     AudioChunk,

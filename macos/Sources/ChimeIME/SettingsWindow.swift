@@ -314,9 +314,28 @@ struct ChimeSettingsView: View {
                     LabeledContent(
                         "端侧神经解码引擎",
                         value: (status.neural_loaded || CoreMLStatefulReranker.shared.isLoaded)
-                            ? "Qwen3 BI-18L 混合精度 MLX Metal 已就绪（激活 \(status.active_loras ?? 0) 个 LoRA）"
+                            ? "Qwen3 BI-12L MLX Metal 已就绪（v\(updater.installedBaseModelVersion ?? "0.17.1") · 激活 \(status.active_loras ?? 0) 个 LoRA）"
                             : "统计双轨模式"
                     )
+                    if let baseUpd = updater.availableBaseModelUpdate {
+                        HStack {
+                            Text("发现新版基础神经模型 v\(baseUpd.effectiveBaseModelVersion)（独立热更新，无需重装应用）")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            if updater.isUpdatingBaseModel {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Button("热更新基础模型") {
+                                    updater.installOrUpdateBaseModel {
+                                        self.status = ChimeEngineBridge.shared.getStatus()
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
                     LabeledContent(
                         "高精度重排器 (Two-Tier)",
                         value: (status.tier2_loaded ?? false)
@@ -544,10 +563,27 @@ struct ChimeSettingsView: View {
                     Text("Fn / 🌐").tag("fn")
                 }
 
+                Picker("输出风格", selection: $config.voice.output_style) {
+                    Text("原始转写（原样保留口语与语气词）").tag("raw")
+                    Text("轻度清洗（推荐 · 去语气词/修标点/数字 ITN）").tag("light_clean")
+                    Text("书面润色（更精简 + BI-12L 语义过滤口头禅）").tag("written_polish")
+                }
+
+                if config.voice.output_style != "raw" {
+                    TextField(
+                        "自定义过滤口头禅",
+                        text: $config.voice.custom_fillers,
+                        prompt: Text("可选，逗号分隔，如：那个, 就是说, 然后呢")
+                    )
+                    Text("仅在非引号内生效（例如说出「我说的词儿是“那个”」不会被误删）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Toggle("边说边流式出字（录音时实时预览，松键输出完整标点稿）", isOn: $config.voice.live_preview)
                 Toggle("个人词库与语境偏置（注入本地常用实体与近期上下文，提升专名识别）", isOn: $config.voice.context_biasing)
 
-                Text("按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 约 0.3 秒开始录音，松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；空闲 2 分钟自动退出推理子进程，100% 释放统一内存。")
+                Text("按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；空闲 2 分钟自动退出推理子进程，100% 释放统一内存。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -581,9 +617,16 @@ struct ChimeSettingsView: View {
                         }
                         .controlSize(.small)
                     } else if voiceModels.installed {
-                        Text("已安装（本地占用 \(voiceModels.formattedDiskUsage)）")
+                        Text("已安装 v\(voiceModels.installedVersion ?? "0.19.0")（本地占用 \(voiceModels.formattedDiskUsage)）")
                             .foregroundStyle(.green)
                         Spacer()
+                        if let nextVoiceVer = voiceModels.availableUpdateVersion(manifest: updater.latestManifest) {
+                            Button("热更新至 v\(nextVoiceVer)") {
+                                voiceModels.downloadOfficialPack()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
                         Button("清理模型…", role: .destructive) {
                             confirmRemoveVoiceModel = true
                         }

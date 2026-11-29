@@ -16,7 +16,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    VoiceError,
+    VoiceError, VoiceOutputStyle,
     mel::{SAMPLE_RATE, compute_level},
     protocol::{HostMsg, WorkerMsg, read_worker_msg, write_json_frame, write_pcm_frame},
 };
@@ -83,6 +83,8 @@ pub struct StartSessionRequest {
     pub live_preview: bool,
     /// Maximum utterance duration in seconds.
     pub max_record_secs: u64,
+    /// Post-processing style (`raw`, `light_clean`, `written_polish`).
+    pub output_style: VoiceOutputStyle,
 }
 
 enum OutboundCmd {
@@ -472,6 +474,7 @@ fn supervisor_loop(rx: &mpsc::Receiver<OutboundCmd>, shared: &Mutex<SharedState>
                         system_prompt: req.system_prompt,
                         live_preview: req.live_preview,
                         max_record_secs: req.max_record_secs,
+                        output_style: req.output_style,
                     };
                     if let Err(e) = write_json_frame(&mut w.stdin, &init_msg) {
                         let mut g = lock(shared);

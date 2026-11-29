@@ -159,13 +159,17 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
     public var live_preview: Bool
     public var context_biasing: Bool
     public var max_record_secs: UInt64
+    public var output_style: String
+    public var custom_fillers: String
 
     public static let `default` = ChimeVoiceConfigDTO(
         enabled: false,
         hotkey: "right_option",
         live_preview: true,
         context_biasing: true,
-        max_record_secs: 180
+        max_record_secs: 180,
+        output_style: "light_clean",
+        custom_fillers: ""
     )
 
     public init(
@@ -173,13 +177,17 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         hotkey: String = "right_option",
         live_preview: Bool = true,
         context_biasing: Bool = true,
-        max_record_secs: UInt64 = 180
+        max_record_secs: UInt64 = 180,
+        output_style: String = "light_clean",
+        custom_fillers: String = ""
     ) {
         self.enabled = enabled
         self.hotkey = hotkey
         self.live_preview = live_preview
         self.context_biasing = context_biasing
         self.max_record_secs = max_record_secs
+        self.output_style = output_style
+        self.custom_fillers = custom_fillers
     }
 
     public init(from decoder: Decoder) throws {
@@ -190,6 +198,8 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         self.live_preview = try c.decodeIfPresent(Bool.self, forKey: .live_preview) ?? d.live_preview
         self.context_biasing = try c.decodeIfPresent(Bool.self, forKey: .context_biasing) ?? d.context_biasing
         self.max_record_secs = try c.decodeIfPresent(UInt64.self, forKey: .max_record_secs) ?? d.max_record_secs
+        self.output_style = try c.decodeIfPresent(String.self, forKey: .output_style) ?? d.output_style
+        self.custom_fillers = try c.decodeIfPresent(String.self, forKey: .custom_fillers) ?? d.custom_fillers
     }
 }
 
@@ -688,6 +698,19 @@ public final class ChimeEngineBridge {
         guard let handle else { return "" }
         let sid = slots[controllerKey]?.sessionId ?? 0
         guard let ptr = chime_voice_bias_prompt(handle, sid) else { return "" }
+        defer { chime_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    /// Applies user custom fillers and optional `BI-12L` perplexity-gated written-prose polishing
+    /// to a finalized voice transcript before committing to the client app.
+    public func polishVoiceTranscript(controllerKey: ObjectIdentifier?, transcript: String) -> String {
+        guard let handle, !transcript.isEmpty else { return transcript }
+        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        let ptr: UnsafeMutablePointer<CChar>? = transcript.withCString { cStr in
+            chime_voice_polish_transcript(handle, sid, cStr)
+        }
+        guard let ptr else { return transcript }
         defer { chime_string_free(ptr) }
         return String(cString: ptr)
     }

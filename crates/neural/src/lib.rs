@@ -173,7 +173,18 @@ impl SafetensorsReranker {
         model_dir: &Path,
         loras: &[LoraMountSpec],
     ) -> Result<Self, NeuralError> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let bundle_resources_metallib = exe_dir
+            .as_ref()
+            .and_then(|d| d.parent())
+            .map(|c| c.join("Resources").join("mlx.metallib"));
+        let exe_sibling_metallib = exe_dir.map(|d| d.join("mlx.metallib"));
+
         for candidate in [
+            bundle_resources_metallib,
+            exe_sibling_metallib,
             Some(model_dir.join("mlx.metallib")),
             model_dir.parent().map(|p| p.join("mlx.metallib")),
         ]
@@ -1185,6 +1196,90 @@ impl SafetensorsReranker {
                     (lp - mean_lp) * eff_scale
                 } else {
                     0.0
+                }
+            })
+            .collect()
+    }
+
+    /// Computes exact length-normalized per-character mean log-probability
+    /// (`log P(text | left_context) / char_len`) for variable-length candidate comparisons (e.g.
+    /// perplexity-gated voice filler pruning). Returns `None` for empty or OOV candidates.
+    pub fn score_mean_char_logprob(
+        &mut self,
+        left_context: &str,
+        candidate_texts: &[String],
+    ) -> Vec<Option<f32>> {
+        if candidate_texts.is_empty() {
+            return Vec::new();
+        }
+        let unk = self.vocab.unk_token;
+        let trimmed_ctx = left_context.trim();
+        let bounded_ctx: String = if trimmed_ctx.is_empty() {
+            "。".to_string()
+        } else {
+            let chars: Vec<char> = trimmed_ctx.chars().collect();
+            let start = chars.len().saturating_sub(96);
+            let slice: String = chars[start..].iter().collect();
+            if slice.starts_with('。') {
+                slice
+            } else {
+                format!("。{slice}")
+            }
+        };
+
+        let mut prefix_ids = self.vocab.encode(&bounded_ctx, false);
+        prefix_ids.retain(|&id| id != unk);
+        if prefix_ids.is_empty() {
+            prefix_ids.push(self.vocab.bos_token);
+        }
+
+        let mut valid_mask = Vec::with_capacity(candidate_texts.len());
+        let mut char_lens = Vec::with_capacity(candidate_texts.len());
+        let mut encoded = Vec::with_capacity(candidate_texts.len());
+        for text in candidate_texts {
+            let ids = self.vocab.encode(text, false);
+            let c_len = text.chars().filter(|c| !c.is_whitespace()).count().max(1);
+            let valid = !ids.is_empty() && !ids.contains(&unk);
+            valid_mask.push(valid);
+            char_lens.push(c_len);
+            encoded.push(if valid { ids } else { Vec::new() });
+        }
+
+        if !valid_mask.iter().any(|&v| v) {
+            return vec![None; candidate_texts.len()];
+        }
+
+        let lora_scales = self
+            .mlx_model
+            .compute_lora_scales("", left_context, candidate_texts);
+        if self
+            .mlx_model
+            .ensure_prefix_cached_with_scales(&prefix_ids, &lora_scales, &mut self.kv_cache)
+            .is_err()
+        {
+            return vec![None; candidate_texts.len()];
+        }
+
+        let Ok(joint_lps) = self.mlx_model.score_candidates_with_closure(
+            &self.kv_cache,
+            &encoded,
+            &lora_scales,
+            &self.closure_token_ids,
+            0.0,
+        ) else {
+            return vec![None; candidate_texts.len()];
+        };
+
+        joint_lps
+            .into_iter()
+            .zip(char_lens)
+            .zip(valid_mask)
+            .map(|((lp, c_len), valid)| {
+                #[allow(clippy::cast_precision_loss)]
+                if valid && lp.is_finite() {
+                    Some(lp / (c_len as f32))
+                } else {
+                    None
                 }
             })
             .collect()

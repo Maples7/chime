@@ -1,17 +1,56 @@
-//! Conservative bilingual disfluency / filler-word cleanup for offline ASR transcripts.
+//! Conservative bilingual disfluency / filler-word cleanup and ITN for offline ASR transcripts.
 //!
-//! Removes standalone hesitation fillers (`呃`, `额`, `嗯`, `啊`, `诶`, `欸`, `唔`, `um`, `uh`,
-//! `ah`, `erm`, `hmm`, …) when they occur at clean clause or utterance boundaries, while
-//! preserving sentence-final modal particles (`好啊`, `是啊`), real lexical words (`额头`, `金额`,
-//! `umbrella`, `ahead`), and single-word replies (`嗯。`, `啊？`).
+//! Supports three user-selectable [`VoiceOutputStyle`] tiers:
+//! - [`VoiceOutputStyle::Raw`]: verbatim ASR output with zero rule rewriting.
+//! - [`VoiceOutputStyle::LightClean`] (default): removes standalone hesitation fillers (`呃`, `嗯`,
+//!   `啊`, `额`, `唔`, `诶`, `um`, `uh`, discourse `那`), repairs obvious pause-induced mid-clause
+//!   periods (`但是。这个`, `改输入法的。一些`) and stutter duplicates, and applies spoken
+//!   version/decimal + alphanumeric code ITN (`0.19.1`, `P0到P2`, `G4`, `A100`).
+//! - [`VoiceOutputStyle::WrittenPolish`]: builds on `LightClean` with deeper spoken-filler cleanup
+//!   (plus user custom fillers) and is paired with `BI-12L` perplexity-gated semantic pruning in
+//!   `chime-core`.
 
-/// Cleans standalone Chinese and English hesitation fillers from a transcript without altering
-/// meaningful words or emptying single-word replies.
+use serde::{Deserialize, Serialize};
+
+/// User-selectable post-processing style for offline voice dictation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceOutputStyle {
+    /// Verbatim ASR transcript without filler removal or ITN rewriting.
+    Raw,
+    /// Conservative hesitation-filler removal, pause-period repair, and ITN (default).
+    #[default]
+    LightClean,
+    /// Tighter written-prose polish (deeper spoken-filler cleanup + `BI-12L` semantic pruning).
+    WrittenPolish,
+}
+
+impl VoiceOutputStyle {
+    /// Parses a config string (`"raw"`, `"light_clean"`, `"written_polish"`), defaulting to
+    /// [`Self::LightClean`].
+    #[must_use]
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "raw" => Self::Raw,
+            "written_polish" | "written" | "polish" => Self::WrittenPolish,
+            _ => Self::LightClean,
+        }
+    }
+}
+
+/// Cleans standalone Chinese and English hesitation fillers using the default
+/// [`VoiceOutputStyle::LightClean`] policy.
 #[must_use]
 pub fn clean_transcript(raw: &str) -> String {
+    clean_transcript_with_style(raw, VoiceOutputStyle::LightClean)
+}
+
+/// Cleans an ASR transcript according to `style`.
+#[must_use]
+pub fn clean_transcript_with_style(raw: &str, style: VoiceOutputStyle) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
+    if trimmed.is_empty() || style == VoiceOutputStyle::Raw {
+        return trimmed.to_string();
     }
 
     let chars: Vec<char> = trimmed.chars().collect();
@@ -20,7 +59,7 @@ pub fn clean_transcript(raw: &str) -> String {
     let mut capitalize_next_ascii = false;
 
     while i < chars.len() {
-        // 1. Try Chinese hesitation filler run (1..=3 chars, e.g. `呃`, `呃呃`, `嗯`, `啊`).
+        // 1. Try Chinese hesitation filler run (1..=3 chars, e.g. `呃`, `呃呃`, `嗯`, `啊`, `那`).
         if let Some((next_i, stripped_had_sentence_start)) = try_match_zh_filler(&chars, i, &out) {
             if stripped_had_sentence_start {
                 capitalize_next_ascii = true;
@@ -57,8 +96,14 @@ pub fn clean_transcript(raw: &str) -> String {
     } else {
         trimmed.to_string()
     };
-    let with_dotted = normalize_spoken_dotted_numbers(&base);
-    normalize_alphanumeric_codes(&with_dotted)
+    let repaired = repair_pause_periods_and_stutters(&base);
+    let with_dotted = normalize_spoken_dotted_numbers(&repaired);
+    let with_codes = normalize_alphanumeric_codes(&with_dotted);
+    if style == VoiceOutputStyle::WrittenPolish {
+        polish_spoken_clauses(&with_codes)
+    } else {
+        with_codes
+    }
 }
 
 fn is_sentence_boundary(c: char) -> bool {
@@ -688,9 +733,288 @@ fn normalize_alphanumeric_codes(input: &str) -> String {
     out
 }
 
+/// Repairs obvious ASR pause-induced mid-clause periods (`但是。这个` -> `但是，这个`,
+/// `改输入法的。一些` -> `改输入法的一些`, `去掉很多。口语化的` -> `去掉很多口语化的`),
+/// repeated spoken stutters (`那个那个` -> `那个`, `输输出` -> `输出`, `古籍，古籍字` -> `古籍字`),
+/// and spoken self-correction false starts (`如果比如说是` -> `比如说是`).
+#[allow(clippy::too_many_lines)]
+fn repair_pause_periods_and_stutters(input: &str) -> String {
+    const CONJ_TO_COMMA: &[&str] = &[
+        "但是。", "不过。", "而且。", "并且。", "因为。", "所以。", "如果。", "假如。", "要是。",
+        "另外。", "然后。", "虽然。", "尽管。",
+    ];
+    const DE_PERIOD_CONTINUATIONS: &[&str] = &[
+        "的。一些",
+        "的。东西",
+        "的。问题",
+        "的。地方",
+        "的。时候",
+        "的。结果",
+        "的。效果",
+        "的。模型",
+        "的。内容",
+        "的。表达",
+        "的。话",
+        "一些。问题",
+        "一些。情况",
+        "很多。口语",
+        "很多。东西",
+        "很多。问题",
+        "很多。地方",
+        "很多。时候",
+        "非常。多",
+        "更加。书面",
+        "更加。舒服",
+    ];
+    const PAUSE_PERIOD_TO_COMMA: &[(&str, &str)] = &[
+        ("一些。就是", "一些，就是"),
+        ("一些。比如", "一些，比如"),
+    ];
+    const FALSE_START_REPAIRS: &[(&str, &str)] = &[
+        ("如果，比如", "比如"),
+        ("如果比如", "比如"),
+        ("假如，比如", "比如"),
+        ("假如比如", "比如"),
+        ("要是，比如", "比如"),
+        ("要是比如", "比如"),
+        ("就是，比如", "比如"),
+        ("就是比如", "比如"),
+        ("然后，比如", "比如"),
+        ("然后比如", "比如"),
+        ("但是，不过", "不过"),
+        ("但是不过", "不过"),
+    ];
+
+    // 1. Collapse repeated discourse/conjunction stutters (`那个那个`, `如果如果`, `比如比如`, …).
+    let mut text = input.to_string();
+    for dup in [
+        "那个那个",
+        "这个这个",
+        "就是就是",
+        "然后然后",
+        "其实其实",
+        "如果如果",
+        "比如比如",
+        "因为因为",
+        "但是但是",
+        "所以所以",
+        "我们我们",
+    ] {
+        let half = &dup[..dup.len() / 2];
+        while text.contains(dup) {
+            text = text.replace(dup, half);
+        }
+    }
+    // Common single-char technical/verb stutter (`输输出` -> `输出`, `模模型` -> `模型`).
+    for (stutter, clean) in [
+        ("输输出", "输出"),
+        ("输输入", "输入"),
+        ("模模型", "模型"),
+        ("语语音", "语音"),
+        ("问问题", "问题"),
+        ("系系统", "系统"),
+    ] {
+        if text.contains(stutter) {
+            text = text.replace(stutter, clean);
+        }
+    }
+
+    // 2. Collapse spoken false-start introducers (`如果比如说是` -> `比如说是`) outside quotes.
+    for &(pat, repl) in FALSE_START_REPAIRS {
+        if text.contains(pat) {
+            text = replace_outside_quotes(&text, pat, repl);
+        }
+    }
+
+    // 3. Collapse cross-comma phrase restarts (`这种大量的古籍，古籍字` -> `这种大量的古籍字`,
+    //    `回退，回退机制` -> `回退机制`) outside quotes.
+    text = collapse_comma_prefix_restarts(&text);
+
+    // 4. Replace spurious period immediately after a conjunction (`但是。` -> `但是，`) when more
+    //    text follows.
+    for pat in CONJ_TO_COMMA {
+        let repl = &pat[..pat.len() - '。'.len_utf8()];
+        let mut next = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(pos) = rest.find(pat) {
+            next.push_str(&rest[..pos]);
+            let after = &rest[pos + pat.len()..];
+            if after.trim().is_empty() {
+                next.push_str(pat);
+            } else {
+                next.push_str(repl);
+                next.push('，');
+            }
+            rest = after;
+        }
+        next.push_str(rest);
+        text = next;
+    }
+
+    for &(pat, repl) in PAUSE_PERIOD_TO_COMMA {
+        if text.contains(pat) {
+            text = replace_outside_quotes(&text, pat, repl);
+        }
+    }
+
+    // 5. Drop spurious period after `的` or degree adverbs (`很多`/`非常`/`更加`/`比较`) when
+    //    directly followed by a continuing noun phrase (`改输入法的。一些` -> `改输入法的一些`,
+    //    `去掉很多。口语化的` -> `去掉很多口语化的`).
+    for pat in DE_PERIOD_CONTINUATIONS {
+        if text.contains(pat) {
+            let fixed = pat.replace('。', "");
+            text = text.replace(pat, &fixed);
+        }
+    }
+
+    text
+}
+
+fn is_cjk_hanzi(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+
+fn quoted_char_mask(chars: &[char]) -> Vec<bool> {
+    let mut mask = vec![false; chars.len()];
+    let mut cjk_depth = 0usize;
+    let mut in_ascii_dq = false;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '“' | '「' | '『') {
+            cjk_depth += 1;
+            mask[idx] = true;
+            continue;
+        }
+        if matches!(ch, '”' | '」' | '』') {
+            mask[idx] = true;
+            cjk_depth = cjk_depth.saturating_sub(1);
+            continue;
+        }
+        if ch == '"' {
+            in_ascii_dq = !in_ascii_dq;
+            mask[idx] = true;
+            continue;
+        }
+        mask[idx] = cjk_depth > 0 || in_ascii_dq;
+    }
+    mask
+}
+
+fn replace_outside_quotes(input: &str, pat: &str, repl: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let pat_chars: Vec<char> = pat.chars().collect();
+    let plen = pat_chars.len();
+    if plen == 0 || chars.len() < plen {
+        return input.to_string();
+    }
+    let quoted = quoted_char_mask(&chars);
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + plen <= chars.len()
+            && !quoted[i..i + plen].iter().any(|&q| q)
+            && chars[i..i + plen] == pat_chars[..]
+        {
+            out.push_str(repl);
+            i += plen;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Collapses spoken cross-comma prefix restarts like `古籍，古籍字` -> `古籍字` and
+/// `回退，回退机制` -> `回退机制`, while preserving quoted text and natural greetings/affirmations.
+fn collapse_comma_prefix_restarts(input: &str) -> String {
+    const PROTECTED_REPEATS: &[&str] = &[
+        "你好", "谢谢", "好的", "是的", "对的", "没错", "加油", "哈哈", "拜拜",
+    ];
+    let chars: Vec<char> = input.chars().collect();
+    if chars.len() < 6 {
+        return input.to_string();
+    }
+    let quoted = quoted_char_mask(&chars);
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let mut skipped = false;
+        if !quoted[i] && is_cjk_hanzi(chars[i]) {
+            for len in (2..=4).rev() {
+                // Match `X` + (`，` | `、`) + `X` + `<continuing CJK char>`.
+                if i + len * 2 + 1 < chars.len()
+                    && matches!(chars[i + len], '，' | '、')
+                    && is_cjk_hanzi(chars[i + len * 2 + 1])
+                    && chars[i..i + len].iter().all(|&c| is_cjk_hanzi(c))
+                    && !quoted[i..=i + len * 2].iter().any(|&q| q)
+                    && chars[i..i + len] == chars[(i + len + 1)..=(i + len * 2)]
+                {
+                    let phrase: String = chars[i..i + len].iter().collect();
+                    if !PROTECTED_REPEATS.contains(&phrase.as_str()) {
+                        // Skip the aborted first `X，` so only the completed `X<cont>` remains.
+                        i += len + 1;
+                        skipped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !skipped {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Applies deterministic written-style cleanup for [`VoiceOutputStyle::WrittenPolish`] before
+/// optional `BI-12L` perplexity-gated semantic filler pruning in `chime-core`.
+fn polish_spoken_clauses(input: &str) -> String {
+    let mut text = input.to_string();
+    // 1. Remove standalone punctuated `，那个，` / `^那个，` and spoken padding phrases.
+    for (pat, repl) in [
+        ("，那个，", "，"),
+        ("。那个，", "。"),
+        ("，就是说，", "，"),
+        ("，就是说", "，"),
+        ("，对吧？", "。"),
+        ("，对吧，", "，"),
+        ("，是吧？", "。"),
+        ("，是吧，", "，"),
+        ("呢呀什么的", "之类的"),
+        ("，这样。", "。"),
+    ] {
+        if text.contains(pat) {
+            text = text.replace(pat, repl);
+        }
+    }
+    if let Some(rest) = text.strip_prefix("那个，") {
+        text = rest.to_string();
+    }
+    // 2. Strip high-confidence clause-boundary `，那个` when followed directly by a verb/adverb
+    //    (`可以，那个发布了` -> `可以发布了`, `觉得，那个可以先` -> `觉得可以先`).
+    for verb in [
+        "发布", "开始", "试", "做", "看", "跑", "改", "加", "删", "换", "发", "提", "合并",
+        "升级", "下载", "安装", "可以", "应该", "需要", "直接", "先", "再", "把",
+    ] {
+        let pat = format!("，那个{verb}");
+        if text.contains(&pat) {
+            text = text.replace(&pat, verb);
+        }
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let tidied = tidy_punctuation(&chars);
+    if has_meaningful_content(&tidied) {
+        tidied
+    } else {
+        input.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::clean_transcript;
+    use super::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style};
 
     #[test]
     fn removes_chinese_hesitation_fillers_reported_in_live_test() {
@@ -772,6 +1096,28 @@ mod tests {
     }
 
     #[test]
+    fn repairs_pause_periods_stutters_and_supports_three_output_styles() {
+        let raw = "鉴于很多时候我们只是改输入法的。一些 bug 呢呀什么的，但是。这个输输出的这个结果，可以，那个发布了。去掉很多。口语化的表达。";
+        assert_eq!(
+            clean_transcript_with_style(raw, VoiceOutputStyle::Raw),
+            raw
+        );
+        let light = clean_transcript_with_style(raw, VoiceOutputStyle::LightClean);
+        assert!(light.contains("改输入法的一些"));
+        assert!(light.contains("但是，这个输出"));
+        assert!(light.contains("去掉很多口语化的表达"));
+
+        let polished = clean_transcript_with_style(raw, VoiceOutputStyle::WrittenPolish);
+        assert!(polished.contains("可以发布了"));
+        assert!(polished.contains("之类的"));
+        // Real demonstratives must remain untouched even in WrittenPolish.
+        assert_eq!(
+            clean_transcript_with_style("把那个模型挪掉，那个方案不错。", VoiceOutputStyle::WrittenPolish),
+            "把那个模型挪掉，那个方案不错。"
+        );
+    }
+
+    #[test]
     fn removes_english_hesitation_fillers_and_fixes_capitalization() {
         assert_eq!(
             clean_transcript("Um, I think, uh, we can ship this. Ah, let's check."),
@@ -814,6 +1160,25 @@ mod tests {
                 "今天下午三点半，明天早上八点十五出发，现在两点钟，零点十五分到了，他有一点累。"
             ),
             "今天下午三点半，明天早上八点十五出发，现在两点钟，零点十五分到了，他有一点累。"
+        );
+    }
+
+    #[test]
+    fn repairs_false_start_self_corrections_and_comma_prefix_restarts() {
+        assert_eq!(
+            clean_transcript(
+                "如果遇到苹方字符集未收录的极生僻字，如果比如说是Unicode扩展B、C、D。这种大量的古籍，古籍字或者人名地名用字。"
+            ),
+            "如果遇到苹方字符集未收录的极生僻字，比如说是Unicode扩展B、C、D。这种大量的古籍字或者人名地名用字。"
+        );
+        assert_eq!(
+            clean_transcript("我在思考的过程中会有一些。就是思维的回退。"),
+            "我在思考的过程中会有一些，就是思维的回退。"
+        );
+        // Quoted mentions and greetings must stay untouched.
+        assert_eq!(
+            clean_transcript("一开始是说：“如果”，然后又改口说：“比如说。”你好，你好吗？"),
+            "一开始是说：“如果”，然后又改口说：“比如说。”你好，你好吗？"
         );
     }
 }

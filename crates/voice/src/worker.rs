@@ -14,20 +14,23 @@ use std::{
 };
 
 use crate::{
-    VoiceError,
+    VoiceError, VoiceOutputStyle,
     mel::{SAMPLE_RATE, find_low_energy_split, has_speech_energy},
     model::{Qwen3AsrEngine, StreamCache},
-    postprocess::clean_transcript,
+    postprocess::clean_transcript_with_style,
     protocol::{HostMsg, InboundHostFrame, WorkerMsg, read_host_frame, write_json_frame},
 };
 
 /// Default idle warm-residency timeout (`120` seconds) before the worker exits to reclaim RAM.
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 120;
 /// Minimum interval between incremental streaming preview decodes (`140 ms`, enabled by
-/// `LocalAgreement-2` stable-prefix parallel prefill + fused QKV/MLP).
+/// `LocalAgreement-2` stable-prefix parallel prefill).
 const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(140);
 /// Minimum newly captured audio (`0.14 s`) before triggering another live preview decode.
 const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 14) / 100;
+/// Minimum captured audio (`0.40 s`) before firing the very first preview so keydown pre-roll
+/// breath/clicks never trigger a silence prompt-echo hallucination.
+const FIRST_PREVIEW_MIN_SAMPLES: usize = (SAMPLE_RATE * 40) / 100;
 /// Maximum active audio window (`16 s`) before committing a low-energy prefix chunk.
 const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 16;
 /// Minimum prefix chunk length when rolling a long utterance (`10 s`).
@@ -38,6 +41,7 @@ const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 14;
 struct ActiveUtterance {
     system_prompt: String,
     live_preview: bool,
+    output_style: VoiceOutputStyle,
     max_samples: usize,
     total_samples: usize,
     committed_prefix: String,
@@ -49,12 +53,18 @@ struct ActiveUtterance {
 }
 
 impl ActiveUtterance {
-    fn new(system_prompt: String, live_preview: bool, max_record_secs: u64) -> Self {
+    fn new(
+        system_prompt: String,
+        live_preview: bool,
+        output_style: VoiceOutputStyle,
+        max_record_secs: u64,
+    ) -> Self {
         let clamped_secs = max_record_secs.clamp(10, 600);
         let max_samples = usize::try_from(clamped_secs).unwrap_or(180) * SAMPLE_RATE;
         Self {
             system_prompt,
             live_preview,
+            output_style,
             max_samples,
             total_samples: 0,
             committed_prefix: String::new(),
@@ -65,6 +75,28 @@ impl ActiveUtterance {
                 .unwrap_or_else(Instant::now),
             last_emitted: String::new(),
             stream_cache: StreamCache::default(),
+        }
+    }
+
+    fn effective_prompt(&self, native_written: bool) -> String {
+        if native_written && self.output_style == VoiceOutputStyle::WrittenPolish {
+            if self.system_prompt.trim().is_empty() {
+                "mode: written".to_string()
+            } else {
+                format!("mode: written\n{}", self.system_prompt)
+            }
+        } else {
+            self.system_prompt.clone()
+        }
+    }
+
+    fn effective_postprocess_style(&self, native_written: bool) -> VoiceOutputStyle {
+        if native_written && self.output_style == VoiceOutputStyle::WrittenPolish {
+            // Native Wave 2 model already outputs clean written prose end-to-end from audio
+            // prosody; skip legacy heuristic text rules!
+            VoiceOutputStyle::Raw
+        } else {
+            self.output_style
         }
     }
 
@@ -160,6 +192,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 system_prompt,
                 live_preview,
                 max_record_secs,
+                output_style,
             }) => {
                 let dir_path = PathBuf::from(&model_dir);
                 let needs_load =
@@ -185,6 +218,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 current = Some(ActiveUtterance::new(
                     system_prompt,
                     live_preview,
+                    output_style,
                     max_record_secs,
                 ));
                 write_json_frame(&mut stdout, &WorkerMsg::Ready)?;
@@ -224,11 +258,16 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             ROLL_MAX_SAMPLES,
                         );
                         let head = &utt.active_pcm[..split];
+                        let native_written = eng.supports_written_style();
+                        let eff_prompt = utt.effective_prompt(native_written);
+                        let eff_style = utt.effective_postprocess_style(native_written);
                         if has_speech_energy(head)
-                            && let Ok(seg_text) = eng.transcribe(head, &utt.system_prompt, 192)
+                            && let Ok(seg_text) = eng.transcribe(head, &eff_prompt, 192)
                         {
-                            utt.committed_prefix =
-                                clean_transcript(&utt.join_with_prefix(&seg_text));
+                            utt.committed_prefix = clean_transcript_with_style(
+                                &utt.join_with_prefix(&seg_text),
+                                eff_style,
+                            );
                         }
                         utt.active_pcm.drain(..split);
                         utt.last_preview_samples = 0;
@@ -237,25 +276,36 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
 
                     // Emit incremental streaming preview when live_preview is enabled and no
                     // Flush/Cancel arrived yet.
+                    let min_required_samples = if utt.last_preview_samples == 0 {
+                        FIRST_PREVIEW_MIN_SAMPLES
+                    } else {
+                        utt.last_preview_samples + STREAM_MIN_NEW_SAMPLES
+                    };
                     if pending_control.is_none()
                         && utt.live_preview
-                        && utt.active_pcm.len() >= utt.last_preview_samples + STREAM_MIN_NEW_SAMPLES
+                        && utt.active_pcm.len() >= min_required_samples
                         && utt.last_preview_at.elapsed() >= STREAM_PREVIEW_INTERVAL
                         && has_speech_energy(&utt.active_pcm)
                     {
                         utt.last_preview_samples = utt.active_pcm.len();
                         utt.last_preview_at = Instant::now();
                         let approx_secs = utt.active_pcm.len().div_ceil(SAMPLE_RATE);
-                        let preview_budget = (approx_secs * 14).clamp(32, 160);
+                        let preview_budget = (approx_secs * 10 + 12).clamp(24, 160);
+                        let native_written = eng.supports_written_style();
+                        let eff_prompt = utt.effective_prompt(native_written);
+                        let eff_style = utt.effective_postprocess_style(native_written);
                         match eng.transcribe_streaming(
                             &utt.active_pcm,
-                            &utt.system_prompt,
+                            &eff_prompt,
                             preview_budget,
                             &mut utt.stream_cache,
                             false,
                         ) {
                             Ok(tail) => {
-                                let combined = clean_transcript(&utt.join_with_prefix(&tail));
+                                let combined = clean_transcript_with_style(
+                                    &utt.join_with_prefix(&tail),
+                                    eff_style,
+                                );
                                 if combined != utt.last_emitted {
                                     utt.last_emitted.clone_from(&combined);
                                     write_json_frame(
@@ -326,7 +376,7 @@ fn finish_utterance<W: io::Write>(
         write_json_frame(
             stdout,
             &WorkerMsg::Final {
-                text: clean_transcript(&utt.committed_prefix),
+                text: clean_transcript_with_style(&utt.committed_prefix, utt.output_style),
             },
         )?;
         return Ok(());
@@ -335,16 +385,20 @@ fn finish_utterance<W: io::Write>(
     // Pad 200 ms of trailing silence for clean end-of-utterance punctuation.
     let mut final_pcm = utt.active_pcm.clone();
     final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
+    let native_written = eng.supports_written_style();
+    let eff_prompt = utt.effective_prompt(native_written);
+    let eff_style = utt.effective_postprocess_style(native_written);
 
     match eng.transcribe_streaming(
         &final_pcm,
-        &utt.system_prompt,
+        &eff_prompt,
         384,
         &mut utt.stream_cache,
         true,
     ) {
         Ok(tail) => {
-            let combined = clean_transcript(&utt.join_with_prefix(&tail));
+            let combined =
+                clean_transcript_with_style(&utt.join_with_prefix(&tail), eff_style);
             write_json_frame(stdout, &WorkerMsg::Final { text: combined })?;
         }
         Err(e) => {

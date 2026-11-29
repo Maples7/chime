@@ -488,6 +488,30 @@ pub unsafe extern "C" fn chime_voice_bias_prompt(
     CString::new(prompt.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
+/// Applies optional `BI-12L` perplexity-gated written-style filler pruning to a finalized voice
+/// transcript when `voice.output_style == "written_polish"`.
+///
+/// # Safety
+///
+/// `engine` must be valid; `transcript` must be a valid NUL-terminated UTF-8 string. Returned
+/// string must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_polish_transcript(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    transcript: *const c_char,
+) -> *mut c_char {
+    if engine.is_null() || transcript.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees valid NUL-terminated C string.
+    let text = unsafe { CStr::from_ptr(transcript) }.to_string_lossy();
+    // SAFETY: `engine` is valid and exclusively accessed on main thread.
+    let eng = unsafe { &mut *engine };
+    let polished = eng.inner.polish_voice_transcript(session_id, &text);
+    CString::new(polished.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
 /// Frees a C string returned by any `chime_*` FFI function.
 ///
 /// # Safety

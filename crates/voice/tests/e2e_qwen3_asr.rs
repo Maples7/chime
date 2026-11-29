@@ -2,7 +2,9 @@
 
 use std::{path::Path, time::Instant};
 
-use chime_voice::{Qwen3AsrEngine, SAMPLE_RATE, StreamCache, VoiceCoordinator, VoiceState};
+use chime_voice::{
+    Qwen3AsrEngine, SAMPLE_RATE, StreamCache, VoiceCoordinator, VoiceOutputStyle, VoiceState,
+};
 
 fn read_pcm16_wav(path: &Path) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap_or_default();
@@ -43,6 +45,7 @@ fn coordinator_rejects_missing_model_pack_cleanly() {
         system_prompt: String::new(),
         live_preview: true,
         max_record_secs: 60,
+        output_style: VoiceOutputStyle::LightClean,
     });
     assert!(err.is_err());
     assert_eq!(coord.snapshot().state, VoiceState::Idle);

@@ -18,8 +18,12 @@ export MACOSX_DEPLOYMENT_TARGET
 CMAKE_OSX_DEPLOYMENT_TARGET := 14.0
 export CMAKE_OSX_DEPLOYMENT_TARGET
 VERSION := $(shell cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].version')
+BASE_MODEL_VERSION ?= 0.17.1
+BASE_MODEL_RELEASE_TAG ?= v$(VERSION)
 PACKS_VERSION ?= 0.17.1
 PACKS_RELEASE_TAG ?= v0.17.1
+VOICE_MODEL_VERSION ?= 0.19.0
+APP_LITE_BUNDLE := $(DIST_DIR)/lite/Chime.app
 CARGO_TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
 JIEBA_DICT := $(shell ls -1 $(HOME)/.cargo/registry/src/*/jieba-rs-*/src/data/dict.txt 2>/dev/null | tail -n 1)
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
@@ -42,7 +46,7 @@ else \
 fi
 endef
 
-.PHONY: build test lint fmt build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle build-public-packs release-artifacts release-notarize install-macos paper paper-arxiv clean
+.PHONY: build test lint fmt build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos paper paper-arxiv clean
 
 build:
 	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --workspace --all-targets
@@ -152,6 +156,7 @@ macos-bundle: build-core-dict build-icons swift-build
 	@cp "$(APP_ICON_ICNS)" "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"
 	@cp "$(CORE_DICT)" "$(APP_BUNDLE)/Contents/Resources/core.imedict"
 	@cp -R "$(BASE_NEURAL_DIR)" "$(APP_BUNDLE)/Contents/Resources/neural"
+	@printf '{"version":"%s"}\n' "$(BASE_MODEL_VERSION)" > "$(APP_BUNDLE)/Contents/Resources/neural/version.json"
 	@cp NOTICE "$(APP_BUNDLE)/Contents/Resources/NOTICE"
 	@find "$(APP_BUNDLE)" -name '._*' -delete
 	@chmod -R u+rwX,go+rX "$(APP_BUNDLE)"
@@ -170,6 +175,35 @@ macos-bundle: build-core-dict build-icons swift-build
 		codesign --force --deep --entitlements macos/Resources/Chime.entitlements --sign - "$(APP_BUNDLE)"; \
 	fi
 	@echo "Built $(APP_BUNDLE) v$(VERSION) (macOS 14.0+ compatible, bundled mlx.metallib + Qwen3 BI-12L SOUP-50 SNLM + EAGLE-1L + SmartPunct MLX Metal)"
+
+macos-lite-bundle: macos-bundle
+	@rm -rf "$(APP_LITE_BUNDLE)"
+	@mkdir -p "$(dir $(APP_LITE_BUNDLE))"
+	@COPYFILE_DISABLE=1 /usr/bin/ditto --norsrc --noextattr "$(APP_BUNDLE)" "$(APP_LITE_BUNDLE)"
+	@rm -rf "$(APP_LITE_BUNDLE)/Contents/Resources/neural"
+	@xattr -cr "$(APP_LITE_BUNDLE)"
+	@if [ -n "$(APP_SIGN_IDENTITY)" ]; then \
+		echo "Signing lightweight $(APP_LITE_BUNDLE) (omits Resources/neural) with $(APP_SIGN_IDENTITY)..."; \
+		codesign --force --options runtime --timestamp --entitlements macos/Resources/Chime.entitlements --sign "$(APP_SIGN_IDENTITY)" "$(APP_LITE_BUNDLE)/Contents/MacOS/Chime"; \
+		codesign --force --options runtime --timestamp --entitlements macos/Resources/Chime.entitlements --sign "$(APP_SIGN_IDENTITY)" "$(APP_LITE_BUNDLE)"; \
+		codesign --verify --deep --strict --verbose=2 "$(APP_LITE_BUNDLE)"; \
+	else \
+		codesign --force --deep --entitlements macos/Resources/Chime.entitlements --sign - "$(APP_LITE_BUNDLE)"; \
+	fi
+	@echo "Built lightweight App-only bundle $(APP_LITE_BUNDLE) v$(VERSION)"
+
+build-base-model-archive: build-models
+	@mkdir -p "$(RELEASE_DIR)" "$(DIST_DIR)/base-model-stage/neural"
+	@if [ "$(BASE_MODEL_RELEASE_TAG)" != "v$(VERSION)" ] && [ -f "$(RELEASE_DIR)/chime-base-model-v$(BASE_MODEL_VERSION).zip" ]; then \
+		echo "Reusing existing base model archive for $(BASE_MODEL_RELEASE_TAG) (v$(BASE_MODEL_VERSION))"; \
+	else \
+		rm -rf "$(DIST_DIR)/base-model-stage/neural" "$(RELEASE_DIR)/chime-base-model-v$(BASE_MODEL_VERSION).zip"; \
+		mkdir -p "$(DIST_DIR)/base-model-stage"; \
+		cp -R "$(BASE_NEURAL_DIR)" "$(DIST_DIR)/base-model-stage/neural"; \
+		printf '{"version":"%s"}\n' "$(BASE_MODEL_VERSION)" > "$(DIST_DIR)/base-model-stage/neural/version.json"; \
+		COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(DIST_DIR)/base-model-stage/neural" "$(RELEASE_DIR)/chime-base-model-v$(BASE_MODEL_VERSION).zip"; \
+		rm -rf "$(DIST_DIR)/base-model-stage"; \
+	fi
 
 build-public-packs: build-classics-corpus
 	@mkdir -p "$(PACKS_BUILD_DIR)" "$(RELEASE_DIR)"
@@ -226,45 +260,92 @@ define build-installer-pkg
 @rm -rf "$(DIST_DIR)/pkg-root" "$(DIST_DIR)/component.plist"
 endef
 
-release-artifacts: macos-bundle build-public-packs
+define write-releases-manifest
+@python3 -c '
+import json, pathlib
+manifest_path = pathlib.Path("site/releases-manifest.json")
+prev = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip())
+lite_name = "Chime-app-v$(VERSION)-macos-arm64.zip"
+lite_path = pathlib.Path("$(RELEASE_DIR)") / lite_name
+base_name = "chime-base-model-v$(BASE_MODEL_VERSION).zip"
+base_path = pathlib.Path("$(RELEASE_DIR)") / base_name
+out = {
+    "version": "$(VERSION)",
+    "app_zip_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{lite_name}",
+    "app_zip_sha256": sums[lite_name],
+    "app_zip_bytes": lite_path.stat().st_size,
+    "base_model_version": "$(BASE_MODEL_VERSION)",
+    "base_model_url": f"https://github.com/tyrchen/chime/releases/download/$(BASE_MODEL_RELEASE_TAG)/{base_name}",
+    "base_model_sha256": sums.get(base_name, prev.get("base_model_sha256", "")),
+    "base_model_bytes": base_path.stat().st_size if base_path.is_file() else prev.get("base_model_bytes", 0),
+    "packs_version": "$(PACKS_VERSION)",
+    "packs_release_tag": "$(PACKS_RELEASE_TAG)",
+    "pkg_sha256": sums["Chime-macos-arm64.pkg"],
+    "zip_sha256": sums["Chime-macos-arm64.zip"],
+    "classics_sha256": sums["classics-poetry.imepack.zip"],
+    "tech_sha256": sums["tech-developer.imepack.zip"],
+    "voice_model_version": prev.get("voice_model_version", "$(VOICE_MODEL_VERSION)"),
+}
+for k in ("voice_pack_url", "voice_pack_sha256", "voice_pack_bytes"):
+    if k in prev:
+        out[k] = prev[k]
+manifest_path.write_text(json.dumps(out, indent=2) + "\n")
+'
+endef
+
+release-artifacts: macos-lite-bundle build-base-model-archive build-public-packs
 	$(call build-installer-pkg,$(if $(INSTALLER_SIGN_IDENTITY),--sign "$(INSTALLER_SIGN_IDENTITY)",))
 	@if [ -n "$(INSTALLER_SIGN_IDENTITY)" ]; then \
 		pkgutil --check-signature "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg"; \
 	fi
 	@COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(APP_BUNDLE)" "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.zip"
+	@COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(APP_LITE_BUNDLE)" "$(RELEASE_DIR)/Chime-app-v$(VERSION)-macos-arm64.zip"
 	@cp "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg" "$(RELEASE_DIR)/Chime-macos-arm64.pkg"
 	@cp "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.zip" "$(RELEASE_DIR)/Chime-macos-arm64.zip"
 	@cd "$(RELEASE_DIR)" && shasum -a 256 \
 		"Chime-v$(VERSION)-macos-arm64.pkg" \
 		"Chime-v$(VERSION)-macos-arm64.zip" \
+		"Chime-app-v$(VERSION)-macos-arm64.zip" \
 		"Chime-macos-arm64.pkg" \
 		"Chime-macos-arm64.zip" \
+		"chime-base-model-v$(BASE_MODEL_VERSION).zip" \
 		"classics-poetry.imepack.zip" \
 		"tech-developer.imepack.zip" > SHA256SUMS.txt
-	@python3 -c 'import json, pathlib; sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip()); pathlib.Path("site/releases-manifest.json").write_text(json.dumps({"version": "$(VERSION)", "packs_version": "$(PACKS_VERSION)", "packs_release_tag": "$(PACKS_RELEASE_TAG)", "pkg_sha256": sums["Chime-macos-arm64.pkg"], "zip_sha256": sums["Chime-macos-arm64.zip"], "classics_sha256": sums["classics-poetry.imepack.zip"], "tech_sha256": sums["tech-developer.imepack.zip"]}, indent=2) + "\n")'
+	$(call write-releases-manifest)
 	@echo "Packaged release artifacts in $(RELEASE_DIR):"
 	@ls -lh "$(RELEASE_DIR)"
 
-release-notarize: macos-bundle build-public-packs
+release-notarize: macos-lite-bundle build-base-model-archive build-public-packs
 	@test -n "$(APP_SIGN_IDENTITY)" || { echo "Missing Developer ID Application identity in keychain"; exit 1; }
 	@test -n "$(INSTALLER_SIGN_IDENTITY)" || { echo "Missing Developer ID Installer identity in keychain"; exit 1; }
 	@mkdir -p "$(RELEASE_DIR)"
-	@echo "1/4 Submitting Chime.app to Apple Notary Service..."
+	@echo "1/5 Submitting Full Chime.app to Apple Notary Service..."
 	@rm -f "$(DIST_DIR)/Chime-notarize-app.zip"
 	@COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(APP_BUNDLE)" "$(DIST_DIR)/Chime-notarize-app.zip"
 	$(call run-notarytool,$(DIST_DIR)/Chime-notarize-app.zip)
 	@rm -f "$(DIST_DIR)/Chime-notarize-app.zip"
-	@echo "2/4 Stapling notarization ticket to Chime.app and packaging .zip..."
+	@echo "2/5 Stapling notarization ticket to Full Chime.app and packaging .zip..."
 	@xcrun stapler staple "$(APP_BUNDLE)"
 	@xcrun stapler validate "$(APP_BUNDLE)"
 	@spctl --assess --type exec --verbose=4 "$(APP_BUNDLE)"
 	@rm -f "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.zip"
 	@COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(APP_BUNDLE)" "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.zip"
-	@echo "3/4 Building non-relocatable Developer ID signed .pkg installer and submitting to Apple Notary Service..."
+	@echo "3/5 Submitting lightweight App-only Chime.app (~22 MB) to Apple Notary Service..."
+	@rm -f "$(DIST_DIR)/Chime-notarize-lite.zip"
+	@COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(APP_LITE_BUNDLE)" "$(DIST_DIR)/Chime-notarize-lite.zip"
+	$(call run-notarytool,$(DIST_DIR)/Chime-notarize-lite.zip)
+	@rm -f "$(DIST_DIR)/Chime-notarize-lite.zip"
+	@xcrun stapler staple "$(APP_LITE_BUNDLE)"
+	@xcrun stapler validate "$(APP_LITE_BUNDLE)"
+	@spctl --assess --type exec --verbose=4 "$(APP_LITE_BUNDLE)"
+	@rm -f "$(RELEASE_DIR)/Chime-app-v$(VERSION)-macos-arm64.zip"
+	@COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(APP_LITE_BUNDLE)" "$(RELEASE_DIR)/Chime-app-v$(VERSION)-macos-arm64.zip"
+	@echo "4/5 Building non-relocatable Developer ID signed .pkg installer and submitting to Apple Notary Service..."
 	$(call build-installer-pkg,--sign "$(INSTALLER_SIGN_IDENTITY)")
 	@pkgutil --check-signature "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg"
 	$(call run-notarytool,$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg)
-	@echo "4/4 Stapling notarization ticket to .pkg and running Gatekeeper assessment..."
+	@echo "5/5 Stapling notarization ticket to .pkg and running Gatekeeper assessment..."
 	@xcrun stapler staple "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg"
 	@xcrun stapler validate "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg"
 	@spctl --assess --type install --verbose=4 "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg"
@@ -273,11 +354,13 @@ release-notarize: macos-bundle build-public-packs
 	@cd "$(RELEASE_DIR)" && shasum -a 256 \
 		"Chime-v$(VERSION)-macos-arm64.pkg" \
 		"Chime-v$(VERSION)-macos-arm64.zip" \
+		"Chime-app-v$(VERSION)-macos-arm64.zip" \
 		"Chime-macos-arm64.pkg" \
 		"Chime-macos-arm64.zip" \
+		"chime-base-model-v$(BASE_MODEL_VERSION).zip" \
 		"classics-poetry.imepack.zip" \
 		"tech-developer.imepack.zip" > SHA256SUMS.txt
-	@python3 -c 'import json, pathlib; sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip()); pathlib.Path("site/releases-manifest.json").write_text(json.dumps({"version": "$(VERSION)", "packs_version": "$(PACKS_VERSION)", "packs_release_tag": "$(PACKS_RELEASE_TAG)", "pkg_sha256": sums["Chime-macos-arm64.pkg"], "zip_sha256": sums["Chime-macos-arm64.zip"], "classics_sha256": sums["classics-poetry.imepack.zip"], "tech_sha256": sums["tech-developer.imepack.zip"]}, indent=2) + "\n")'
+	$(call write-releases-manifest)
 	@echo "Successfully signed, notarized, and stapled all Chime v$(VERSION) release artifacts!"
 	@cat "$(RELEASE_DIR)/SHA256SUMS.txt"
 

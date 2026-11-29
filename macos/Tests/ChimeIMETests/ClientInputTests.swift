@@ -77,7 +77,38 @@ final class ClientInputTests: XCTestCase {
         let decoupled = try JSONDecoder().decode(ChimeReleaseManifest.self, from: Data(decoupledJSON.utf8))
         XCTAssertEqual(decoupled.effectivePacksVersion, "0.17.1")
         XCTAssertEqual(decoupled.effectivePacksReleaseTag, "v0.17.1")
+        XCTAssertEqual(decoupled.effectiveBaseModelVersion, "0.17.1")
+        XCTAssertEqual(decoupled.effectiveVoiceModelVersion, "0.19.0")
         XCTAssertFalse(ChimeUpdateManager.isVersionNewer(decoupled.effectivePacksVersion, than: "0.17.1"))
+
+        let fourChannelJSON = """
+        {
+          "version":"0.19.2",
+          "app_zip_url":"https://example.com/Chime-app-v0.19.2-macos-arm64.zip",
+          "app_zip_sha256":"lite123",
+          "app_zip_bytes":23000000,
+          "base_model_version":"0.18.0",
+          "base_model_url":"https://example.com/chime-base-model-v0.18.0.zip",
+          "base_model_sha256":"base456",
+          "base_model_bytes":135000000,
+          "packs_version":"0.17.1",
+          "packs_release_tag":"v0.17.1",
+          "voice_model_version":"0.20.0",
+          "voice_pack_url":"https://example.com/voice.zip",
+          "voice_pack_sha256":"voice789",
+          "voice_pack_bytes":420000000,
+          "pkg_sha256":"a",
+          "zip_sha256":"b",
+          "classics_sha256":"c",
+          "tech_sha256":"d"
+        }
+        """
+        let fourCh = try JSONDecoder().decode(ChimeReleaseManifest.self, from: Data(fourChannelJSON.utf8))
+        XCTAssertEqual(fourCh.app_zip_sha256, "lite123")
+        XCTAssertEqual(fourCh.effectiveBaseModelVersion, "0.18.0")
+        XCTAssertEqual(fourCh.effectiveVoiceModelVersion, "0.20.0")
+        XCTAssertTrue(ChimeUpdateManager.isVersionNewer(fourCh.effectiveBaseModelVersion, than: "0.17.1"))
+        XCTAssertTrue(ChimeUpdateManager.isVersionNewer(fourCh.effectiveVoiceModelVersion, than: "0.19.0"))
     }
 
     func testUpgradeSelfHealSkipsImkKillWhenHealthy() {

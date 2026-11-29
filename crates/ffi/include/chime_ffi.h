@@ -53,6 +53,11 @@ char *chime_get_config_json(ChimeEngineHandle *engine);
 bool chime_set_config_json(ChimeEngineHandle *engine, const char *config_json);
 char *chime_get_status_json(ChimeEngineHandle *engine);
 char *chime_voice_bias_prompt(ChimeEngineHandle *engine, uint64_t session_id);
+char *chime_voice_polish_transcript(
+    ChimeEngineHandle *engine,
+    uint64_t session_id,
+    const char *transcript
+);
 
 int32_t chime_voice_worker_main(uint64_t idle_timeout_secs);
 ChimeVoiceHandle *chime_voice_new(void);
@@ -63,7 +68,8 @@ char *chime_voice_start(
     const char *model_dir,
     const char *system_prompt,
     bool live_preview,
-    uint64_t max_record_secs
+    uint64_t max_record_secs,
+    const char *output_style
 );
 void chime_voice_push_pcm(ChimeVoiceHandle *voice, const float *samples, size_t len);
 void chime_voice_stop(ChimeVoiceHandle *voice);

@@ -9,10 +9,22 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
     public let zip_sha256: String
     public let classics_sha256: String
     public let tech_sha256: String
+    /// Optional lightweight App-only `.zip` (~22 MB, omits `Resources/neural` when base model is
+    /// already stored in `~/Library/Application Support/Chime/neural`).
+    public let app_zip_url: String?
+    public let app_zip_sha256: String?
+    public let app_zip_bytes: UInt64?
+    /// Independent semantic version and archive metadata for the Tier-1 base neural model pack.
+    public let base_model_version: String?
+    public let base_model_url: String?
+    public let base_model_sha256: String?
+    public let base_model_bytes: UInt64?
     /// Independent semantic version for official `.imepack` cartridges (defaults to `version` on legacy manifests).
     public let packs_version: String?
     /// GitHub Release tag hosting the official `.imepack.zip` archives (defaults to `v<version>` on legacy manifests).
     public let packs_release_tag: String?
+    /// Independent semantic version for the optional offline MLX voice model pack.
+    public let voice_model_version: String?
     /// Optional direct HTTPS URL for the official self-quantized MLX offline voice model pack.
     public let voice_pack_url: String?
     /// Optional SHA-256 checksum for the official voice pack archive.
@@ -28,6 +40,16 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
     public var effectivePacksReleaseTag: String {
         if let tag = packs_release_tag, !tag.isEmpty { return tag }
         return "v\(version)"
+    }
+
+    public var effectiveBaseModelVersion: String {
+        if let v = base_model_version, !v.isEmpty { return v }
+        return "0.17.1"
+    }
+
+    public var effectiveVoiceModelVersion: String {
+        if let v = voice_model_version, !v.isEmpty { return v }
+        return "0.19.0"
     }
 }
 
@@ -76,15 +98,52 @@ public final class ChimeUpdateManager: ObservableObject {
     @Published public private(set) var currentVersion: String
     @Published public private(set) var latestManifest: ChimeReleaseManifest?
     @Published public private(set) var availableAppUpdate: ChimeReleaseManifest?
+    @Published public private(set) var availableBaseModelUpdate: ChimeReleaseManifest?
+    @Published public private(set) var installedBaseModelVersion: String?
     @Published public private(set) var isChecking: Bool = false
     @Published public private(set) var isUpdatingApp: Bool = false
+    @Published public private(set) var isUpdatingBaseModel: Bool = false
     @Published public private(set) var activePackDownloadId: String?
     @Published public private(set) var statusMessage: String = ""
 
     private var periodicTimer: Timer?
 
+    private struct LocalModelVersionMeta: Codable {
+        let version: String
+    }
+
+    public nonisolated static var userNeuralDirectory: URL {
+        let base = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("Chime/neural", isDirectory: true)
+    }
+
+    public nonisolated static func readInstalledBaseModelVersion(at dir: URL = userNeuralDirectory) -> String? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.appendingPathComponent("model.safetensors").path) else {
+            return nil
+        }
+        let metaURL = dir.appendingPathComponent("version.json")
+        if let data = try? Data(contentsOf: metaURL),
+           let meta = try? JSONDecoder().decode(LocalModelVersionMeta.self, from: data),
+           !meta.version.isEmpty
+        {
+            return meta.version
+        }
+        return "0.17.1"
+    }
+
+    private nonisolated static func writeBaseModelVersion(_ version: String, to dir: URL) {
+        if let data = try? JSONEncoder().encode(LocalModelVersionMeta(version: version)) {
+            try? data.write(to: dir.appendingPathComponent("version.json"), options: .atomic)
+        }
+    }
+
     private init() {
         self.currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.9.0"
+        self.installedBaseModelVersion = Self.readInstalledBaseModelVersion()
     }
 
     /// Starts the non-intrusive 24-hour background update check scheduler (respects `auto_check_updates`).
@@ -174,6 +233,17 @@ public final class ChimeUpdateManager: ObservableObject {
         }
 
         latestManifest = manifest
+        installedBaseModelVersion = Self.readInstalledBaseModelVersion()
+        if let remoteBaseVer = manifest.base_model_version,
+           let remoteBaseUrl = manifest.base_model_url,
+           let remoteBaseSha = manifest.base_model_sha256,
+           !remoteBaseVer.isEmpty, !remoteBaseUrl.isEmpty, !remoteBaseSha.isEmpty
+        {
+            let localBaseVer = installedBaseModelVersion ?? "0.17.1"
+            availableBaseModelUpdate = Self.isVersionNewer(remoteBaseVer, than: localBaseVer) ? manifest : nil
+        } else {
+            availableBaseModelUpdate = nil
+        }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastAutoCheckDefaultsKey)
 
         if Self.isVersionNewer(manifest.version, than: currentVersion) {
@@ -246,13 +316,63 @@ public final class ChimeUpdateManager: ObservableObject {
         }
     }
 
+    /// Migrates bundled `Chime.app/Contents/Resources/neural` into `~/Library/Application Support/Chime/neural`
+    /// once (zero download) so subsequent App upgrades can use the lightweight ~22 MB `Chime-app` channel.
+    @discardableResult
+    private func migrateBundledNeuralIfNeeded(targetBundleURL: URL, manifest: ChimeReleaseManifest) -> Bool {
+        let fm = FileManager.default
+        let dstDir = Self.userNeuralDirectory
+        if fm.fileExists(atPath: dstDir.appendingPathComponent("model.safetensors").path) {
+            return true
+        }
+        let bundledNeural = targetBundleURL.appendingPathComponent("Contents/Resources/neural", isDirectory: true)
+        guard fm.fileExists(atPath: bundledNeural.appendingPathComponent("model.safetensors").path) else {
+            return false
+        }
+        do {
+            let parent = dstDir.deletingLastPathComponent()
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            let staging = parent.appendingPathComponent(".neural-migrate-\(UUID().uuidString)", isDirectory: true)
+            try? fm.removeItem(at: staging)
+            try fm.copyItem(at: bundledNeural, to: staging)
+            if fm.fileExists(atPath: dstDir.path) {
+                try fm.removeItem(at: dstDir)
+            }
+            try fm.moveItem(at: staging, to: dstDir)
+            if !fm.fileExists(atPath: dstDir.appendingPathComponent("version.json").path) {
+                Self.writeBaseModelVersion(manifest.effectiveBaseModelVersion, to: dstDir)
+            }
+            installedBaseModelVersion = Self.readInstalledBaseModelVersion(at: dstDir)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     private func performUserSpaceZipUpdate(manifest: ChimeReleaseManifest, targetBundleURL: URL) async {
         let ver = manifest.version
-        guard let url = URL(string: "https://github.com/tyrchen/chime/releases/download/v\(ver)/Chime-v\(ver)-macos-arm64.zip") else {
+        let hasDecoupledNeural = migrateBundledNeuralIfNeeded(targetBundleURL: targetBundleURL, manifest: manifest)
+        let useLiteAppZip = hasDecoupledNeural
+            && (manifest.app_zip_url?.isEmpty == false)
+            && (manifest.app_zip_sha256?.isEmpty == false)
+
+        let downloadURLString: String
+        let expectedZipSha: String
+        if useLiteAppZip, let liteURL = manifest.app_zip_url, let liteSha = manifest.app_zip_sha256 {
+            downloadURLString = liteURL
+            expectedZipSha = liteSha.lowercased()
+            let mb = max(1, Int((manifest.app_zip_bytes ?? 23_000_000) / 1_000_000))
+            statusMessage = "正在下载 Chime v\(ver) 轻量更新包（约 \(mb) MB，复用本地基础模型）…"
+        } else {
+            downloadURLString = "https://github.com/tyrchen/chime/releases/download/v\(ver)/Chime-v\(ver)-macos-arm64.zip"
+            expectedZipSha = manifest.zip_sha256.lowercased()
+            statusMessage = "正在下载 Chime v\(ver) 应用包…"
+        }
+
+        guard let url = URL(string: downloadURLString) else {
             statusMessage = "无效的下载地址。"
             return
         }
-        statusMessage = "正在下载 Chime v\(ver) 应用包…"
         let session = Self.makeZeroTelemetrySession()
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("chime-update-\(UUID().uuidString)", isDirectory: true)
@@ -271,7 +391,7 @@ public final class ChimeUpdateManager: ObservableObject {
 
             statusMessage = "正在校验 SHA-256 与 Apple Developer ID 签名…"
             let actualHash = try Self.sha256Hex(of: zipPath)
-            guard actualHash == manifest.zip_sha256.lowercased() else {
+            guard actualHash == expectedZipSha else {
                 try? FileManager.default.removeItem(at: workDir)
                 statusMessage = "安全拦截：SHA-256 校验不匹配，已中止更新。"
                 return
@@ -388,6 +508,109 @@ public final class ChimeUpdateManager: ObservableObject {
         } catch {
             try? FileManager.default.removeItem(at: workDir)
             statusMessage = "下载更新失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// Downloads, verifies (`SHA-256`), and hot-swaps the independent Tier-1 base neural model pack
+    /// into `~/Library/Application Support/Chime/neural` without reinstalling `Chime.app`.
+    public func installOrUpdateBaseModel(onCompleted: @escaping @MainActor () -> Void = {}) {
+        guard !isUpdatingBaseModel else { return }
+        isUpdatingBaseModel = true
+
+        Task { @MainActor in
+            defer { isUpdatingBaseModel = false }
+            if latestManifest == nil {
+                await refreshManifest(userInitiated: true)
+            }
+            guard let manifest = latestManifest,
+                  let urlStr = manifest.base_model_url,
+                  let url = URL(string: urlStr),
+                  let expectedSha = manifest.base_model_sha256?.lowercased(),
+                  !expectedSha.isEmpty
+            else {
+                statusMessage = "当前清单未提供独立基础模型下载地址。"
+                return
+            }
+
+            let targetVer = manifest.effectiveBaseModelVersion
+            statusMessage = "正在下载基础神经模型 v\(targetVer)…"
+            let session = Self.makeZeroTelemetrySession()
+            let workDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("chime-base-model-\(UUID().uuidString)", isDirectory: true)
+
+            do {
+                let fm = FileManager.default
+                try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+                let (tmpFile, resp) = try await session.download(from: url)
+                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    try? fm.removeItem(at: workDir)
+                    statusMessage = "下载基础模型失败（HTTP 状态异常）。"
+                    return
+                }
+                let zipURL = workDir.appendingPathComponent("base-model.zip")
+                try fm.moveItem(at: tmpFile, to: zipURL)
+
+                statusMessage = "正在校验基础模型 SHA-256…"
+                let actualSha = try Self.sha256Hex(of: zipURL)
+                guard actualSha == expectedSha else {
+                    try? fm.removeItem(at: workDir)
+                    statusMessage = "安全拦截：基础模型 SHA-256 校验未通过。"
+                    return
+                }
+
+                let unpackDir = workDir.appendingPathComponent("unpacked", isDirectory: true)
+                try fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
+                guard Self.runProcess("/usr/bin/ditto", ["-x", "-k", zipURL.path, unpackDir.path]).exitCode == 0 else {
+                    try? fm.removeItem(at: workDir)
+                    statusMessage = "解压基础模型失败。"
+                    return
+                }
+
+                let candidateDir: URL
+                if fm.fileExists(atPath: unpackDir.appendingPathComponent("model.safetensors").path) {
+                    candidateDir = unpackDir
+                } else if let nested = (try? fm.contentsOfDirectory(
+                    at: unpackDir,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ))?.first(where: { fm.fileExists(atPath: $0.appendingPathComponent("model.safetensors").path) }) {
+                    candidateDir = nested
+                } else {
+                    try? fm.removeItem(at: workDir)
+                    statusMessage = "基础模型压缩包缺少 model.safetensors。"
+                    return
+                }
+
+                let dstDir = Self.userNeuralDirectory
+                try fm.createDirectory(at: dstDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let staging = dstDir.deletingLastPathComponent()
+                    .appendingPathComponent(".neural-new-\(UUID().uuidString)", isDirectory: true)
+                try fm.moveItem(at: candidateDir, to: staging)
+                Self.writeBaseModelVersion(targetVer, to: staging)
+
+                let backup = dstDir.deletingLastPathComponent()
+                    .appendingPathComponent(".neural-old-\(UUID().uuidString)", isDirectory: true)
+                if fm.fileExists(atPath: dstDir.path) {
+                    try fm.moveItem(at: dstDir, to: backup)
+                }
+                do {
+                    try fm.moveItem(at: staging, to: dstDir)
+                } catch {
+                    try? fm.moveItem(at: backup, to: dstDir)
+                    throw error
+                }
+                try? fm.removeItem(at: backup)
+                try? fm.removeItem(at: workDir)
+
+                ChimeEngineBridge.shared.reloadAssets()
+                installedBaseModelVersion = targetVer
+                availableBaseModelUpdate = nil
+                statusMessage = "基础神经模型已热更新至 v\(targetVer)，无需重启立即生效！"
+                onCompleted()
+            } catch {
+                try? FileManager.default.removeItem(at: workDir)
+                statusMessage = "更新基础模型失败：\(error.localizedDescription)"
+            }
         }
     }
 

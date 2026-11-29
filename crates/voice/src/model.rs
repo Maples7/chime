@@ -94,6 +94,10 @@ pub struct TextDecoderConfig {
 pub struct VoiceModelConfig {
     /// Pack format identifier (`"chime-qwen3-asr-mlx-v1"`).
     pub format: String,
+    /// Whether this voice pack was trained with native `mode: written` end-to-end spoken->written
+    /// conditioning (Wave 2+). Defaults to `false` for legacy packs.
+    #[serde(default)]
+    pub supports_written_style: bool,
     /// Quantization config.
     pub quantization: VoiceQuantConfig,
     /// Stop token IDs (`[151645, 151643]`).
@@ -370,6 +374,8 @@ impl Qwen3AsrEngine {
     /// Returns [`VoiceError`] if required files are missing, corrupted, or fail to load on MLX.
     #[allow(clippy::too_many_lines)]
     pub fn load_from_dir(dir: &Path) -> Result<Self, VoiceError> {
+        configure_mlx_metallib(dir);
+
         let cfg_path = dir.join("voice_config.json");
         let cfg_raw = fs::read_to_string(&cfg_path).map_err(|e| {
             VoiceError::InvalidPack(format!("cannot read {}: {e}", cfg_path.display()))
@@ -477,6 +483,13 @@ impl Qwen3AsrEngine {
         })
     }
 
+    /// Returns `true` when this voice pack natively supports end-to-end `mode: written`
+    /// spoken-to-written prose conditioning via `system_prompt`.
+    #[must_use]
+    pub const fn supports_written_style(&self) -> bool {
+        self.cfg.supports_written_style
+    }
+
     /// Runs a tiny 1-token forward pass to pre-compile Metal GPU pipelines right after loading
     /// while the user is speaking their first syllable, eliminating first-utterance cold jitter.
     pub fn warmup(&self) {
@@ -508,8 +521,20 @@ impl Qwen3AsrEngine {
         }
         let mel = self.mel.extract(pcm_16k)?;
         let audio_feats = self.encode_audio(&mel)?;
+        let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
         let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
-        let out_ids = self.decode_greedy(&prefix_ids, &audio_feats, &suffix_ids, max_tokens)?;
+        let (mut out_ids, mut hit_loop) =
+            self.decode_greedy(&prefix_ids, &audio_feats, &suffix_ids, max_tokens)?;
+        if !system_prompt.is_empty()
+            && is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len())
+        {
+            let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
+            let (retry_ids, retry_loop) =
+                self.decode_greedy(&empty_prefix, &audio_feats, &empty_suffix, max_tokens)?;
+            out_ids = retry_ids;
+            hit_loop = retry_loop;
+        }
+        let _ = hit_loop;
         let raw = self.tokenizer.decode_raw(&out_ids);
         let (_lang, text) = parse_asr_output(&raw);
         Ok(text)
@@ -520,6 +545,8 @@ impl Qwen3AsrEngine {
     /// - Prefills `LocalAgreement-2` stable prefix tokens in ONE parallel Metal pass instead of
     ///   re-decoding them serially, reducing long-utterance preview and final-flush latency by
     ///   `3x-5x` while preserving full context on the trailing window.
+    /// - Automatically detects multi-token repetition loops or implausible token/sec prompt-echo
+    ///   hallucinations, purging any poisoned `stable_prefix_ids` and retrying cleanly.
     ///
     /// # Errors
     ///
@@ -542,6 +569,7 @@ impl Qwen3AsrEngine {
 
         let (mel, mel_max) = self.mel.extract_with_max(pcm_16k)?;
         let audio_feats = self.encode_audio_cached(&mel, mel_max, cache)?;
+        let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
         let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
 
         // On final flush, back off 2 additional tokens so trailing punctuation and final syllables
@@ -551,30 +579,73 @@ impl Qwen3AsrEngine {
         } else {
             cache.stable_prefix_ids.len()
         };
+        let had_forced_prefix = forced_len > 0;
         let forced_prefix = &cache.stable_prefix_ids[..forced_len];
         let decode_budget = max_tokens.saturating_sub(forced_prefix.len()).max(24);
 
-        let out_ids = self.decode_greedy_with_prefix(
+        let (mut out_ids, mut hit_loop) = self.decode_greedy_with_prefix(
             &prefix_ids,
             &audio_feats,
             &suffix_ids,
             forced_prefix,
             decode_budget,
         )?;
+        let mut suspicious =
+            is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
 
+        // Recovery 1: if a repetition loop or abnormal token/sec hallucination occurs with a
+        // cached prefix, purge `stable_prefix_ids` and re-decode cleanly from scratch.
+        if suspicious && had_forced_prefix {
+            cache.stable_prefix_ids.clear();
+            cache.prev_out_ids.clear();
+            (out_ids, hit_loop) = self.decode_greedy_with_prefix(
+                &prefix_ids,
+                &audio_feats,
+                &suffix_ids,
+                &[],
+                max_tokens,
+            )?;
+            suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
+        }
+
+        // Recovery 2: if prompt-echo / loop still persists (e.g. quiet onset with bias prompt),
+        // retry with an empty system prompt so the decoder attends purely to acoustics.
+        if suspicious && !system_prompt.is_empty() {
+            cache.stable_prefix_ids.clear();
+            cache.prev_out_ids.clear();
+            let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
+            (out_ids, hit_loop) = self.decode_greedy_with_prefix(
+                &empty_prefix,
+                &audio_feats,
+                &empty_suffix,
+                &[],
+                max_tokens,
+            )?;
+            suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
+        }
+
+        // Never freeze `LocalAgreement-2` prefix tokens during the first 1.0 s of audio onset or
+        // whenever output is flagged as suspicious/looping.
         if !is_final {
-            let lcp = longest_common_prefix(&cache.prev_out_ids, &out_ids);
-            let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
-            if let Some(tag_pos) = out_ids[..lcp].iter().position(|&id| id == asr_tag_id) {
-                const TAIL_SAFETY_MARGIN: usize = 6;
-                let candidate_stable = lcp.saturating_sub(TAIL_SAFETY_MARGIN);
-                if candidate_stable > cache.stable_prefix_ids.len()
-                    && candidate_stable > tag_pos + 1
-                {
-                    cache.stable_prefix_ids = out_ids[..candidate_stable].to_vec();
+            if suspicious {
+                cache.stable_prefix_ids.clear();
+                cache.prev_out_ids.clear();
+            } else {
+                const MIN_STABLE_LOCK_SAMPLES: usize = 16_000;
+                if pcm_16k.len() >= MIN_STABLE_LOCK_SAMPLES {
+                    let lcp = longest_common_prefix(&cache.prev_out_ids, &out_ids);
+                    if let Some(tag_pos) = out_ids[..lcp].iter().position(|&id| id == asr_tag_id) {
+                        const TAIL_SAFETY_MARGIN: usize = 6;
+                        let candidate_stable = lcp.saturating_sub(TAIL_SAFETY_MARGIN);
+                        if candidate_stable > cache.stable_prefix_ids.len()
+                            && candidate_stable > tag_pos + 1
+                        {
+                            cache.stable_prefix_ids = out_ids[..candidate_stable].to_vec();
+                        }
+                    }
                 }
+                cache.prev_out_ids.clone_from(&out_ids);
             }
-            cache.prev_out_ids.clone_from(&out_ids);
         }
 
         let raw = self.tokenizer.decode_raw(&out_ids);
@@ -868,7 +939,7 @@ impl Qwen3AsrEngine {
         audio_feats: &Array,
         suffix_ids: &[i32],
         max_tokens: usize,
-    ) -> Result<Vec<i32>, VoiceError> {
+    ) -> Result<(Vec<i32>, bool), VoiceError> {
         self.decode_greedy_with_prefix(prefix_ids, audio_feats, suffix_ids, &[], max_tokens)
     }
 
@@ -880,7 +951,7 @@ impl Qwen3AsrEngine {
         suffix_ids: &[i32],
         forced_prefix: &[i32],
         max_tokens: usize,
-    ) -> Result<Vec<i32>, VoiceError> {
+    ) -> Result<(Vec<i32>, bool), VoiceError> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let p_arr = Array::from_slice(prefix_ids, &[prefix_ids.len() as i32]);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -917,8 +988,7 @@ impl Qwen3AsrEngine {
 
         let mut out_ids = Vec::with_capacity(forced_prefix.len() + max_tokens.min(256));
         out_ids.extend_from_slice(forced_prefix);
-        let mut repeat_run = 0usize;
-        let mut last_tid = forced_prefix.last().copied().unwrap_or(-1_i32);
+        let mut hit_repetition_loop = false;
 
         // Double-buffered async pipelining: enqueue step `t+1` directly from the symbolic
         // `cur_tok` Array BEFORE synchronizing `cur_tok.item_cast::<i32>()`, overlapping 28-layer
@@ -944,23 +1014,19 @@ impl Qwen3AsrEngine {
             if self.cfg.eos_token_ids.contains(&tid) {
                 break;
             }
-            if tid == last_tid {
-                repeat_run += 1;
-                if repeat_run >= 16 {
-                    break;
-                }
-            } else {
-                last_tid = tid;
-                repeat_run = 0;
-            }
             out_ids.push(tid);
+            if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
+                out_ids.truncate(trimmed_len);
+                hit_repetition_loop = true;
+                break;
+            }
 
             let Some(nt) = next_tok else {
                 break;
             };
             cur_tok = nt;
         }
-        Ok(out_ids)
+        Ok((out_ids, hit_repetition_loop))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1146,8 +1212,80 @@ impl KvCache {
     }
 }
 
+fn configure_mlx_metallib(model_dir: &Path) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let bundle_resources_metallib = exe_dir
+        .as_ref()
+        .and_then(|d| d.parent())
+        .map(|c| c.join("Resources").join("mlx.metallib"));
+    let exe_sibling_metallib = exe_dir.map(|d| d.join("mlx.metallib"));
+
+    for candidate in [
+        bundle_resources_metallib,
+        exe_sibling_metallib,
+        Some(model_dir.join("mlx.metallib")),
+        model_dir.parent().map(|p| p.join("mlx.metallib")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate.is_file()
+            && let Some(path_str) = candidate.to_str()
+        {
+            let _ = mlx_rs::metal::set_metallib_path(path_str);
+            break;
+        }
+    }
+}
+
 fn longest_common_prefix(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Detects trailing single-token (`>= 8` identical tokens) or multi-token n-gram (`period 2..=8`,
+/// `>= 4` consecutive identical blocks, e.g. `用户，继续，用户，继续，...`) repetition loops.
+/// Returns the trimmed length keeping only the first copy of the repeated cycle.
+fn detect_repetition_loop(ids: &[i32]) -> Option<usize> {
+    let n = ids.len();
+    if n >= 8 && ids[n - 8..].iter().all(|&t| t == ids[n - 1]) {
+        return Some(n - 7);
+    }
+    for period in 2..=8 {
+        let span = period * 4;
+        if n < span {
+            continue;
+        }
+        let tail = &ids[n - period..n];
+        if ids[n - period * 2..n - period] == *tail
+            && ids[n - period * 3..n - period * 2] == *tail
+            && ids[n - span..n - period * 3] == *tail
+        {
+            return Some(n - period * 3);
+        }
+    }
+    None
+}
+
+/// Flags ASR outputs that either entered a repetition loop or emitted physically implausible
+/// token counts relative to audio duration (a reliable signature of system-prompt echo
+/// hallucinations on quiet audio onset).
+fn is_suspicious_asr_output(
+    out_ids: &[i32],
+    hit_loop: bool,
+    asr_tag_id: i32,
+    pcm_len: usize,
+) -> bool {
+    if hit_loop {
+        return true;
+    }
+    let text_tokens = out_ids
+        .iter()
+        .position(|&id| id == asr_tag_id)
+        .map_or(out_ids.len(), |pos| out_ids.len().saturating_sub(pos + 1));
+    let max_plausible = (pcm_len * 10 / 16_000).saturating_add(18);
+    text_tokens > max_plausible
 }
 
 fn take_tensor(raw: &mut HashMap<String, Array>, key: &str) -> Result<Array, VoiceError> {
@@ -1197,4 +1335,40 @@ fn build_sinusoidal_pos_emb(length: usize, channels: usize) -> Result<Array, Voi
         .map_err(|e| VoiceError::Mlx(format!("pos_emb cast failed: {e}")))?;
     eval([&arr]).map_err(|e| VoiceError::Mlx(format!("pos_emb eval failed: {e}")))?;
     Ok(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_repetition_loop_single_and_multi_token() {
+        // Normal speech with natural 2x repetition must never trigger.
+        assert_eq!(detect_repetition_loop(&[10, 20, 30, 10, 20, 30]), None);
+        assert_eq!(detect_repetition_loop(&[5, 5, 5, 5, 5, 5, 5]), None);
+
+        // Single-token 8x run triggers and trims to 1 copy.
+        assert_eq!(detect_repetition_loop(&[1, 2, 5, 5, 5, 5, 5, 5, 5, 5]), Some(3));
+
+        // 4-token cycle (`用户，继续，`) repeated 4x triggers and trims to 1 copy.
+        let mut cycle = vec![100, 101];
+        for _ in 0..4 {
+            cycle.extend_from_slice(&[11, 12, 13, 12]);
+        }
+        assert_eq!(detect_repetition_loop(&cycle), Some(6));
+    }
+
+    #[test]
+    fn test_is_suspicious_asr_output_token_rate_guard() {
+        // 0.5s of audio (`8000` samples) allows at most 5 + 18 = 23 text tokens.
+        let mut ok_ids = vec![151_704];
+        ok_ids.extend(0..10);
+        assert!(!is_suspicious_asr_output(&ok_ids, false, 151_704, 8_000));
+        assert!(is_suspicious_asr_output(&ok_ids, true, 151_704, 8_000));
+
+        // 40 tokens on 0.5s of audio is a clear prompt-echo hallucination.
+        let mut echo_ids = vec![151_704];
+        echo_ids.extend(0..40);
+        assert!(is_suspicious_asr_output(&echo_ids, false, 151_704, 8_000));
+    }
 }

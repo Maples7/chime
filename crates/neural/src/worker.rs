@@ -137,6 +137,11 @@ enum ActorCmd {
         scoring_mode: ScoringMode,
         reply_tx: Sender<Vec<f32>>,
     },
+    MeanCharLogProb {
+        left_context: String,
+        candidate_texts: Vec<String>,
+        reply_tx: Sender<Vec<Option<f32>>>,
+    },
     RouteADecode {
         req: RouteADecodeRequest,
         reply_tx: Sender<Vec<NeuralBeamCandidate>>,
@@ -306,6 +311,15 @@ impl AsyncRerankHandle {
                                     );
                                     let _ = reply_tx.send(bonuses);
                                 }
+                                ActorCmd::MeanCharLogProb {
+                                    left_context,
+                                    candidate_texts,
+                                    reply_tx,
+                                } => {
+                                    let scores = reranker
+                                        .score_mean_char_logprob(&left_context, &candidate_texts);
+                                    let _ = reply_tx.send(scores);
+                                }
                                 ActorCmd::RouteADecode { req, reply_tx } => {
                                     let out = run_route_a_request(&mut reranker, &req);
                                     let _ = reply_tx.send(out);
@@ -382,6 +396,15 @@ impl AsyncRerankHandle {
                         );
                         let _ = reply_tx.send(bonuses);
                     }
+                    ActorCmd::MeanCharLogProb {
+                        left_context,
+                        candidate_texts,
+                        reply_tx,
+                    } => {
+                        let scores =
+                            reranker.score_mean_char_logprob(&left_context, &candidate_texts);
+                        let _ = reply_tx.send(scores);
+                    }
                     ActorCmd::RouteADecode {
                         mut req,
                         mut reply_tx,
@@ -411,6 +434,15 @@ impl AsyncRerankHandle {
                                         scoring_mode,
                                     );
                                     let _ = s_tx.send(bonuses);
+                                }
+                                ActorCmd::MeanCharLogProb {
+                                    left_context,
+                                    candidate_texts,
+                                    reply_tx: m_tx,
+                                } => {
+                                    let scores = reranker
+                                        .score_mean_char_logprob(&left_context, &candidate_texts);
+                                    let _ = m_tx.send(scores);
                                 }
                                 ActorCmd::ConfigureTier2 {
                                     model_dir,
@@ -481,6 +513,15 @@ impl AsyncRerankHandle {
                                         scoring_mode,
                                     );
                                     let _ = s_tx.send(bonuses);
+                                }
+                                ActorCmd::MeanCharLogProb {
+                                    left_context,
+                                    candidate_texts,
+                                    reply_tx: m_tx,
+                                } => {
+                                    let scores = reranker
+                                        .score_mean_char_logprob(&left_context, &candidate_texts);
+                                    let _ = m_tx.send(scores);
                                 }
                                 ActorCmd::ConfigureTier2 {
                                     model_dir,
@@ -866,6 +907,41 @@ impl AsyncRerankHandle {
             reply_rx
                 .recv()
                 .unwrap_or_else(|_| vec![0.0; candidate_texts.len()])
+        }
+    }
+
+    /// Synchronously computes exact length-normalized per-character mean log-probabilities
+    /// (`log P(text | left_context) / char_len`) via the warm `BI-12L` Metal worker.
+    #[must_use]
+    pub fn score_mean_char_logprob_sync(
+        &self,
+        left_context: &str,
+        candidate_texts: &[String],
+        timeout: Option<Duration>,
+    ) -> Vec<Option<f32>> {
+        if candidate_texts.is_empty() {
+            return Vec::new();
+        }
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        if self
+            .cmd_tx
+            .send(ActorCmd::MeanCharLogProb {
+                left_context: left_context.to_string(),
+                candidate_texts: candidate_texts.to_vec(),
+                reply_tx,
+            })
+            .is_err()
+        {
+            return vec![None; candidate_texts.len()];
+        }
+        if let Some(dur) = timeout {
+            reply_rx
+                .recv_timeout(dur)
+                .unwrap_or_else(|_| vec![None; candidate_texts.len()])
+        } else {
+            reply_rx
+                .recv()
+                .unwrap_or_else(|_| vec![None; candidate_texts.len()])
         }
     }
 

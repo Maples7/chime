@@ -120,9 +120,19 @@ def convert(
     audio = thinker["audio_config"]
     text = thinker["text_config"]
 
+    eos_ids = [151645, 151643]
+    vocab_path = out_dir / "vocab.json"
+    if vocab_path.is_file():
+        vmap = json.loads(vocab_path.read_text(encoding="utf-8"))
+        im_end = vmap.get("<|im_end|>")
+        eot = vmap.get("<|endoftext|>")
+        if isinstance(im_end, int) and isinstance(eot, int):
+            eos_ids = [im_end, eot]
+
     voice_cfg = {
         "format": "chime-qwen3-asr-mlx-v1",
         "source_model": "Qwen/Qwen3-ASR-0.6B",
+        "supports_written_style": bool(src_cfg.get("supports_written_style", False)),
         "quantization": {
             "mode": "affine",
             "group_size": group_size,
@@ -133,7 +143,7 @@ def convert(
         "audio_start_token_id": thinker["audio_start_token_id"],
         "audio_end_token_id": thinker["audio_end_token_id"],
         "audio_token_id": thinker["audio_token_id"],
-        "eos_token_ids": [151645, 151643],
+        "eos_token_ids": eos_ids,
         "audio": {
             "num_mel_bins": audio["num_mel_bins"],
             "d_model": audio["d_model"],

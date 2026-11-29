@@ -29,7 +29,7 @@ pub use crate::{
         AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, VoiceModelConfig,
         VoiceQuantConfig,
     },
-    postprocess::clean_transcript,
+    postprocess::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style},
     protocol::{HostMsg, WorkerMsg},
     session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},

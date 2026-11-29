@@ -10,7 +10,8 @@ use std::{
 };
 
 use chime_voice::{
-    DEFAULT_IDLE_EXIT_SECS, StartSessionRequest, VoiceCoordinator, run_stdio_worker,
+    DEFAULT_IDLE_EXIT_SECS, StartSessionRequest, VoiceCoordinator, VoiceOutputStyle,
+    run_stdio_worker,
 };
 
 /// Opaque thread-safe handle owned by Swift's `ChimeVoiceController`.
@@ -44,9 +45,9 @@ pub extern "C" fn chime_voice_worker_main(idle_timeout_secs: u64) -> i32 {
     } else {
         idle_timeout_secs
     };
-    match run_stdio_worker(Duration::from_secs(secs)) {
-        Ok(()) => 0,
-        Err(_) => 1,
+    match std::panic::catch_unwind(|| run_stdio_worker(Duration::from_secs(secs))) {
+        Ok(Ok(())) => 0,
+        Ok(Err(_)) | Err(_) => 1,
     }
 }
 
@@ -84,6 +85,7 @@ pub unsafe extern "C" fn chime_voice_start(
     system_prompt: *const c_char,
     live_preview: bool,
     max_record_secs: u64,
+    output_style: *const c_char,
 ) -> *mut c_char {
     if voice.is_null() {
         return to_c_string("voice handle is null");
@@ -96,6 +98,11 @@ pub unsafe extern "C" fn chime_voice_start(
     };
     // SAFETY: Caller contract.
     let prompt = unsafe { opt_str(system_prompt) }.unwrap_or_default();
+    // SAFETY: Caller contract.
+    let style = unsafe { opt_str(output_style) }
+        .map_or(VoiceOutputStyle::LightClean, |s| {
+            VoiceOutputStyle::from_config_str(&s)
+        });
     // SAFETY: `voice` is valid and internally synchronized.
     let handle = unsafe { &*voice };
     match handle.coordinator.start_session(StartSessionRequest {
@@ -104,6 +111,7 @@ pub unsafe extern "C" fn chime_voice_start(
         system_prompt: prompt,
         live_preview,
         max_record_secs,
+        output_style: style,
     }) {
         Ok(()) => std::ptr::null_mut(),
         Err(e) => to_c_string(&e.to_string()),

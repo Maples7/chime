@@ -656,14 +656,17 @@ public final class ChimeVoiceController {
         let errPtr: UnsafeMutablePointer<CChar>? = exePath.withCString { exeC in
             modelDir.withCString { dirC in
                 biasPrompt.withCString { promptC in
-                    chime_voice_start(
-                        handle,
-                        exeC,
-                        dirC,
-                        promptC,
-                        config.live_preview,
-                        config.max_record_secs
-                    )
+                    config.output_style.withCString { styleC in
+                        chime_voice_start(
+                            handle,
+                            exeC,
+                            dirC,
+                            promptC,
+                            config.live_preview,
+                            config.max_record_secs,
+                            styleC
+                        )
+                    }
                 }
             }
         }
@@ -731,12 +734,19 @@ public final class ChimeVoiceController {
         if let handle {
             chime_voice_end(handle)
         }
+        let targetKey = target?.key
         let client = target?.client
         target = nil
         activeSpec = nil
         phase = .idle
 
-        let committed = text ?? ""
+        let rawCommitted = text ?? ""
+        let voiceCfg = ChimeEngineBridge.shared.currentConfig.voice
+        let committed: String = if !rawCommitted.isEmpty && voiceCfg.output_style != "raw" {
+            ChimeEngineBridge.shared.polishVoiceTranscript(controllerKey: targetKey, transcript: rawCommitted)
+        } else {
+            rawCommitted
+        }
         if let client {
             if !committed.isEmpty {
                 client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))

@@ -7,7 +7,7 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 LOG_FILE="/tmp/chime-install.log"
 
 {
-    echo "=== Chime postinstall v0.19.1 started at $(date) ==="
+    echo "=== Chime postinstall v0.19.2 started at $(date) ==="
 
     CONSOLE_USER="$(/usr/bin/stat -f "%Su" /dev/console 2>/dev/null || true)"
     CONSOLE_UID=""
@@ -59,6 +59,17 @@ LOG_FILE="/tmp/chime-install.log"
         chmod -R u+rwX,go+rX "$TARGET_APP" 2>&1 || true
         chmod +x "$TARGET_APP/Contents/MacOS/Chime" 2>&1 || true
         xattr -dr com.apple.quarantine "$TARGET_APP" 2>&1 || true
+
+        # Seed independent ~/Library/Application Support/Chime/neural from the bundled copy on first
+        # install so future App-only updates (~22 MB) reuse the local base model with zero redownload.
+        USER_NEURAL_DIR="$USER_HOME/Library/Application Support/Chime/neural"
+        if [ -f "$TARGET_APP/Contents/Resources/neural/model.safetensors" ] && [ ! -f "$USER_NEURAL_DIR/model.safetensors" ]; then
+            echo "Seeding decoupled base neural model at $USER_NEURAL_DIR"
+            mkdir -p "$USER_HOME/Library/Application Support/Chime" 2>&1 || true
+            rm -rf "$USER_NEURAL_DIR" 2>&1 || true
+            /usr/bin/ditto --norsrc --noextattr "$TARGET_APP/Contents/Resources/neural" "$USER_NEURAL_DIR" 2>&1 || true
+            chown -R "$CONSOLE_USER:staff" "$USER_HOME/Library/Application Support/Chime" 2>&1 || true
+        fi
 
         # Remove legacy root-owned system copy so macOS never sees duplicate Chime bundles
         MIGRATED_FROM_LEGACY=0

@@ -5,7 +5,7 @@ import Foundation
 public struct VoiceModelPack: Sendable {
     public static let defaultPackId = "qwen3-asr-0.6b-a4e8d4-g64"
     public static let defaultDisplayName = "Qwen3-ASR-0.6B (MLX a4e8d4 离线中英双语)"
-    public static let approxDownloadSizeText = "约 410 MB"
+    public static let approxDownloadSizeText = "约 485 MB"
     public static let requiredFiles = [
         "model.safetensors",
         "voice_config.json",
@@ -21,8 +21,31 @@ public struct VoiceModelPack: Sendable {
         self.packDirectory = rootDirectory.appendingPathComponent(packId, isDirectory: true)
     }
 
+    private struct VersionMeta: Codable {
+        let version: String
+    }
+
     public var isInstalled: Bool {
         Self.isValidPackDirectory(packDirectory)
+    }
+
+    /// Installed semantic version of the local voice model pack (`nil` if not installed).
+    public var installedVersion: String? {
+        guard isInstalled else { return nil }
+        let metaURL = packDirectory.appendingPathComponent("version.json")
+        if let data = try? Data(contentsOf: metaURL),
+           let meta = try? JSONDecoder().decode(VersionMeta.self, from: data),
+           !meta.version.isEmpty
+        {
+            return meta.version
+        }
+        return "0.19.0"
+    }
+
+    public func writeInstalledVersion(_ version: String) {
+        if let data = try? JSONEncoder().encode(VersionMeta(version: version)) {
+            try? data.write(to: packDirectory.appendingPathComponent("version.json"), options: .atomic)
+        }
     }
 
     public static func isValidPackDirectory(_ dir: URL) -> Bool {
@@ -216,6 +239,7 @@ public final class VoiceModelManager: ObservableObject {
 
     public let pack: VoiceModelPack
     @Published public private(set) var installed: Bool
+    @Published public private(set) var installedVersion: String?
     @Published public private(set) var diskUsageBytes: UInt64
     @Published public private(set) var progressMessage: String?
     @Published public private(set) var errorMessage: String?
@@ -232,6 +256,7 @@ public final class VoiceModelManager: ObservableObject {
         let pack = VoiceModelPack(rootDirectory: support)
         self.pack = pack
         self.installed = pack.isInstalled
+        self.installedVersion = pack.installedVersion
         self.diskUsageBytes = pack.totalDiskUsageBytes
     }
 
@@ -239,8 +264,16 @@ public final class VoiceModelManager: ObservableObject {
         VoiceModelPack.formatByteCount(diskUsageBytes)
     }
 
+    public func availableUpdateVersion(manifest: ChimeReleaseManifest?) -> String? {
+        guard installed, let localVer = installedVersion, let remoteVer = manifest?.voice_model_version, !remoteVer.isEmpty else {
+            return nil
+        }
+        return ChimeUpdateManager.isVersionNewer(remoteVer, than: localVer) ? remoteVer : nil
+    }
+
     public func refresh() {
         installed = pack.isInstalled
+        installedVersion = pack.installedVersion
         diskUsageBytes = pack.totalDiskUsageBytes
     }
 
@@ -258,6 +291,7 @@ public final class VoiceModelManager: ObservableObject {
             let urlString = manifest?.voice_pack_url
                 ?? "https://github.com/tyrchen/chime/releases/latest/download/chime-voice-\(VoiceModelPack.defaultPackId).zip"
             let expectedSha = manifest?.voice_pack_sha256
+            let targetVersion = manifest?.effectiveVoiceModelVersion ?? "0.19.0"
 
             guard let url = URL(string: urlString) else {
                 self.progressMessage = nil
@@ -267,11 +301,13 @@ public final class VoiceModelManager: ObservableObject {
             }
 
             do {
+                ChimeVoiceController.shared.shutdownWorker()
                 try await targetPack.downloadArchive(from: url, expectedSha256: expectedSha) { msg in
                     await MainActor.run {
                         self.progressMessage = msg
                     }
                 }
+                targetPack.writeInstalledVersion(targetVersion)
             } catch {
                 if !Task.isCancelled {
                     self.errorMessage = error.localizedDescription

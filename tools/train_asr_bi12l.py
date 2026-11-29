@@ -415,9 +415,9 @@ def relabel_with_teacher(
     teacher: Qwen3ASRForConditionalGeneration,
     processor: Qwen3ASRProcessor,
     items: List[Dict[str, Any]],
-    batch_size: int = 12,
+    batch_size: int = 16,
 ) -> None:
-    """Uses batched Qwen3-ASR-1.7B greedy generation to emit clean punctuated targets (~10x faster)."""
+    """Uses native batched `teacher.generate` to emit clean punctuated targets (~15x faster)."""
     t0 = time.perf_counter()
     device = next(teacher.parameters()).device
     teacher.eval()
@@ -442,47 +442,18 @@ def relabel_with_teacher(
             wavs = [items[i]["audio"] for i in batch_idxs]
             prompts = [build_prompt_text(processor, "", response=None) for _ in batch_idxs]
             inputs = processor(text=prompts, audio=wavs, return_tensors="pt", padding=True)
-            input_ids = inputs["input_ids"].to(device)
-            attn_mask = inputs["attention_mask"].to(device)
-            in_feats = inputs["input_features"].to(device=device, dtype=torch.bfloat16)
-            feat_mask = inputs["feature_attention_mask"].to(device)
-
-            bsz = len(batch_idxs)
-            finished = torch.zeros(bsz, dtype=torch.bool, device=device)
-            gens: List[List[int]] = [[] for _ in range(bsz)]
+            inp = {
+                k: (v.to(device=device, dtype=torch.bfloat16) if v.dtype.is_floating_point else v.to(device))
+                for k, v in inputs.items()
+            }
+            in_len = int(inp["input_ids"].shape[1])
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = teacher.thinker(
-                    input_ids=input_ids,
-                    attention_mask=attn_mask,
-                    input_features=in_feats,
-                    feature_attention_mask=feat_mask,
-                    use_cache=True,
-                )
-                past = out.past_key_values
-                next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
-                cur_mask = attn_mask
-                for _ in range(96):
-                    tids = next_tok.squeeze(-1).tolist()
-                    for bi, tid in enumerate(tids):
-                        if not finished[bi]:
-                            if tid in (151645, 151643):
-                                finished[bi] = True
-                            else:
-                                gens[bi].append(int(tid))
-                    if bool(finished.all().item()):
-                        break
-                    cur_mask = torch.cat([cur_mask, torch.ones((bsz, 1), dtype=cur_mask.dtype, device=device)], dim=1)
-                    out = teacher.thinker(
-                        input_ids=next_tok,
-                        attention_mask=cur_mask,
-                        past_key_values=past,
-                        use_cache=True,
-                    )
-                    past = out.past_key_values
-                    next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                out = teacher.generate(**inp, max_new_tokens=96, do_sample=False)
+            seqs = out.sequences if hasattr(out, "sequences") else out
 
             for bi, item_idx in enumerate(batch_idxs):
-                raw = processor.tokenizer.decode(gens[bi], skip_special_tokens=False).strip()
+                raw = processor.tokenizer.decode(seqs[bi, in_len:], skip_special_tokens=False)
+                raw = raw.replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
                 if "<asr_text>" in raw and len(extract_asr_body(raw)) > 0:
                     items[item_idx]["target_raw"] = raw
                 else:
@@ -638,8 +609,12 @@ def main() -> None:
     b06_cer = compute_cer([extract_asr_body(r) for r in b06_eval_raw], eval_refs)
     print(f"[Baseline] Original 0.6B (28L, 151K) held-out FLEURS CER = {b06_cer * 100:.2f}%", flush=True)
 
-    bi_samples = [(x["audio"], x["target_raw"]) for x in train_items[:64]]
-    selected_layers = scan_block_influence(student, processor, bi_samples, keep_n=args.num_layers)
+    if args.num_layers >= len(student.thinker.model.layers):
+        selected_layers = list(range(len(student.thinker.model.layers)))
+        print(f"[BI Scan] Keeping all {len(selected_layers)} decoder layers", flush=True)
+    else:
+        bi_samples = [(x["audio"], x["target_raw"]) for x in train_items[:64]]
+        selected_layers = scan_block_influence(student, processor, bi_samples, keep_n=args.num_layers)
 
     # Prune decoder layers in-place and re-index layer_idx.
     kept_blocks = nn.ModuleList([student.thinker.model.layers[i] for i in selected_layers])
@@ -675,28 +650,39 @@ def main() -> None:
         tids = processor.tokenizer.encode(it["target_raw"], add_special_tokens=False)
         if tids and all(t < orig_vocab and valid_vocab_mask_cpu[t] for t in tids):
             filtered_train.append(it)
-    print(f"[Data] Filtered train items 100% covered by 76.9K vocab: {len(filtered_train)}/{len(train_items)}", flush=True)
+    # Export directory parameterized by layer count (`out_bi20l_best` / `out_bi28l_best`).
+    out_prefix = f"out_bi{args.num_layers}l"
+    print(f"[Data] Filtered train items 100% covered by {new_vocab} vocab: {len(filtered_train)}/{len(train_items)}", flush=True)
 
-    # Optimizer with separate LR group for audio_tower (0.25x) vs decoder+embed (1.0x).
+    # Optimizer with separate LR group for audio_tower (0.05x) vs decoder+embed (1.0x).
     audio_params = list(student.thinker.audio_tower.parameters())
     audio_ids = {id(p) for p in audio_params}
     dec_params = [p for p in student.thinker.parameters() if id(p) not in audio_ids]
     optimizer = torch.optim.AdamW(
         [
             {"params": dec_params, "lr": args.lr, "weight_decay": 0.01},
-            {"params": audio_params, "lr": args.lr * 0.25, "weight_decay": 0.01},
+            {"params": audio_params, "lr": args.lr * 0.05, "weight_decay": 0.01},
         ],
         betas=(0.9, 0.95),
     )
 
-    def lr_lambda(step: int) -> float:
-        warmup = 100
+    def lr_lambda_dec(step: int) -> float:
+        warmup = 80
         if step < warmup:
             return float(step + 1) / float(warmup)
         prog = float(step - warmup) / float(max(1, args.steps - warmup))
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    def lr_lambda_audio(step: int) -> float:
+        if step < args.freeze_audio_steps:
+            return 0.0
+        # Gentle 100-step ramp after unfreezing so pretrained 18L AuT never experiences an LR shock.
+        since = step - args.freeze_audio_steps
+        ramp = min(1.0, float(since + 1) / 100.0)
+        prog = float(max(0, step - 80)) / float(max(1, args.steps - 80))
+        return ramp * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, [lr_lambda_dec, lr_lambda_audio])
 
     # Freeze audio_tower initially so 12L decoder aligns first.
     for p in audio_params:
@@ -736,25 +722,25 @@ def main() -> None:
             in_feats = inputs["input_features"].to(device=device, dtype=torch.bfloat16)
             feat_mask = inputs["feature_attention_mask"].to(device)
 
-            # Locate `<asr_text>` boundary per row so loss applies ONLY to assistant response tokens.
+            # Locate `<|im_start|>assistant\n` per row so loss applies ONLY to assistant response
+            # tokens. Works identically for BOTH left-padding (Qwen3ASRProcessor default) and
+            # right-padding by intersecting with `attn_mask[bi, start_pos:]`.
             bsz, seqlen = orig_ids.shape
             resp_mask = torch.zeros((bsz, seqlen), dtype=torch.bool, device=device)
             for bi in range(bsz):
                 row_ids = orig_ids[bi]
-                # Find `<|im_start|>assistant\n` or `<asr_text>` start; supervise language header + body + <|im_end|>.
                 im_starts = (row_ids == 151644).nonzero(as_tuple=True)[0]
                 if len(im_starts) >= 3:
                     # Supervise right after `<|im_start|>assistant\n` (3 tokens: im_start, assistant, \n).
                     start_pos = int(im_starts[2].item()) + 3
-                    valid_end = int(attn_mask[bi].sum().item())
-                    if start_pos < valid_end:
-                        resp_mask[bi, start_pos:valid_end] = True
+                    if start_pos < seqlen:
+                        resp_mask[bi, start_pos:] = attn_mask[bi, start_pos:].bool()
                 else:
                     tag_pos = (row_ids == asr_tag_orig).nonzero(as_tuple=True)[0]
                     if len(tag_pos) > 0:
                         start_pos = int(tag_pos[0].item())
-                        valid_end = int(attn_mask[bi].sum().item())
-                        resp_mask[bi, start_pos:valid_end] = True
+                        if start_pos < seqlen:
+                            resp_mask[bi, start_pos:] = attn_mask[bi, start_pos:].bool()
 
             # Shift masks for next-token prediction (`logits[:, :-1]` predicts `ids[:, 1:]`).
             shift_mask = resp_mask[:, 1:]
@@ -867,11 +853,11 @@ def main() -> None:
                 if qat_cer < best_cer:
                     best_cer = qat_cer
                     export_student_safetensors(
-                        student, args.work_dir / "out_bi12l_best", selected_layers, vocab_map, src_cfg
+                        student, args.work_dir / f"{out_prefix}_best", selected_layers, vocab_map, src_cfg
                     )
                 if step == args.steps:
                     export_student_safetensors(
-                        student, args.work_dir / "out_bi12l_final", selected_layers, vocab_map, src_cfg
+                        student, args.work_dir / f"{out_prefix}_final", selected_layers, vocab_map, src_cfg
                     )
 
             (args.work_dir / "eval_summary.json").write_text(
