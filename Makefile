@@ -18,6 +18,8 @@ export MACOSX_DEPLOYMENT_TARGET
 CMAKE_OSX_DEPLOYMENT_TARGET := 14.0
 export CMAKE_OSX_DEPLOYMENT_TARGET
 VERSION := $(shell cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].version')
+PACKS_VERSION ?= 0.17.1
+PACKS_RELEASE_TAG ?= v0.17.1
 CARGO_TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
 JIEBA_DICT := $(shell ls -1 $(HOME)/.cargo/registry/src/*/jieba-rs-*/src/data/dict.txt 2>/dev/null | tail -n 1)
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
@@ -152,30 +154,36 @@ macos-bundle: build-core-dict build-icons swift-build
 
 build-public-packs: build-classics-corpus
 	@mkdir -p "$(PACKS_BUILD_DIR)" "$(RELEASE_DIR)"
-	@if [ ! -f "$(DIST_DIR)/tech_pack_lexicon.tsv" ]; then \
-		uv run --python 3.12 --no-project --with jieba --with pypinyin \
-			python -I tools/prepare_pack_corpora.py --dist-dir "$(DIST_DIR)"; \
+	@if [ "$(PACKS_RELEASE_TAG)" != "v$(VERSION)" ] && [ -f "$(RELEASE_DIR)/classics-poetry.imepack.zip" ] && [ -f "$(RELEASE_DIR)/tech-developer.imepack.zip" ]; then \
+		echo "Reusing existing official packs for $(PACKS_RELEASE_TAG) (v$(PACKS_VERSION)) to preserve exact published SHA-256"; \
+	else \
+		if [ ! -f "$(DIST_DIR)/tech_pack_lexicon.tsv" ]; then \
+			uv run --python 3.12 --no-project --with jieba --with pypinyin \
+				python -I tools/prepare_pack_corpora.py --dist-dir "$(DIST_DIR)"; \
+		fi; \
+		rm -rf "$(PACKS_BUILD_DIR)/classics-poetry.imepack" "$(PACKS_BUILD_DIR)/tech-developer.imepack"; \
+		MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- pack build "$(PACKS_BUILD_DIR)/classics-poetry.imepack" \
+			--id classics-poetry \
+			--name "古典诗词曲赋与成语全库" \
+			--description "收录唐诗、宋词、元曲、诗经、楚辞、四书、古文名篇及新华成语歇后语共 26.6 万词条与 23.1 万条全篇 Tab 续写链，含 12L SNLM 锚定 Rank-8 古汉语 LoRA" \
+			--pack-version "$(PACKS_VERSION)" \
+			--routing classical \
+			--lora-scale 1.0 \
+			--tsv "$(DIST_DIR)/classics_pack_lexicon.tsv" \
+			--continuations "$(DIST_DIR)/classics_pack_continuations.tsv" \
+			$(if $(wildcard $(DIST_DIR)/classics_lora.safetensors),--lora "$(DIST_DIR)/classics_lora.safetensors",); \
+		MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- pack build "$(PACKS_BUILD_DIR)/tech-developer.imepack" \
+			--id tech-developer \
+			--name "开发者中英技术双语包" \
+			--description "面向系统编程、Rust/Swift、端侧 AI 与云原生的中英双语术语库及 12L SNLM 锚定 Rank-8 技术语境 LoRA，在终端与 IDE 中自动满权激活" \
+			--pack-version "$(PACKS_VERSION)" \
+			--routing developer \
+			--lora-scale 1.0 \
+			--tsv "$(DIST_DIR)/tech_pack_lexicon.tsv" \
+			$(if $(wildcard $(DIST_DIR)/tech_lora.safetensors),--lora "$(DIST_DIR)/tech_lora.safetensors",); \
+		COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(PACKS_BUILD_DIR)/classics-poetry.imepack" "$(RELEASE_DIR)/classics-poetry.imepack.zip"; \
+		COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(PACKS_BUILD_DIR)/tech-developer.imepack" "$(RELEASE_DIR)/tech-developer.imepack.zip"; \
 	fi
-	@rm -rf "$(PACKS_BUILD_DIR)/classics-poetry.imepack" "$(PACKS_BUILD_DIR)/tech-developer.imepack"
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- pack build "$(PACKS_BUILD_DIR)/classics-poetry.imepack" \
-		--id classics-poetry \
-		--name "古典诗词曲赋与成语全库" \
-		--description "收录唐诗、宋词、元曲、诗经、楚辞、四书、古文名篇及新华成语歇后语共 26.6 万词条与 23.1 万条全篇 Tab 续写链，含 12L SNLM 锚定 Rank-8 古汉语 LoRA" \
-		--routing classical \
-		--lora-scale 1.0 \
-		--tsv "$(DIST_DIR)/classics_pack_lexicon.tsv" \
-		--continuations "$(DIST_DIR)/classics_pack_continuations.tsv" \
-		$(if $(wildcard $(DIST_DIR)/classics_lora.safetensors),--lora "$(DIST_DIR)/classics_lora.safetensors",)
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- pack build "$(PACKS_BUILD_DIR)/tech-developer.imepack" \
-		--id tech-developer \
-		--name "开发者中英技术双语包" \
-		--description "面向系统编程、Rust/Swift、端侧 AI 与云原生的中英双语术语库及 12L SNLM 锚定 Rank-8 技术语境 LoRA，在终端与 IDE 中自动满权激活" \
-		--routing developer \
-		--lora-scale 1.0 \
-		--tsv "$(DIST_DIR)/tech_pack_lexicon.tsv" \
-		$(if $(wildcard $(DIST_DIR)/tech_lora.safetensors),--lora "$(DIST_DIR)/tech_lora.safetensors",)
-	@COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(PACKS_BUILD_DIR)/classics-poetry.imepack" "$(RELEASE_DIR)/classics-poetry.imepack.zip"
-	@COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(PACKS_BUILD_DIR)/tech-developer.imepack" "$(RELEASE_DIR)/tech-developer.imepack.zip"
 
 define build-installer-pkg
 @rm -rf "$(DIST_DIR)/pkg-root" "$(DIST_DIR)/component.plist" "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg"
@@ -214,7 +222,7 @@ release-artifacts: macos-bundle build-public-packs
 		"Chime-macos-arm64.zip" \
 		"classics-poetry.imepack.zip" \
 		"tech-developer.imepack.zip" > SHA256SUMS.txt
-	@python3 -c 'import json, pathlib; sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip()); pathlib.Path("site/releases-manifest.json").write_text(json.dumps({"version": "$(VERSION)", "pkg_sha256": sums["Chime-macos-arm64.pkg"], "zip_sha256": sums["Chime-macos-arm64.zip"], "classics_sha256": sums["classics-poetry.imepack.zip"], "tech_sha256": sums["tech-developer.imepack.zip"]}, indent=2) + "\n")'
+	@python3 -c 'import json, pathlib; sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip()); pathlib.Path("site/releases-manifest.json").write_text(json.dumps({"version": "$(VERSION)", "packs_version": "$(PACKS_VERSION)", "packs_release_tag": "$(PACKS_RELEASE_TAG)", "pkg_sha256": sums["Chime-macos-arm64.pkg"], "zip_sha256": sums["Chime-macos-arm64.zip"], "classics_sha256": sums["classics-poetry.imepack.zip"], "tech_sha256": sums["tech-developer.imepack.zip"]}, indent=2) + "\n")'
 	@echo "Packaged release artifacts in $(RELEASE_DIR):"
 	@ls -lh "$(RELEASE_DIR)"
 
@@ -250,7 +258,7 @@ release-notarize: macos-bundle build-public-packs
 		"Chime-macos-arm64.zip" \
 		"classics-poetry.imepack.zip" \
 		"tech-developer.imepack.zip" > SHA256SUMS.txt
-	@python3 -c 'import json, pathlib; sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip()); pathlib.Path("site/releases-manifest.json").write_text(json.dumps({"version": "$(VERSION)", "pkg_sha256": sums["Chime-macos-arm64.pkg"], "zip_sha256": sums["Chime-macos-arm64.zip"], "classics_sha256": sums["classics-poetry.imepack.zip"], "tech_sha256": sums["tech-developer.imepack.zip"]}, indent=2) + "\n")'
+	@python3 -c 'import json, pathlib; sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip()); pathlib.Path("site/releases-manifest.json").write_text(json.dumps({"version": "$(VERSION)", "packs_version": "$(PACKS_VERSION)", "packs_release_tag": "$(PACKS_RELEASE_TAG)", "pkg_sha256": sums["Chime-macos-arm64.pkg"], "zip_sha256": sums["Chime-macos-arm64.zip"], "classics_sha256": sums["classics-poetry.imepack.zip"], "tech_sha256": sums["tech-developer.imepack.zip"]}, indent=2) + "\n")'
 	@echo "Successfully signed, notarized, and stapled all Chime v$(VERSION) release artifacts!"
 	@cat "$(RELEASE_DIR)/SHA256SUMS.txt"
 

@@ -9,6 +9,20 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
     public let zip_sha256: String
     public let classics_sha256: String
     public let tech_sha256: String
+    /// Independent semantic version for official `.imepack` cartridges (defaults to `version` on legacy manifests).
+    public let packs_version: String?
+    /// GitHub Release tag hosting the official `.imepack.zip` archives (defaults to `v<version>` on legacy manifests).
+    public let packs_release_tag: String?
+
+    public var effectivePacksVersion: String {
+        if let v = packs_version, !v.isEmpty { return v }
+        return version
+    }
+
+    public var effectivePacksReleaseTag: String {
+        if let tag = packs_release_tag, !tag.isEmpty { return tag }
+        return "v\(version)"
+    }
 }
 
 /// Metadata for official first-party `.imepack` cartridges available for 1-click installation.
@@ -177,8 +191,9 @@ public final class ChimeUpdateManager: ObservableObject {
         guard activePackDownloadId == nil else { return }
         guard let installed = ChimeEngineBridge.shared.getStatus()?.pack_details else { return }
         let officialIds: Set<String> = ["classics-poetry", "tech-developer"]
+        let targetPacksVersion = manifest.effectivePacksVersion
         for pack in installed where officialIds.contains(pack.id) {
-            if Self.isVersionNewer(manifest.version, than: pack.version) {
+            if Self.isVersionNewer(targetPacksVersion, than: pack.version) {
                 await downloadAndInstallOfficialPack(packId: pack.id, manifest: manifest)
             }
         }
@@ -403,12 +418,13 @@ public final class ChimeUpdateManager: ObservableObject {
             return false
         }
 
-        let ver = manifest.version
-        guard let url = URL(string: "https://github.com/tyrchen/chime/releases/download/v\(ver)/\(packId).imepack.zip") else {
+        let packVer = manifest.effectivePacksVersion
+        let packTag = manifest.effectivePacksReleaseTag
+        guard let url = URL(string: "https://github.com/tyrchen/chime/releases/download/\(packTag)/\(packId).imepack.zip") else {
             return false
         }
 
-        statusMessage = "正在下载扩展包 \(packId) (v\(ver))…"
+        statusMessage = "正在下载扩展包 \(packId) (v\(packVer))…"
         let session = Self.makeZeroTelemetrySession()
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("chime-pack-\(UUID().uuidString)", isDirectory: true)
@@ -437,7 +453,7 @@ public final class ChimeUpdateManager: ObservableObject {
 
             if imported >= 0 {
                 CoreMLStatefulReranker.shared.loadInstalledModelIfPresent()
-                statusMessage = "已安装并热挂载 \(packId) (v\(ver))，无需重启立即生效！"
+                statusMessage = "已安装并热挂载 \(packId) (v\(packVer))，无需重启立即生效！"
                 return true
             } else {
                 statusMessage = "挂载扩展包 \(packId) 失败。"

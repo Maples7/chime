@@ -62,4 +62,21 @@ final class ClientInputTests: XCTestCase {
         let legacyStatus = try JSONDecoder().decode(ChimeStatusDTO.self, from: Data(legacyStatusJSON.utf8))
         XCTAssertNil(legacyStatus.tier2_loaded)
     }
+
+    func testReleaseManifestDecoupledPackVersionBackwardsCompatible() throws {
+        let legacyJSON = """
+        {"version":"0.17.1","pkg_sha256":"a","zip_sha256":"b","classics_sha256":"c","tech_sha256":"d"}
+        """
+        let legacy = try JSONDecoder().decode(ChimeReleaseManifest.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacy.effectivePacksVersion, "0.17.1")
+        XCTAssertEqual(legacy.effectivePacksReleaseTag, "v0.17.1")
+
+        let decoupledJSON = """
+        {"version":"0.17.2","packs_version":"0.17.1","packs_release_tag":"v0.17.1","pkg_sha256":"a","zip_sha256":"b","classics_sha256":"c","tech_sha256":"d"}
+        """
+        let decoupled = try JSONDecoder().decode(ChimeReleaseManifest.self, from: Data(decoupledJSON.utf8))
+        XCTAssertEqual(decoupled.effectivePacksVersion, "0.17.1")
+        XCTAssertEqual(decoupled.effectivePacksReleaseTag, "v0.17.1")
+        XCTAssertFalse(ChimeUpdateManager.isVersionNewer(decoupled.effectivePacksVersion, than: "0.17.1"))
+    }
 }

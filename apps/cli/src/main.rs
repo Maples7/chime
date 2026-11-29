@@ -176,6 +176,9 @@ enum Commands {
         /// Cartridge description (when `action == "build"`).
         #[arg(long, default_value = "")]
         description: String,
+        /// Independent cartridge semantic version (defaults to the CLI package version).
+        #[arg(long)]
+        pack_version: Option<String>,
         /// Dynamic `LoRA` routing mode (`always`, `developer`, `classical`).
         #[arg(long, value_enum, default_value_t = RoutingArg::Always)]
         routing: RoutingArg,
@@ -580,6 +583,7 @@ fn main() -> Result<()> {
             id,
             name,
             description,
+            pack_version,
             routing,
             lora_scale,
             tsv,
@@ -614,12 +618,14 @@ fn main() -> Result<()> {
             } else if action == "build" {
                 let out_dir =
                     pack_dir.context("pack_dir argument is required for `chime pack build`")?;
+                let effective_version =
+                    pack_version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
                 let manifest = build_imepack_v2(
                     &PackBuildOptions {
                         id: &id,
                         name: &name,
                         description: &description,
-                        version: env!("CARGO_PKG_VERSION"),
+                        version: effective_version,
                         routing: routing.into(),
                         lora_scale,
                         lexicon_tsv: tsv.as_deref(),

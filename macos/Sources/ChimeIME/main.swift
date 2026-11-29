@@ -115,6 +115,73 @@ enum ChimeInputSourceRegistrar {
         )
     }
 
+    private static func isPresentInHIToolboxPreferences() -> Bool {
+        guard let domain = UserDefaults(suiteName: "com.apple.HIToolbox")?.dictionaryRepresentation() else {
+            return false
+        }
+        return domain.description.contains(bundleId)
+    }
+
+    /// One-shot boot-time self-healing migration for upgrades delivered by older in-app updaters
+    /// (v0.14–v0.17.0) that swapped `Chime.app` without clearing `com.apple.IntlDataCache.le*` or
+    /// restarting `imklaunchagent`. Runs at most once per `CFBundleVersion` and only when an
+    /// existing installation is detected (never interrupts a fresh first-time install).
+    @MainActor
+    static func performOneShotUpgradeSelfHealIfNeeded() {
+        let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+        guard !currentBuild.isEmpty else { return }
+
+        let defaultsKey = "chime.migration.lastHealedBundleVersion"
+        let defaults = UserDefaults.standard
+        let previousBuild = defaults.string(forKey: defaultsKey)
+        if previousBuild == currentBuild {
+            return
+        }
+
+        let userStorePath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Chime/user_store.db").path
+        let isExistingInstall = (previousBuild != nil)
+            || FileManager.default.fileExists(atPath: userStorePath)
+            || isAlreadyRegisteredAndEnabled()
+            || isPresentInHIToolboxPreferences()
+
+        // Persist BEFORE spawning restart so self-heal is strictly one-shot and can never loop.
+        defaults.set(currentBuild, forKey: defaultsKey)
+        defaults.synchronize()
+
+        guard isExistingInstall else { return }
+
+        let bundleURL = Bundle.main.bundleURL
+        let escaped = bundleURL.path.replacingOccurrences(of: "'", with: "'\\''")
+        let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+        let prep = Process()
+        prep.executableURL = URL(fileURLWithPath: "/bin/sh")
+        prep.arguments = [
+            "-c",
+            "CDIR=$(/usr/bin/getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true); " +
+            "[ -n \"$CDIR\" ] && rm -f \"$CDIR\"/com.apple.IntlDataCache.le* \"$CDIR\"/com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le* 2>/dev/null; " +
+            "rm -f \"$HOME\"/Library/Caches/com.apple.IntlDataCache.le* 2>/dev/null; " +
+            "'\(lsregister)' -f -R -trusted '\(escaped)' 2>/dev/null || true"
+        ]
+        try? prep.run()
+        prep.waitUntilExit()
+
+        reregisterMetadataOnly(bundleURL: bundleURL)
+
+        let relaunch = Process()
+        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+        relaunch.arguments = [
+            "-c",
+            "sleep 0.25; " +
+            "killall imklaunchagent TextInputMenuAgent TextInputSwitcher Keyboard-Settings.extension 2>/dev/null || true; " +
+            "sleep 0.5; " +
+            "/usr/bin/open -g -a '\(escaped)' 2>/dev/null || true"
+        ]
+        try? relaunch.run()
+        exit(0)
+    }
+
     @MainActor
     static func scheduleDaemonRegistration(tryAutoEnable: Bool) {
         let bundleURL = Bundle.main.bundleURL
@@ -156,6 +223,9 @@ enum ChimeBootstrap {
         }
 
         let tryAutoEnable = args.contains("--activate-on-install")
+        if !tryAutoEnable {
+            ChimeInputSourceRegistrar.performOneShotUpgradeSelfHealIfNeeded()
+        }
 
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

@@ -381,7 +381,7 @@ struct ChimeSettingsView: View {
             Section("官方扩展卡带一键安装与更新（SHA-256 校验 · 热挂载免重启）") {
                 ForEach(OfficialPackCatalogItem.catalog) { item in
                     let installed = status?.pack_details?.first(where: { $0.id == item.id })
-                    let remoteVer = updater.latestManifest?.version
+                    let remoteVer = updater.latestManifest?.effectivePacksVersion
                     let hasPackUpdate = if let inst = installed, let rVer = remoteVer {
                         ChimeUpdateManager.isVersionNewer(rVer, than: inst.version)
                     } else {
