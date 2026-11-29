@@ -1,14 +1,34 @@
-\begin{thebibliography}{18}
+\begin{thebibliography}{28}
+
+\bibitem{andreas2015when}
+Jacob Andreas and Dan Klein.
+\newblock When and why are log-linear models self-normalizing?
+\newblock In \emph{Proceedings of NAACL-HLT}, pages 244--249, 2015.
 
 \bibitem{yoshinaga1992double}
 Jun-ichi Aoe.
 \newblock An efficient implementation of trie structures.
 \newblock \emph{Software: Practice and Experience}, 19(9):795--825, 1989.
 
+\bibitem{chen2023frugalgpt}
+Lingjiao Chen, Matei Zaharia, and James Zou.
+\newblock {FrugalGPT}: How to use large language models while reducing cost and improving performance.
+\newblock \emph{arXiv preprint arXiv:2305.05176}, 2023.
+
 \bibitem{chen2000new}
 Zheng Chen and Kai-Fu Lee.
 \newblock A new statistical approach to {C}hinese Pinyin input.
 \newblock In \emph{Proceedings of the 38th Annual Meeting of the Association for Computational Linguistics (ACL)}, pages 241--247, 2000.
+
+\bibitem{dettmers2023qlora}
+Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke Zettlemoyer.
+\newblock {QLoRA}: Efficient finetuning of quantized {LLMs}.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2023. arXiv:2305.14314.
+
+\bibitem{devlin2014fast}
+Jacob Devlin, Rabih Zbib, Zhongqiang Huang, Thomas Lamar, Richard Schwartz, and John Makhoul.
+\newblock Fast and robust neural network joint models for statistical machine translation.
+\newblock In \emph{Proceedings of the 52nd Annual Meeting of the Association for Computational Linguistics (ACL)}, pages 1370--1380, 2014.
 
 \bibitem{ding2023geneinput}
 Keyu Ding, Yongcan Wang, Zihang Xu, Zhenzhen Jia, Shijin Wang, Cong Liu, and Enhong Chen.
@@ -19,6 +39,11 @@ Keyu Ding, Yongcan Wang, Zihang Xu, Zhenzhen Jia, Shijin Wang, Cong Liu, and Enh
 Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh.
 \newblock {GPTQ}: Accurate post-training quantization for generative pre-trained transformers.
 \newblock In \emph{International Conference on Learning Representations (ICLR)}, 2023. arXiv:2210.17323.
+
+\bibitem{furlanello2018born}
+Tommaso Furlanello, Zachary~C. Lipton, Michael Tschannen, Laurent Itti, and Anima Anandkumar.
+\newblock Born again neural networks.
+\newblock In \emph{Proceedings of the 35th International Conference on Machine Learning (ICML)}, pages 1607--1616, 2018. arXiv:1805.04770.
 
 \bibitem{gui2025attninput}
 Zhiyu Gui.
@@ -40,6 +65,11 @@ Edward~J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean W
 \newblock {LoRA}: Low-rank adaptation of large language models.
 \newblock In \emph{International Conference on Learning Representations (ICLR)}, 2022. arXiv:2106.09685.
 
+\bibitem{jacob2018quantization}
+Benoit Jacob, Skirmantas Kligys, Bo~Chen, Menglong Zhu, Matthew Tang, Andrew Howard, Hartwig Adam, and Dmitry Kalenichenko.
+\newblock Quantization and training of neural networks for efficient integer-arithmetic-only inference.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}, pages 2704--2713, 2018. arXiv:1712.05877.
+
 \bibitem{jia2014joint}
 Zhongye Jia and Hai Zhao.
 \newblock A joint graph model for Pinyin-to-{C}hinese conversion with typo correction.
@@ -50,10 +80,30 @@ Xiaoqi Jiao, Yichun Yin, Lifeng Shang, Xin Jiang, Xiao Chen, Linlin Li, Fang Wan
 \newblock {TinyBERT}: Distilling {BERT} for natural language understanding.
 \newblock In \emph{Findings of the Association for Computational Linguistics: EMNLP 2020}, pages 4163--4174, 2020. arXiv:1909.10351.
 
+\bibitem{li2024eagle}
+Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang.
+\newblock {EAGLE}: Speculative sampling requires rethinking feature uncertainty.
+\newblock In \emph{Proceedings of the 41st International Conference on Machine Learning (ICML)}, 2024. arXiv:2401.15077.
+
 \bibitem{lin2024awq}
 Ji~Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, and Song Han.
 \newblock {AWQ}: Activation-aware weight quantization for on-device {LLM} compression and acceleration.
 \newblock In \emph{Proceedings of Machine Learning and Systems (MLSys)}, 2024. arXiv:2306.00978.
+
+\bibitem{men2024shortgpt}
+Xin Men, Mingyu Xu, Qingyu Zhang, Bingning Wang, Hongyu Lin, Yaojie Lu, Xianpei Han, and Weipeng Chen.
+\newblock {ShortGPT}: Layers in large language models are more redundant than you expect.
+\newblock \emph{arXiv preprint arXiv:2403.03853}, 2024.
+
+\bibitem{radford2023whisper}
+Alec Radford, Jong~Wook Kim, Tao Xu, Greg Brockman, Christine McLeavey, and Ilya Sutskever.
+\newblock Robust speech recognition via large-scale weak supervision.
+\newblock In \emph{Proceedings of the 40th International Conference on Machine Learning (ICML)}, pages 28492--28518, 2023. arXiv:2212.04356.
+
+\bibitem{rafailov2023dpo}
+Rafael Rafailov, Archit Sharma, Eric Mitchell, Christopher~D. Manning, Stefano Ermon, and Chelsea Finn.
+\newblock Direct preference optimization: Your language model is secretly a reward model.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2023. arXiv:2305.18290.
 
 \bibitem{shan2026huoziime}
 Baocai Shan, Yuzhuang Xu, and Wanxiang Che.
@@ -69,6 +119,11 @@ Ying Sheng, Shiyi Cao, Dacheng Li, Coleman Hooper, Nicholas Lee, Shuo Yang, Chri
 Minghuan Tan, Yong Dai, Duyu Tang, Zhangyin Feng, Guoping Huang, Jing Jiang, Jiwei Li, and Shuming Shi.
 \newblock Exploring and adapting {C}hinese {GPT} to Pinyin input method.
 \newblock In \emph{Proceedings of the 60th Annual Meeting of the Association for Computational Linguistics (ACL)}, pages 1899--1909, 2022. arXiv:2203.00249.
+
+\bibitem{wortsman2022modelsoups}
+Mitchell Wortsman, Gabriel Ilharco, Samir~Yitzhak Gadre, Rebecca Roelofs, Raphael Gontijo-Lopes, Ari~S. Morcos, Hongseok Namkoong, Ali Farhadi, Yair Carmon, Simon Kornblith, and Ludwig Schmidt.
+\newblock Model soups: Averaging weights of multiple fine-tuned models improves accuracy without increasing inference time.
+\newblock In \emph{Proceedings of the 39th International Conference on Machine Learning (ICML)}, 2022. arXiv:2203.05482.
 
 \bibitem{xu2022pert}
 Kun Xu, Yufei Li, and Zhaohui Zhang.

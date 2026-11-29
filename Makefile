@@ -300,12 +300,16 @@ paper:
 	@echo "Compiled paper/chime-paper.pdf and copied to site/chime-paper.pdf"
 
 paper-arxiv: paper
-	@printf '#import "figures.typ": fig-architecture\n#set page(width: 7.1in, height: auto, margin: 2pt)\n#set text(font: ("New Computer Modern", "Noto Serif CJK SC", "Songti SC"), size: 9.6pt)\n#fig-architecture()\n' > paper/_export_fig1.typ
-	@printf '#import "figures.typ": fig-scaling-and-transfer\n#set page(width: 7.1in, height: auto, margin: 2pt)\n#set text(font: ("New Computer Modern", "Noto Serif CJK SC", "Songti SC"), size: 9.6pt)\n#fig-scaling-and-transfer()\n' > paper/_export_fig2.typ
+	@printf '#import "figures.typ": fig-architecture\n#set page(width: 7.1in, height: auto, margin: 2pt)\n#set text(font: ("New Computer Modern", "Noto Serif CJK SC", "Songti SC"), size: 9.4pt)\n#fig-architecture()\n' > paper/_export_fig1.typ
+	@printf '#import "figures.typ": fig-scaling-and-transfer\n#set page(width: 7.1in, height: auto, margin: 2pt)\n#set text(font: ("New Computer Modern", "Noto Serif CJK SC", "Songti SC"), size: 9.4pt)\n#fig-scaling-and-transfer()\n' > paper/_export_fig2.typ
+	@printf '#import "figures.typ": fig-qat-and-heads\n#set page(width: 7.1in, height: auto, margin: 2pt)\n#set text(font: ("New Computer Modern", "Noto Serif CJK SC", "Songti SC"), size: 9.4pt)\n#fig-qat-and-heads()\n' > paper/_export_fig3.typ
+	@printf '#import "figures.typ": fig-evolution-and-pareto\n#set page(width: 7.1in, height: auto, margin: 2pt)\n#set text(font: ("New Computer Modern", "Noto Serif CJK SC", "Songti SC"), size: 9.4pt)\n#fig-evolution-and-pareto()\n' > paper/_export_fig4.typ
 	@typst compile paper/_export_fig1.typ paper/arxiv/fig1_architecture.pdf
 	@typst compile paper/_export_fig2.typ paper/arxiv/fig2_scaling.pdf
-	@rm -f paper/_export_fig1.typ paper/_export_fig2.typ
-	@cd paper/arxiv && COPYFILE_DISABLE=1 tar -czf chime-arxiv-source.tar.gz 00README.json main.tex main.bbl fig1_architecture.pdf fig2_scaling.pdf
+	@typst compile paper/_export_fig3.typ paper/arxiv/fig3_qat_heads.pdf
+	@typst compile paper/_export_fig4.typ paper/arxiv/fig4_evolution.pdf
+	@rm -f paper/_export_fig1.typ paper/_export_fig2.typ paper/_export_fig3.typ paper/_export_fig4.typ
+	@cd paper/arxiv && COPYFILE_DISABLE=1 tar -czf chime-arxiv-source.tar.gz 00README.json main.tex main.bbl fig1_architecture.pdf fig2_scaling.pdf fig3_qat_heads.pdf fig4_evolution.pdf
 	@echo "Packaged paper/arxiv/chime-arxiv-source.tar.gz"
 
 clean:

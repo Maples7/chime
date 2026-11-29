@@ -1,7 +1,7 @@
 \ifx\XeTeXversion\undefined\pdfoutput=1\pdfminorversion=7\fi
 \documentclass[10pt,twocolumn,letterpaper]{article}
 
-\usepackage[top=0.80in,bottom=0.82in,left=0.70in,right=0.70in,columnsep=0.25in]{geometry}
+\usepackage[top=0.78in,bottom=0.80in,left=0.68in,right=0.68in,columnsep=0.24in]{geometry}
 \usepackage{amsmath,amssymb,bm}
 \usepackage{booktabs}
 \usepackage{graphicx}
@@ -24,19 +24,18 @@
   \newcommand{\zh}[1]{#1}
 \fi
 
-% Crisp two-column academic heading hierarchy (matching ACL/NeurIPS proportions without external packages)
 \makeatletter
 \renewcommand\section{\@startsection {section}{1}{\z@}%
-  {-2.2ex \@plus -0.6ex \@minus -0.2ex}%
-  {1.0ex \@plus 0.2ex}%
+  {-2.0ex \@plus -0.5ex \@minus -0.2ex}%
+  {0.9ex \@plus 0.2ex}%
   {\normalfont\large\bfseries\raggedright}}
 \renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
-  {-1.8ex \@plus -0.4ex \@minus -0.2ex}%
-  {0.7ex \@plus 0.15ex}%
-  {\normalfont\normalsize\fontsize{10.8}{13}\selectfont\bfseries\raggedright}}
+  {-1.6ex \@plus -0.4ex \@minus -0.2ex}%
+  {0.6ex \@plus 0.15ex}%
+  {\normalfont\normalsize\fontsize{10.5}{12.5}\selectfont\bfseries\raggedright}}
 \renewcommand\subsubsection{\@startsection{subsubsection}{3}{\z@}%
-  {-1.4ex \@plus -0.3ex \@minus -0.1ex}%
-  {0.5ex \@plus 0.1ex}%
+  {-1.3ex \@plus -0.3ex \@minus -0.1ex}%
+  {0.4ex \@plus 0.1ex}%
   {\normalfont\normalsize\bfseries\itshape\raggedright}}
 \makeatother
 
@@ -58,7 +57,7 @@
 \setlength{\emergencystretch}{1.5em}
 \renewcommand{\UrlFont}{\ttfamily\small}
 
-\title{\textbf{Chime: Sub-3ms On-Device Neural Pinyin Input\\via Manifold-Aligned Distillation and Rank-Stacked Multi-LoRA Cartridges}}
+\title{\textbf{Chime: High-Accuracy On-Device Neural Pinyin and Voice Input\\via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation,\\and Sub-500\,MB Two-Tier MLX Serving}}
 
 \author{
   \textbf{Tian Chen}\\
@@ -73,12 +72,12 @@
   \vspace{-1.2em}
   \begin{center}
   \fcolorbox{slateborder}{slatebg}{%
-    \parbox{0.93\textwidth}{%
+    \parbox{0.94\textwidth}{%
       \vspace{2pt}
       \begin{center}\textbf{Abstract}\end{center}
       \vspace{-4pt}
       {\small
-      Applying Large Language Models (LLMs) to client-side Pinyin Input Method Editors (IMEs) faces a strict systems trilemma: human typing demands sub-10\,ms keystroke latency without candidate-bar jitter, operating systems enforce tight resident memory budgets ($< 100$\,MB) alongside zero-network privacy guarantees, and real-world input spans open-domain vocabulary from bilingual code identifiers to classical literature and personal style. Existing generative Pinyin-to-Character (P2C) LLMs violate latency budgets via autoregressive decoding and suffer representation collapse under aggressive layer pruning or out-of-vocabulary (OOV) blindness when relying solely on parameter-efficient adapters. We present \textbf{Chime}, a 100\% offline neural IME for Apple Silicon that resolves this trilemma through lexical-neural co-design. First, we formalize \emph{Recall--Rerank Decoupling}, \emph{Probability-Space Separation}, and \emph{Pruned-BPE Partition Calibration}, pairing a $< 0.8$\,ms zero-copy \texttt{mmap} prefix-diverse lattice decoder (\texttt{CHIMED02}) with a batched prefix-cached causal SLM rescorer. Second, we compress the 28-layer \texttt{Qwen3-0.6B} (1.19\,GB FP16) into a 6-layer, 24,576-vocab 4-bit MLX student (\textbf{64.17\,MB}, $18.6\times$ smaller); whereas naive layer skipping collapses pre-head alignment to $\cos(\bm{u}_S, \bm{u}_T) = 0.022$ and halves homophone accuracy to 43.8\%, two-stage \emph{Trajectory + Homophone-Subspace Distillation} restores $\cos(\bm{u}_S, \bm{u}_T) = 0.863$ and reduces within-cohort homophone KL by \textbf{$5.2\times$}, matching the 28-layer teacher's \textbf{93.8\%} (15/16) stress accuracy at \textbf{0.86\,ms} 6-candidate Metal latency ($6.20\times$ faster than 28-layer 4-bit). Third, pluggable \emph{\texttt{.imepack} cartridges} co-mount zero-copy lexical slices (\texttt{pack.imedict}) with \emph{Q4-Manifold Aligned} 2.07\,MB Rank-8 \texttt{LoRA} sidecars; \emph{Rank-Stacked GEMM Fusion}, \emph{Batched Broadcast KV-Gather}, and a \emph{Couplet-Aware Simplex Router} cut 6-adapter latency from 10.74\,ms to \textbf{1.41\,ms} (\textbf{$7.60\times$ speedup}, $+39.4\,\mu\text{s}$/adapter) and eliminate FP16$\to$INT4 overshoot ($-0.301$\,nats classical NLL gain). Across \textbf{2,268} strictly decontaminated queries without open-domain phrase hardcoding, Chime lifts Top-1 accuracy by \textbf{+18.44} points (\textbf{85.85\%} Acc@1, \textbf{93.00\%} Hit@5) on a 1,258-case 17-category benchmark and by \textbf{+28.52} points ($42.87\% \to \mathbf{71.39\%}$ Acc@1, \textbf{77.13\%} Hit@5) on a blind 1,010-sentence holdout, alongside \textbf{56/56 (100\%)} golden regression pass.
+      Deploying Large Language Models (LLMs) and neural speech recognizers inside client-side Chinese Pinyin Input Method Editors (IMEs) exposes a sharp systems trilemma across keystroke/streaming latency, resident memory ($\le 160$\,MB default bundle, 100\% offline), and open-domain whole-sentence accuracy. Earlier hybrid systems that restrict neural models to reranking a statistical Stage-1 lattice saturate at 71.39\% blind holdout, whereas our prior 18-layer \texttt{BI-18L} student (\texttt{v0.16}, 190.3\,MB) required an optional 2.27\,GB \texttt{Qwen3-4B} Tier-2 reranker to reach 94.36\%. We present \textbf{Chime} (\texttt{v0.19.1}), an open-source Rust and Swift~6 macOS IME running natively on Apple Silicon Metal (\texttt{mlx-rs}) that advances every axis of this Pareto frontier across both keyboard and voice input. First, \emph{Route~A Bayesian Pinyin-Constrained Beam Search} pairs exact BPE marginalization (\texttt{logaddexp}), Dual-Proposal fusion, dynamic personal entity injection, mixed Full-Pinyin + Jianpin decoding, code-switch recovery, localized surprisal-spike typo rescue, and a lossless transition-indexed \texttt{RouteABeamCache} with a native Metal \emph{Self-Normalizing LM Head (\texttt{SNLM})} sparse row gather. Second, \emph{Two-Parent Born-Again 12-Layer Distillation + Same-Basin \texttt{SOUP-50}} compresses Tier-1 to \textbf{12 layers (139.6\,MB, $-26.6\%$)} while lifting solo blind holdout to \textbf{94.06\%} (\texttt{v0.18}+, MRR 0.9530, \texttt{code\_switch} $+5.08\%$, 91.25\% Hit@5 on 10,000 blind sentences, 13.1\,ms/keystroke p50). Third, \emph{Sub-500\,MB 4-bit QAT Tier-2 (\texttt{14B-BI-16L}, 481.3\,MB)} collapses the 4-bit quantization gap $20\times$ ($0.0986 \to \mathbf{0.0049}$\,nats), setting a new record of \textbf{94.55\%} blind holdout (MRR 0.9560, 14.5\% escalation, 36\% faster p50 at 93.4\,ms) in \textbf{$4.7\times$ less memory} than 2.27\,GB \texttt{4B} with 5-minute idle eviction. Fourth, reusing Tier-1's 12L hidden state powers an \textbf{8.3\,MB 4-bit \texttt{EAGLE-1L} Ghost Tab head} (80.36\% Top-5 agreement) and \textbf{1.1\,MB \texttt{SmartPunctHead}} ($<0.2$\,ms). Fifth, an optional, default-off \textbf{100\% offline MLX voice engine} (\texttt{crates/voice}, \texttt{\#![forbid(unsafe\_code)]}) runs self-quantized \textbf{\texttt{Qwen3-ASR-0.6B} (\texttt{a4e8d4}, 526.9\,MB)} inside a process-isolated \texttt{--voice-worker} (0\,MB bundled weights, $+2$\,MB binary, 155\,MB \texttt{.pkg}, 120\,s idle memory reclaim): single-pass batched windowed AuT encoding, chunked pre-allocated KV-caching, and double-buffered \texttt{async\_eval} pipelining reach \textbf{RTF 0.0127--0.0135} (101.6--255.9\,ms for 7.5--19.3\,s speech, 19\%--26\% speedup at 100\% parity), coupled with personal-entity context biasing, bilingual hesitation-filler removal, and spoken version/decimal ITN.
       \par}
       \vspace{2pt}
     }%
@@ -89,294 +88,343 @@
 
 \section{Introduction}
 
-Every sentence written on a desktop or mobile device passes through an Input Method Editor (IME). For over a billion Chinese speakers, Pinyin-to-Character (P2C) conversion is a quintessential noisy-channel inference problem~\cite{chen2000new,jia2014joint}: a user types a romanized phonetic keystroke stream---frequently interleaved with initial-letter abbreviations (\texttt{wsm} $\to$ \zh{为什么}), regional phonetic mergers (\texttt{z}/\texttt{zh}, \texttt{in}/\texttt{ing}), motor slips on QWERTY layouts (\texttt{shaung} $\to$ \texttt{shuang}), and unswitched English identifiers (\texttt{macOS}, \texttt{GitHub})---expecting the intended text at slot \#1 within a single display frame.
+Every sentence composed on a desktop or mobile device passes through an Input Method Editor (IME). For Chinese Pinyin-to-Character (P2C) conversion, an IME must solve a real-time noisy-channel inference problem~\cite{chen2000new,jia2014joint} under extreme domain diversity: full Pinyin, initial-letter abbreviations (\texttt{wsm} $\to$ \zh{为什么}), three Shuangpin layouts (including omitted trailing/medial finals), regional phonetic mergers (\texttt{z}/\texttt{zh}, \texttt{in}/\texttt{ing}), QWERTY motor slips (\texttt{shaung} $\to$ \texttt{shuang}), unswitched English code-switching (\texttt{macOS}, \texttt{Cloudflare}), and classical literature.
 
-Recent advances in Large Language Models (LLMs) have inspired a wave of generative IME prototypes~\cite{tan2022exploring,ding2023geneinput,gui2025attninput,shan2026huoziime} that cast P2C as end-to-end conditional sequence generation. Despite strong perplexity on clean benchmarks, deploying LLMs inside a production OS input method exposes a fundamental \textbf{Latency--Memory--Recall Trilemma}:
+Bridging modern Large Language Models (LLMs) with OS-resident input methods exposes a four-way \emph{Latency--Memory--Accuracy--Assistance} challenge:
 \begin{enumerate}
-  \item \textbf{Perceptual Latency \& Visual Jitter}: Human typists perceive interface lag above 10--15\,ms and commit muscle-memory errors if slot \#1 shifts after $\approx 60$\,ms of visual fixation. Autoregressive LLM generation over candidate character sequences incurs 25--150\,ms per keystroke even on modern accelerators, while cloud-offloaded IMEs introduce variable network tail latency and transmit every keystroke off-device.
-  \item \textbf{Resident Memory Ceiling \& Collapse}: An OS-resident background service active across every window cannot consume gigabytes of RAM. Yet naively pruning a 28-layer, 1.19\,GB model (\texttt{Qwen3-0.6B}~\cite{yang2025qwen3}) down to 6 layers and 4-bit weights ($\approx 64$\,MB) destroys the alignment between intermediate transformer blocks and the frozen vocabulary embedding head, collapsing cosine similarity to $0.022$ and degrading homophone disambiguation to near-chance (43.8\%).
-  \item \textbf{Lexical Recall vs.\ Multi-Domain Interference}: Neither a 64\,MB base model nor Low-Rank Adaptation (\texttt{LoRA}~\cite{hu2022lora}) alone can recall 260,000+ long-tail classical verses (e.g., \zh{念去去，千里烟波}) if Stage-1 beam search prunes them. Conversely, mounting multiple domain \texttt{LoRA}s simultaneously (e.g., classical literature, developer prose, and personal essays) triggers two failure modes on edge GPUs: \emph{Register Superposition Drift}---where summing written-domain adapters overwhelms colloquial priors (flipping \zh{究竟有多大} to \zh{多达})---and \emph{Sequential Kernel Launch Inflation}, which scales latency linearly with adapter count $K$.
+  \item \textbf{Stage-1 Recall Ceiling in Rerank-Only Designs}: Pairing a sub-millisecond \texttt{mmap} word lattice with a compact neural rescorer (our earlier Chime \texttt{v0.8} 6-layer 64\,MB design) achieves sub-3\,ms GPU reranking, yet saturates at \textbf{71.39\%} on unseen whole sentences because Stage-1 $n$-gram beam search prunes long-range contextually correct paths before the neural model ever sees them.
+  \item \textbf{Weak Sample Efficiency of End-to-End P2C Generation}: Recent generative IMEs~\cite{tan2022exploring,ding2023geneinput,gui2025attninput,shan2026huoziime} feed raw Pinyin prefixes directly into an LLM to generate Chinese text. At client-side scales ($\approx 0.2$--$0.3$B), forcing one model to jointly memorize phonetic mappings, Shuangpin layouts, QWERTY typos, and open-domain semantics yields poor convergence and breaks zero-shot transfer across keyboard schemes or novel bilingual terms.
+  \item \textbf{Full-Vocab Softmax \& Gigabyte-Scale Escalation Overhead}: Even with exact Bayesian Route~A decoding, our prior \texttt{v0.16} \texttt{BI-18L} student (190.3\,MB) spent substantial Metal compute projecting every beam step across all 36,864 logits + \texttt{logsumexp}, and required a \textbf{2.27\,GB} \texttt{Qwen3-4B} Tier-2 model to break past 92.28\% to 94.36\% blind holdout---prohibitive for 16\,GB laptops.
+  \item \textbf{Zero-Blocking Predictive Assistance}: Modern writing workflows expect post-commit phrase continuation and automatic punctuation (\zh{？}/\zh{！}/\zh{，}/\zh{。}), yet running separate autoregressive models on the keystroke thread causes visible cursor jitter.
 \end{enumerate}
+
+In this paper, we present \textbf{Chime} (\texttt{v0.19.1}), an open-source, 100\% offline macOS IME written in Rust and Swift~6 on Apple Silicon Unified Memory~\cite{hannun2023mlx} (Figure~\ref{fig:arch}). Chime resolves all four typing tensions simultaneously and extends the same Metal runtime to optional offline bilingual voice dictation---keeping the entire Apple-notarized \texttt{.pkg} at \textbf{155\,MB} ($-37$\,MB vs.\ \texttt{v0.16}'s 192\,MB) while delivering 94.06\% solo / 94.55\% Two-Tier blind holdout, zero-blocking shared-state predictive heads, and RTF~0.013 on-demand speech recognition with zero bundled voice weights.
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{fig1_architecture.pdf}
-  \vspace{-1.2em}
-  \caption{End-to-end architecture of \textbf{Chime}. Stage~1 maps unified-Zipf \texttt{CHIMED02} binary dictionaries via \texttt{mmap} ($< 0.8$\,ms), preserves syntactic diversity via prefix-diverse beam search, and separates equal-span candidates $\mathcal{C}_n$ from lookahead completions $\mathcal{C}_{\text{comp}}$. Stage~2 runs a homophone-distilled 64.17\,MB 4-bit \texttt{Qwen3-6L} student with batched broadcast \texttt{MlxPrefixCache}, pruned-BPE partition calibration, and fused Rank-Stacked \texttt{.imepack} \texttt{LoRA} sidecars.}
+  \caption{End-to-end architecture of \textbf{Chime} (\texttt{v0.19.1}). A $<0.8$\,ms zero-copy \texttt{CHIMED02} Fast Path emits instant Frame-0 candidates and Stage-1 proposals $\mathcal{P}_1$. On Apple Silicon Metal, Tier-1 executes exact Bayesian Route~A beam search on a \textbf{139.6\,MB} \texttt{BI-12L SOUP-50} student accelerated by a native Metal \textbf{Self-Normalizing LM Head (\texttt{SNLM})} sparse row gather, dynamic personal entity injection, mixed Jianpin \& code-switch recovery, lossless \texttt{RouteABeamCache}, and 12L SNLM-anchored Multi-LoRA sidecars (4.14\,MB). Sharing Tier-1's final hidden state $\bm{h}_t$, lowest-priority async heads run \texttt{EAGLE-1L} Ghost Tab (8.3\,MB) and \texttt{SmartPunctHead} (1.1\,MB), optional \textbf{481.3\,MB} \texttt{14B-BI-16L} 4-bit QAT Tier-2 escalates only 14.5\% of uncertain queries ($s_1 - s_2 < 2.2$, 94.55\% blind holdout) with 5-minute idle eviction, and an optional default-off \texttt{--voice-worker} runs self-quantized \texttt{Qwen3-ASR-0.6B a4e8d4} (526.9\,MB on-demand, RTF~0.013, 120\,s idle exit).}
   \label{fig:arch}
 \end{figure*}
 
-In this paper, we design, implement, and empirically evaluate \textbf{Chime}, an open-source, zero-telemetry macOS IME written in Rust and Swift~6 on Apple Silicon Unified Memory~\cite{hannun2023mlx}. Rather than forcing a compact LLM to hallucinate character mappings from raw keystrokes, Chime establishes a principled division of labor between deterministic zero-copy data structures and manifold-aligned low-rank neural rescoring (Figure~\ref{fig:arch}). Our primary contributions are fourfold:
+Our main contributions are sevenfold:
 \begin{itemize}
-  \item \textbf{Recall--Rerank Co-Design, Measure Separation \& Partition Calibration (\S\ref{sec:formulation})}: We prove that Stage-2 rescoring is bounded by Stage-1 prefix-diverse recall, must separate equal-span hypotheses $\mathcal{C}_n$ from lookahead completions $\mathcal{C}_{\text{comp}}$, and must correct \emph{pruned-vocabulary BPE partition inflation} via a subword compression prior paired with relative length scaling.
-  \item \textbf{Two-Stage Trajectory \& Homophone-Subspace Distillation (\S\ref{sec:distill})}: Combining vocabulary pruning ($151{,}936 \to 24{,}576$), frozen tied embeddings, trajectory/cosine alignment, and phonetic cohort KL distillation, we compress \texttt{Qwen3-0.6B} by $18.6\times$ into a 64.17\,MB 4-bit MLX student ($\cos(\bm{u}_S, \bm{u}_T) = 0.863$) that cuts within-cohort homophone KL by \textbf{$5.2\times$} and matches the 28-layer teacher's stress accuracy (93.8\%) at \textbf{0.86\,ms} ($6.20\times$ faster).
-  \item \textbf{Rank-Stacked \texttt{.imepack} Cartridges \& Q4-Manifold Alignment (\S\ref{sec:lora})}: We package zero-copy \texttt{pack.imedict} slices alongside 2.07\,MB Rank-8 \texttt{LoRA}s into hot-swappable cartridges. \emph{Rank-Stacked GEMM Fusion} and \emph{Batched Broadcast KV-Gather} cut 6-adapter reranking from 10.74\,ms to \textbf{1.41\,ms} (\textbf{$7.60\times$ speedup}, $+39.4\,\mu\text{s}$/adapter), while \emph{Q4-Manifold LoRA Training} and our \emph{Couplet-Aware Simplex Router} eliminate multi-adapter drift and INT4 overshoot ($-0.301$\,nats).
-  \item \textbf{Decontaminated Thousand-Sentence Evaluation (\S\ref{sec:exp})}: Across 2,268 queries strictly decontaminated at the 5-gram level---1,258 multi-category dev queries and 1,010 blind unseen whole-sentence holdout queries---plus a 266K-entry classical pack and an air-gapped 815K-char pre-LLM personal corpus (2013--2020), Chime improves blind whole-sentence Top-1 accuracy from $42.87\% \to \mathbf{71.39\%}$ (\textbf{+28.52} points) and passes \textbf{56/56 (100\%)} golden regressions.
+  \item \textbf{Bayesian Route~A Beam Search with Native Metal \texttt{SNLM}, Dynamic Personal Entities \& Lossless Caching (\S\ref{sec:routea})}: Factorizing P2C into $\log P_{\text{LM}}(Y\mid C) + \log P_{\text{channel}}(X\mid Y)$ over \texttt{TokenPinyinIndex} with exact BPE \texttt{logaddexp}, Dual-Proposal fusion, \texttt{v0.18} dynamic personal entity injection + mixed Full-Pinyin/Jianpin + code-switch recovery ($+5.08\%$ on \texttt{code\_switch\_mixed}), surprisal-spike typo rescue, transition-indexed \texttt{RouteABeamCache}, and sparse $M$-row \texttt{SNLM} gathering (13.1\,ms/keystroke p50).
+  \item \textbf{Two-Parent Born-Again 12-Layer Distillation \& Same-Basin \texttt{SOUP-50} (\S\ref{sec:distill})}: Pruning \texttt{BI-18L} to 12 layers (139.6\,MB, $-26.6\%$) via $18\text{L}\to 12\text{L}$ Born-Again distillation~\cite{furlanello2018born} + online \texttt{Qwen3-14B-Base}$\to$12L distillation + 50/50 shared-basin weight merging (\texttt{SOUP-50}) lifts solo Blind Holdout-1010 to 93.76\% (\texttt{v0.17}) and \textbf{94.06\%} (\texttt{v0.18}, MRR~0.9530), plus Blind Holdout-10K Hit@5 to \textbf{91.25\%} ($4.3\times$ faster p99).
+  \item \textbf{Controlled Negative \& Exploratory Analysis (\S\ref{sec:neg})}: Beyond proving the 0.32B single-pass PTQ ceiling (H1--H3), we evaluate Beam-DPO~\cite{rafailov2023dpo} on \texttt{SOUP-50}, an 8-layer non-autoregressive Pinyin Bi-Encoder (49.02\% EM, revealing a $10\times$ data requirement), and an 8-layer 14B-distilled Bidirectional Listwise Judge (4.85\,ms, rescuing \textbf{32.6\%} of residual Tier-1 errors at 0.11\% regression).
+  \item \textbf{12L SNLM-Anchored Rank-Stacked \texttt{.imepack} Multi-LoRA Cartridges (\S\ref{sec:lora})}: Co-mounting \texttt{pack.imedict} with 12L SNLM-anchored Rank-8 \texttt{LoRA}s (4.14\,MB, $-33\%$) combines \textbf{$7.60\times$} Rank-Stacked GEMM speedup with $-0.487$\,nats classical and $-0.089$\,nats developer NLL gains while preserving \texttt{SNLM} calibration.
+  \item \textbf{Sub-500\,MB \texttt{14B-BI-16L} 4-bit QAT Tier-2 Surpassing 2.27\,GB \texttt{4B} (\S\ref{sec:t2})}: Distilling \texttt{Qwen3-14B-Base} into a 16-layer 44.7K-vocab student with Group-64 Affine QAT~\cite{jacob2018quantization} collapses the 4-bit KL gap $20\times$ ($0.0986\to \mathbf{0.0049}$\,nats) in \textbf{481.3\,MB} ($4.7\times$ smaller than \texttt{4B}), tying \texttt{4B} at 94.36\% (\texttt{v0.17}) and setting a new record \textbf{94.55\%} (\texttt{v0.18}, MRR~0.9560, 14.5\% escalation, 36\% faster p50 at 93.4\,ms).
+  \item \textbf{Zero-Blocking Shared-State \texttt{EAGLE-1L} Ghost Tab \& \texttt{SmartPunctHead} (\S\ref{sec:heads})}: A single 4-bit Qwen3 transformer layer (8.27\,MB~\cite{li2024eagle}) conditioned on Tier-1's cached hidden state reaches \textbf{80.36\% Top-5} agreement ($+28.5\%$ over parallel Medusa heads), paired with a \textbf{1.06\,MB} 7-class punctuation MLP (73.95\% \zh{？} F1, $<0.2$\,ms), instantaneously preempted on any keystroke.
+  \item \textbf{100\% Offline Process-Isolated MLX Voice Dictation (\texttt{v0.19.0}--\texttt{v0.19.1}, \S\ref{sec:voice})}: Reusing Chime's Metal runtime ($+2$\,MB binary, 0\,MB bundled weights), a pure-Rust (\texttt{\#![forbid(unsafe\_code)]}) \texttt{Qwen3-ASR-0.6B} engine with mixed-precision \texttt{a4e8d4} quantization (526.9\,MB, 8-bit tied embeddings preserving rare English tokens), single-pass batched windowed AuT, chunked \texttt{KvCache}, and double-buffered \texttt{async\_eval} pipelining achieves \textbf{RTF 0.0127--0.0135} ($-19\%$ to $-26\%$ latency), paired with 120\,s idle memory reclaim, personal-entity context biasing, bilingual hesitation-filler cleanup, and spoken version/decimal ITN.
 \end{itemize}
 
 \section{Related Work}
 
-\textbf{Statistical and Graph-Based Pinyin Decoding.} Classical P2C engines model conversion as Viterbi search over word lattices weighted by character/word \mbox{$n$-grams}~\cite{chen2000new} and double-array tries~\cite{yoshinaga1992double}. Jia and Zhao~\cite{jia2014joint} introduced a joint graph model integrating QWERTY typo correction with P2C conversion. While sub-millisecond and memory-frugal, finite-context \mbox{$n$-grams} fail on context-sensitive homophones (e.g., \zh{保障}\textbf{\zh{权利}} [safeguard rights] vs.\ \zh{滥用}\textbf{\zh{权力}} [abuse power]) and collapse on multi-clause syntactic dependencies when legacy newspaper priors collide with spoken Mandarin.
+\textbf{Statistical and Graph-Based P2C Decoding.} Classical Pinyin engines model conversion via Viterbi search over word lattices backed by $n$-grams~\cite{chen2000new} and double-array tries~\cite{yoshinaga1992double}. Jia and Zhao~\cite{jia2014joint} unified QWERTY typo recovery with lattice P2C. While sub-millisecond, finite-order $n$-grams fail on long-distance homophones and spoken-register syntax.
 
-\textbf{Neural and LLM-Based Input Methods.} Zhang et~al.~\cite{zhang2019open} augmented neural P2C with online open-vocabulary sampling. Xu et~al.~\cite{xu2022pert} proposed \texttt{PERT}, a bidirectional encoder pre-trained directly on Pinyin sequences. With the rise of generative LLMs, Tan et~al.~\cite{tan2022exploring} adapted frozen Chinese GPT to P2C, observing severe degradation on abbreviated Pinyin due to combinatorial candidate explosion. \texttt{GeneInput}~\cite{ding2023geneinput} unified full-mode key-to-character generation via prompting and RLHF, \texttt{AttnInput}~\cite{gui2025attninput} attached a Pinyin side-network to linear RWKV models, and \texttt{HuoziIME}~\cite{shan2026huoziime} explored on-device LLM personalization via hierarchical memory. Unlike these end-to-end generative designs---which struggle with sub-5\,ms keystroke budgets, multi-syllable typo graphs, and exact casing for code-switching---Chime retains deterministic $O(\log N)$ lattice recall in Stage~1 and deploys a prefix-cached causal SLM strictly as a constant-depth parallel rescorer in Stage~2.
+\textbf{Neural and Generative LLM Input Methods.} Zhang et~al.~\cite{zhang2019open} introduced open-vocabulary neural P2C and Xu et~al.~\cite{xu2022pert} pre-trained \texttt{PERT} directly on Pinyin sequences. Generative LLM prototypes---including adapted Chinese GPT~\cite{tan2022exploring}, \texttt{GeneInput}~\cite{ding2023geneinput}, RWKV-based \texttt{AttnInput}~\cite{gui2025attninput}, and personalized \texttt{HuoziIME}~\cite{shan2026huoziime}---map Pinyin to characters via end-to-end conditional generation. Chime instead keeps phonetic, typo, and Shuangpin structure inside a deterministic Bayesian channel and constrains a standard causal LLM (\texttt{Qwen3}~\cite{yang2025qwen3}) directly via syllable-synchronous beam search, preserving zero-shot transfer across input schemes without retraining.
 
-\textbf{Edge Compression and Multi-LoRA Serving.} Knowledge distillation~\cite{hinton2015distilling} with hidden-state alignment (\texttt{TinyBERT}~\cite{jiao2020tinybert}) and group-wise weight quantization (\texttt{GPTQ}~\cite{frantar2023gptq}, \texttt{AWQ}~\cite{lin2024awq}) enable compact edge deployment. In cloud serving, \texttt{S-LoRA}~\cite{sheng2024slora} batches heterogeneous requests across per-tenant adapters using paging kernels, whereas personalized \texttt{LoRA} routing (\texttt{PLoRA}~\cite{zhang2024plora}) blends adapters per user. To our knowledge, Chime is the first system to investigate \emph{single-stream concurrent Multi-LoRA superposition} on unified-memory client GPUs---identifying and solving both multi-adapter register interference and FP16-to-INT4 manifold shift.
+\textbf{Self-Normalizing LMs, Compression, QAT \& Weight Merging.} Self-Normalizing Neural LMs~\cite{devlin2014fast,andreas2015when} penalize log-partition variance so unnormalized dot products approximate exact log-probabilities without full-vocabulary softmax---a natural fit for constrained IME decoding where only $M \ll |V|$ syllable-legal tokens are valid per step. Layer pruning via Block Influence (\texttt{ShortGPT}~\cite{men2024shortgpt}), knowledge distillation~\cite{hinton2015distilling,jiao2020tinybert}, Born-Again networks~\cite{furlanello2018born}, post-training quantization~\cite{frantar2023gptq,lin2024awq,dettmers2023qlora}, Quantization-Aware Training~\cite{jacob2018quantization}, and linear weight averaging (\texttt{Model Soups}~\cite{wortsman2022modelsoups}) reduce edge cost. Chime shows that \emph{combining} Born-Again pruning, \texttt{SNLM}, Group-64 Affine QAT, and same-basin \texttt{SOUP-50} breaks past single-pass distillation plateaus at both 12-layer Tier-1 and 16-layer Tier-2 scales.
 
-\section{Problem Formulation \& Hybrid Co-Design}\label{sec:formulation}
+\textbf{Multi-LoRA Serving, Cascades \& Speculative Feature Heads.} Cloud multi-adapter systems (\texttt{S-LoRA}~\cite{sheng2024slora}, \texttt{PLoRA}~\cite{zhang2024plora}) serve per-tenant adapters across batches, whereas Chime fuses concurrent adapters for one user stream on unified memory. LLM cascading (\texttt{FrugalGPT}~\cite{chen2023frugalgpt}) routes uncertain queries to stronger models; Chime adapts confidence-gated cascading to client-side IMEs via single-pass batched scoring and compresses the Tier-2 reranker under 500\,MB. Finally, \texttt{EAGLE}~\cite{li2024eagle} showed that predicting next-step representations from fused $(\text{token\_embed}, \text{hidden\_state})$ outperforms independent parallel heads; Chime adapts this to asynchronous post-commit Ghost Tab completion sharing the IME backbone's hidden state.
 
-\subsection{Prefix-Diverse Phonetic-Typo-Code Lattice}
+\section{Bayesian Pinyin-Constrained Beam Search \& Native \texttt{SNLM}}
+\label{sec:routea}
 
-Given a raw ASCII keystroke sequence $\bm{k} = k_{1:n}$, surrounding left document context $\bm{c}_L$ (bounded to 96 characters), and active host application identifier $a$ (e.g., \texttt{com.mitchellh.ghostty} vs.\ \texttt{md.obsidian}), an IME seeks the highest-scoring surface string $\bm{w}^*$:
-\begin{equation}\label{eq:joint}
-  \bm{w}^* = \arg\max_{\bm{w} \in \mathcal{G}(\bm{k})} \Big[ S_{\text{lex}}(\bm{w}, \bm{k} \mid \bm{c}_L, a) + S_{\text{slm}}(\bm{w} \mid \bm{c}_L, a) \Big]
+\subsection{Exact Noisy-Channel Factorization}
+Given an ASCII keystroke stream $X = k_{1:n}$, sliding left document context $C$ (up to 96 characters), and active host application $a$, Chime solves the exact noisy-channel MAP objective:
+\begin{equation}
+  Y^* = \arg\max_{Y} \Bigl[\log P_{\text{LM}}(Y\mid C, a) + \log P_{\text{channel}}(X\mid Y) + \lambda_{\text{cls}}\log P_{\text{eos}}(Y\mid C)\Bigr],
+  \label{eq:bayes}
 \end{equation}
-where $\mathcal{G}(\bm{k})$ is the dual-track segmentation lattice constructed over byte spans $[i, j) \subseteq [0, n)$.
+where $\log P_{\text{LM}}(Y\mid C, a)$ is evaluated autoregressively by the Tier-1 causal Transformer, $\log P_{\text{channel}}(X\mid Y) \le 0$ is a deterministic phonetic-keystroke channel cost (0.0 for canonical full/Shuangpin matches; calibrated negative log-penalties for fuzzy mergers, omitted Shuangpin finals, initial-letter abbreviations, and 4 QWERTY motor-typo operators), and $\lambda_{\text{cls}} = 0.25$ adds optional right-boundary closure in \texttt{ClosedSentence} mode. Decoupling language modeling from input mechanics lets Xiaohe/Ziranma/Microsoft Shuangpin, bilingual terms, and typo rules take effect immediately via \texttt{TokenPinyinIndex} with zero retraining.
 
-To achieve $< 0.8$\,ms Stage-1 construction without memory bloat or open-domain phrase hardcoding, Chime separates \emph{declarative closed-class orthography} (compile-time YAML tables for polyphone readings, closed-class pronouns/classifiers/particles, and canonical English identifiers) from \emph{corpus-calibrated open-domain priors} compiled into \texttt{CHIMED02} (\texttt{mmap}). Crucially, fusing heterogeneous corpora requires \emph{Affine Zipf Scale Alignment}: legacy 1990s newspaper dictionaries over-index formal bureaucracy (e.g., \zh{届}, \zh{并}, \zh{试用}) relative to modern conversational Mandarin (\zh{接}, \zh{饼}, \zh{使用}). Chime maps modern multi-source frequencies (\texttt{wordfreq}), legacy segmenter dictionaries, and 28-layer \texttt{Qwen3} teacher log-probabilities onto a unified base-10 Zipf scale ($z(w) = \log_{10} P(w) + 9.0$) bounded below by a character-marginal floor so common spoken characters never starve on unseen inflections.
-
-At span-lookup time, Stage~1 evaluates an algebraic fuzzy equivalence relation $\mathcal{F}(s)$ (\texttt{z}$\leftrightarrow$\texttt{zh}, \texttt{an}$\leftrightarrow$\texttt{ang}, \texttt{in}$\leftrightarrow$\texttt{ing}, etc.) alongside four 1-edit motor-noise operators on raw slice $\bm{k}_{i:j}$: (1)~\emph{adjacent transposition} (\texttt{shaung} $\to$ \texttt{shuang}, cost $\delta_{\text{swap}} = 1.05$); (2)~\emph{QWERTY neighbor substitution} ($d^2 \le 1.85$, cost $0.85 + 0.45 d^2$); (3)~\emph{accidental repeat deletion} (\texttt{niian} $\to$ \texttt{nian}, cost $\delta_{\text{rep}} = 1.10$); and (4)~\emph{geminate boundary elision} (\texttt{chunuan} $\to$ \texttt{chun}+\texttt{nuan} \zh{春暖}, cost $\delta_{\text{gem}} = 0.85$). Rather than running standard Viterbi beam search---where open-class disyllabic homophones (\texttt{woshi} $\to$ \zh{我试}, \zh{我市}, \zh{卧室}, \zh{我司}) monopolize all beam slots before closed-class copula-classifier skeletons (\texttt{woshiyigebing} $\to$ \zh{我是一个兵}) reach Stage~2---Chime enforces \emph{Prefix-Diverse Beam Search} (capping identical 2-character prefixes per byte boundary) and \emph{Prosodic Clitic Cohesion} (zero word-boundary penalty across closed-class Mandarin clitics such as numeral+classifier and verb+\zh{了}/\zh{着}/\zh{过}/\zh{的}).
-
-\subsection{Measure Separation \& Pruned-BPE Partition Calibration}
-
-Why not rely on \texttt{LoRA} fine-tuning alone to inject domain phrases or classical poetry? Let $\mathcal{C}_M(\bm{k}) \subset \mathcal{G}(\bm{k})$ denote the top-$M$ candidates retained by Stage-1 beam search.
-
-\propbox{Proposition 1 (Stage-1 Recall Bottleneck)}{For any finite Stage-2 rescorer $S_{\text{slm}} : \Sigma^* \to \mathbb{R}$ with bounded dynamic range $|S_{\text{slm}}| \le B$, if a target multi-character entity or verse $\bm{w}^*$ is absent from the mounted lexicon such that fragmented character paths push $\bm{w}^*$ outside $\mathcal{C}_M(\bm{k})$, then $\mathbb{P}(\bm{w}^* = \bm{w}_1) = 0$ regardless of \texttt{LoRA} rank $r$ or Stage-2 capacity.}
-
-Proposition~1 explains why typing \texttt{mingyuejishiyou} without a classical lexicon yields \zh{明月即使有}: modern high-frequency bigrams (\zh{即使}, $\log P = -3.8$) evict fragmented character paths (\zh{几} + \zh{时}) before Stage~2 executes. Equally critical is \emph{which} candidates inside $\mathcal{C}_M(\bm{k})$ may be compared by $S_{\text{slm}}$ when full-span interpretations $\mathcal{C}_n$ coexist with prefix lookahead completions $\mathcal{C}_{\text{comp}}$ (e.g., \texttt{junbujian} $\to$ \zh{君不见高堂明镜悲白发}).
-
-\propbox{Proposition 2 (Measure Incompatibility across Horizons)}{Let $\bm{w}_s \in \mathcal{V}^m$ be an $m$-character full-span candidate and $\bm{w}_\ell = \bm{w}_s \circ \bm{w}_{\text{rem}} \in \mathcal{V}^{m+d}$ ($d \ge 1$) be a lookahead completion. Under any causal LM $P_\theta$, $\log P_\theta(\bm{w}_\ell \mid \bm{c}_L) = \log P_\theta(\bm{w}_s \mid \bm{c}_L) + \sum_{t=1}^d \log P_\theta(w_{m+t} \mid \bm{c}_L, \bm{w}_{<m+t}) < \log P_\theta(\bm{w}_s \mid \bm{c}_L)$ whenever $P_\theta(w_{m+t} \mid \cdot) < 1$, incurring a systematic horizon penalty of $\Theta(d^{1-\alpha})$ nats under $|\bm{w}|^\alpha$ ($\alpha < 1$).}
-
-Guided by Proposition~2, Chime enforces \emph{Probability-Space Separation}: Stage-2 rescoring operates strictly over the equal-input homophone subspace $\mathcal{B} \subseteq \mathcal{C}_n \setminus \mathcal{C}_{\text{comp}}$, while $\mathcal{C}_{\text{comp}}$ is governed by deterministic $O(\log C)$ continuation chains (\texttt{CHIMED02} offset 40) and verbatim anti-repeat penalties ($-5.5$\,nats).
-
-Evaluating $\mathcal{B}$ under an aggressively vocabulary-pruned BPE model ($V_T = 151{,}936 \to V_S = 24{,}576$, pruning 83.8\% of subwords) uncovers a second fundamental distortion:
-
-\propbox{Proposition 3 (Pruned-BPE Partition Inflation)}{Let $P_T$ be a causal LM over full vocabulary $V_T$ and $P_S(z \mid h_t) = \exp(\bm{u}_t^\top \bm{e}_z) / \sum_{v \in V_S} \exp(\bm{u}_t^\top \bm{e}_v)$ be its projection onto pruned subset $V_S \subset V_T$. At step $t$, pruning removes probability mass $p_{\text{out}}(h_t) = \sum_{v \in V_T \setminus V_S} P_T(v \mid h_t)$, inflating every surviving token's log-probability by $\log P_S(z_t \mid h_t) = \log P_T(z_t \mid h_t) - \log(1 - p_{\text{out}}(h_t)) > \log P_T(z_t \mid h_t)$. Consequently, among equal-character homophones ($|\bm{w}_1| = |\bm{w}_2| = m$), an out-of-$V_S$ compound $\bm{w}_2$ that falls back to $\Delta T(\bm{w}_2) = T(\bm{w}_2) - T_{\min} \ge 1$ extra single-character tokens accumulates $+\Delta T(\bm{w}_2) \cdot \mathbb{E}[-\log(1 - p_{\text{out}})]$ nats of spurious partition inflation over an in-$V_S$ single-token word $\bm{w}_1$.}
-
-Empirically, on \texttt{shiyongdeguochengzhong} after context \zh{我在}, common words \zh{使用}/\zh{适用}/\zh{实用} remain single BPE tokens ($T = 3$ for the 6-char phrase), whereas rare \zh{试用} was pruned from $V_S$ and splits into \zh{试} + \zh{用} ($T = 4$, $\Delta T = 1$), leaking $+2.8$\,nats from pruned \zh{试}$*$ compounds (\zh{试图}, \zh{试验}) in the softmax denominator. Chime neutralizes Proposition~3 via a \emph{Subword Compression Prior} ($\beta = 1.85$), anchors non-empty $\bm{c}_L$ with ``\zh{。}'' at RoPE index~0 to match standalone positional geometry, and normalizes by \emph{relative} character length $(|\bm{w}| / \bar{m})^{0.42}$:
-\begin{equation}\label{eq:bpe}
-  \tilde{\ell}(\bm{w}) = \frac{\ell(\bm{w}) - \beta \max\!\big(0,\, T(\bm{w}) - \tau_{\min} |\bm{w}|\big)}{(|\bm{w}| / \bar{m})^{0.42}},
-\end{equation}
-\begin{equation}\label{eq:rerank}
-  S_{\text{slm}}(\bm{w} \mid \bm{c}_L, a) = \lambda_{\bm{c}_L} \left( \tilde{\ell}(\bm{w}) - \frac{1}{|\mathcal{B}|} \sum_{\bm{w}' \in \mathcal{B}} \tilde{\ell}(\bm{w}') \right)
-\end{equation}
-where $\tau_{\min} = \min_{\bm{w}' \in \mathcal{B}} T(\bm{w}') / |\bm{w}'|$, $\lambda_{\bm{c}_L} = 1.18$ when $\bm{c}_L \neq \emptyset$, and $0.95$ when $\bm{c}_L = \emptyset$.
-
-\section{Manifold-Aligned 6-Layer Distillation}\label{sec:distill}
-
-\subsection{Vocabulary Pruning \& Naive Skip Collapse}
-
-Our teacher is \texttt{Qwen/Qwen3-0.6B-Base}~\cite{yang2025qwen3} ($L_T = 28$ layers, $d = 1024$, $d_{\text{ff}} = 3072$, 16 query heads, 8 KV heads with \texttt{head\_dim} $= 128$, QK-RMSNorm, tied embeddings, $V_T = 151{,}936$, 1,191.5\,MB FP16). Pruning to $V_S = 24{,}576$ pieces covering GB2312/common Unihan characters, high-frequency Chinese compounds, punctuation, and developer ASCII subwords shrinks the 4-bit embedding table by \textbf{83.8\%} to \textbf{12.6\,MB}. However, uniformly selecting 6 teacher layers $\mathcal{I} = \{0, 5, 11, 16, 22, 27\}$ against frozen pruned embeddings $\bm{E} \in \mathbb{R}^{V_S \times d}$ rotates pre-head representations $\bm{u}_S = \text{RMSNorm}(\bm{h}_S^{(6)})$ nearly orthogonal to $\bm{u}_T$: $\cos(\bm{u}_S, \bm{u}_T)$ collapses to \textbf{0.0221} (Table~\ref{tab:pareto}), cutting homophone accuracy to 43.8\%.
-
-\subsection{Two-Stage Trajectory \& Homophone-Subspace Distillation}
-
-We realign the 6 transformer blocks $\theta_S$ onto frozen $\bm{E}$ in two stages:
+\subsection{Syllable-Synchronous Trie, Exact BPE Marginalization \& Dynamic Entities}
+At startup, Chime compiles the 36,864-token vocabulary into \texttt{TokenPinyinIndex}, mapping every Chinese character, multi-character BPE token, and curated English word to valid Pinyin/Shuangpin byte-span transitions $e = (v, \Delta b, c_{\text{chan}})$. Route~A organizes hypotheses into byte-position buckets \texttt{buckets[0..=n]}:
 \begin{enumerate}
-  \item \textbf{Stage A: General Trajectory \& Dual-Temperature KL (1,600 steps).} Over 9.94M tokens of mixed conversational, encyclopedic, code-switching, and literary text on an NVIDIA L4 GPU (14\,min), we minimize:
-  \begin{equation}\label{eq:distill}
-  \begin{aligned}
-    \mathcal{L}_A(\theta_S) &= \alpha_{\text{kl}} \mathcal{L}_{\text{DKL}} + \alpha_{\text{cos}} \big(1 - \cos(\bm{u}_S, \bm{u}_T)\big) \\
-    &\quad + \frac{\alpha_{\text{hid}}}{|\mathcal{M}|} \sum_{(m, \ell) \in \mathcal{M}} \big\| \hat{\bm{h}}_S^{(m)} - \hat{\bm{h}}_T^{(\ell)} \big\|_2^2
-  \end{aligned}
+  \item \textbf{Lazy Per-Beam KV Advancement \& Heterogeneous Step Batching}: Each hypothesis stores $(\text{parent\_kv}, \text{pending\_token})$ and advances its KV-cache lazily only if it survives pruning ($B=8$ offline, $B=6$ live), batching surviving beams via compact single-barrier sub-KV gathering.
+  \item \textbf{Exact BPE Marginalization (\texttt{logaddexp})}: Whenever two hypotheses at byte position $p$ emit the identical UTF-8 surface $Y$ (e.g., single-token \zh{为什么} vs.\ \zh{为}+\zh{什么}), Route~A merges them via:
+  \begin{equation}
+    \log P_{\text{LM}}(Y\mid C) \leftarrow \mathrm{logaddexp}\bigl(\log P_{\text{LM}}^{(1)}(Y\mid C), \log P_{\text{LM}}^{(2)}(Y\mid C)\bigr),
+    \label{eq:marginal}
   \end{equation}
-  where $\hat{\bm{h}} = \bm{h} / \|\bm{h}\|_2$ aligns intermediate trajectories across $\mathcal{M} = \{(1,5), (2,11), (3,16), (4,22), (5,27)\}$, and $\mathcal{L}_{\text{DKL}}$ combines $\tau_1 = 2.0$ ($0.7$) and $\tau_2 = 1.0$ ($0.3$) forward KL over the 24,576-logit head ($\alpha_{\text{kl}} = 1.0, \alpha_{\text{cos}} = 2.5, \alpha_{\text{hid}} = 1.5$), restoring 4-bit $\cos(\bm{u}_S, \bm{u}_T)$ to $0.8531$.
-  \item \textbf{Stage B: Phonetic Homophone-Subspace KL (300 steps).} Full-vocabulary softmax spreads gradient capacity across 24,576 unrelated tokens, whereas an IME rescorer only compares tokens sharing identical Pinyin readings. For each character step $t$ in 2,600 conversational passages (strictly decontaminated against all 12,455 5-grams in our dev and holdout suites; 0.00\% overlap), let $\mathcal{H}(z_t) \subset V_S$ ($|\mathcal{H}| \ge 2$) denote the exact Pinyin homophone cohort of target character $z_t$. Stage~B restricts KL directly to the phonetic confusion subspace $\sigma_{\mathcal{H}}(\bm{z})_v = \exp(z_v) / \sum_{u \in \mathcal{H}(z_t)} \exp(z_u)$:
-  \begin{equation}\label{eq:homo}
-  \begin{aligned}
-    \mathcal{L}_B(\theta_S) &= 0.55 D_{\text{KL}}\!\big(\sigma_{\mathcal{H}}(\bm{z}_T) \,\|\, \sigma_{\mathcal{H}}(\bm{z}_S)\big) \\
-    &\quad + 0.30 \mathcal{L}_{\text{DKL}} + 0.15 \big(1 - \cos(\bm{u}_S, \bm{u}_T)\big).
-  \end{aligned}
-  \end{equation}
-  Just 300 steps on Apple Silicon MPS reduce within-cohort homophone KL by \textbf{$5.2\times$} ($0.1389 \to 0.0265$) and lift 4-bit $\cos(\bm{u}_S, \bm{u}_T)$ to \textbf{0.8631} in \textbf{64.17\,MB}.
+  retaining the highest-scoring canonical tokenization's KV state.
+  \item \textbf{Early-Sentence Funnel \& Surprisal-Spike Rescue}: Route~A widens the beam $3\times$ (capped at 18) during early offsets $p \le \mathrm{clamp}(n/4, 6, 8)$. Each hypothesis tracks its worst local surprisal spike $s_{\text{spike}} = \max_{t>0}(-\log P_{\text{LM}}(y_t\mid C, y_{<t}))$; if $s_{\text{spike}} > 9.8$\,nats on canonical Chinese input (indicating a legal-syllable typo such as \texttt{hucihou}$\to$\texttt{huichou}), Chime triggers localized typo rescue and adaptive beam re-expansion.
+  \item \textbf{Dual-Proposal Exact Scoring \& Session Entity Prior}: Stage-1's $<0.8$\,ms \texttt{CHIMED02} lattice (19.7\,MB \texttt{mmap}) emits Frame-0 candidates and proposals $\mathcal{P}_1$; any aligned full-span proposal not in Route~A's beam is rescored under Equation~\eqref{eq:bayes} in a single batched pass, combined with a left-context Cache-LM prior ($+1.10$ per repeated non-function entity in $C$, capped at $+2.00$).
+  \item \textbf{Dynamic Personal Entity Injection, Mixed Jianpin \& Code-Switch Recovery (\texttt{v0.18})}: High-frequency multi-character user habits from local SQLite WAL (\texttt{UserStore}) are injected directly as dynamic spans into Route~A alongside per-app cross-sentence rolling context fallback, mixed Full-Pinyin + Jianpin (\zh{半简拼}) decoding, and code-switch split \& typo recovery---lifting \texttt{code\_switch\_mixed} by \textbf{$+5.08\%$} ($88.14\%\to\mathbf{93.22\%}$) and pushing solo 139.6\,MB Tier-1 past 94\% on Blind Holdout-1010 (\textbf{94.06\%}, MRR~0.9530).
 \end{enumerate}
 
-\section{Rank-Stacked Multi-LoRA Cartridges}\label{sec:lora}
+\subsection{Native Metal \texttt{SNLM} Sparse Candidate Gathering}
+Standard causal decoding projects $\bm{h}_t \in \mathbb{R}^d$ ($d=1024$) against the entire vocabulary $\bm{E} \in \mathbb{R}^{|V|\times d}$ ($|V|=36{,}864$) and reduces \texttt{logsumexp}:
+\begin{equation}
+  \log P_\theta(y\mid \bm{h}_t) = \bm{h}_t^\top \bm{e}_y - \log Z_\theta(\bm{h}_t),\quad
+  Z_\theta(\bm{h}_t) = \sum_{v=1}^{|V|} \exp(\bm{h}_t^\top \bm{e}_v).
+\end{equation}
+Yet at any byte offset $p$, only $M$ trie-legal tokens $\mathcal{V}_p \subseteq V$ ($M \in [8, 180] \ll 36{,}864$) match the upcoming Pinyin prefix. Training Tier-1 with a \emph{Self-Normalizing LM Head (\texttt{SNLM})} objective~\cite{devlin2014fast,andreas2015when} anchoring $\log Z_\theta(\bm{h}_t) \approx c_Z$ ($c_Z = 12.5219$, $\sigma(\log Z) = 0.1323$) replaces full \texttt{lm\_head} matmul and \texttt{logsumexp} with a sparse row gather:
+\begin{equation}
+  \log \hat{P}_\theta(y\mid \bm{h}_t) = \bm{h}_t^\top \bm{E}_{\mathcal{V}_p}[y] - c_Z,\quad y \in \mathcal{V}_p.
+  \label{eq:snlm}
+\end{equation}
+Uniting legal candidate IDs across active beams into a deduplicated index vector $\mathcal{U}_p$ ($|\mathcal{U}_p| \approx 40$--$250$), gathering and dequantizing \emph{solely} those rows from 8-bit \texttt{embed\_tokens} eliminates $>99\%$ of output-head FLOPs and bandwidth---reducing per-keystroke incremental p50 to \textbf{13.1\,ms} and full-sentence blind holdout p50 from 148.7\,ms to \textbf{91.9\,ms} ($-38.2\%$).
 
-\subsection{The \texttt{.imepack} Cartridge Abstraction}
+\subsection{Lossless Transition-Indexed Incremental Beam Cache}
+During monotonic append/backspace typing ($k_{1:m}\to k_{1:m+1}$), naively restoring only \texttt{buckets[1..=r]} drops multi-character words crossing the prefix boundary:
+\propbox{Proposition 1 (Cross-Boundary Edge Loss in Bucket Caching)}{Let a multi-character token edge $e=(v,\Delta b)$ start at byte position $p < r = \mathrm{reuse\_until}$ and terminate at $q = p + \Delta b \ge r$. Restoring only \texttt{buckets[1..=r]} and skipping expansion of $0..r$ permanently drops every word spanning $[p,q)$ from the search space.}
+Chime resolves Proposition~1 with a lossless transition-indexed \texttt{RouteABeamCache}: pruned active hypotheses ($\le B$ per bucket) archive outgoing transitions into \texttt{saved\_outgoing[src\_pos]}, replaying all cross-boundary edges ($p<r, q\ge r$) into \texttt{buckets[q]} on reuse---guaranteeing \emph{bit-identical} beam search to cold decoding.
 
-To extend Chime across specialized domains without bloating or retraining the 64.17\,MB base model, \texttt{.imepack} v2 cartridges bundle:
-(1)~\texttt{pack.imedict}, a zero-copy \texttt{CHIMED02} slice of domain words, canonical English terms, \mbox{$n$-grams}, and $O(\log C)$ \texttt{Tab} continuations;
-(2)~\texttt{lora.safetensors}, Rank-8 FP16 matrices $(\bm{A}_k^{(\ell, p)} \in \mathbb{R}^{r \times d_{\text{in}}}, \bm{B}_k^{(\ell, p)} \in \mathbb{R}^{d_{\text{out}} \times r})$ across all 7 projections $p \in \{q, k, v, o, \text{gate}, \text{up}, \text{down}\}$ of all 6 layers ($1{,}032{,}192$ params $= 2.07$\,MB); and
-(3)~\texttt{manifest.json}, declaring routing policy (\texttt{classical}, \texttt{developer}, \texttt{always}), base scale $s_k$, and \texttt{private\_pack}.
+\section{Self-Normalizing 12-Layer Distillation, Same-Basin Soup \& Negative Results}
+\label{sec:distill}
+
+\subsection{From 6L Reranker to \texttt{BI-18L} (\texttt{v0.13}--\texttt{v0.16})}
+Our early trajectory established three structural lessons: (i) \texttt{v0.13} (8L, 87.8\,MB) switched from Stage-2 reranking (75.84\%) to Route~A, jumping $+7.82$ points to 83.66\% Blind-1010 and $+8.86$ points to 75.31\% Blind-10K; (ii) \texttt{v0.14} (28L, 256.7\,MB, 14B-distilled with fused \texttt{qkv\_proj}/\texttt{gate\_up\_proj}) reached 90.00\% Blind-1010 at 293.4\,ms 10K p50; and (iii) \texttt{v0.15} (\texttt{BI-18L e8\_l4}, 190.3\,MB, layers $\{0..10,16..21,27\}$) reached 92.28\% Blind-1010 after four zero-GPU decoder refinements (\texttt{v0.15.5}). Controlled negative probes H1--H3 (Table~\ref{tab:neg}) established \texttt{e8\_l4} as Pareto-optimal for PTQ and motivated asking whether progressive Born-Again distillation + \texttt{SNLM} + 4-bit QAT + same-basin merging could simultaneously shrink depth to 12L and beat \texttt{BI-18L}.
+
+\subsection{Breaking the \texttt{BI-18L} Frontier: \texttt{BI-12L SOUP-50 + SNLM}}
+Pruning 6 more redundant layers via Block Influence~\cite{men2024shortgpt} retains 12 layers $\mathcal{I}_{12}=\{0..5,7,9,14..17\}$ (\textbf{139.6\,MB} in \texttt{e8\_l4}, $-26.6\%$ vs.\ \texttt{BI-18L}), trained with a joint distillation + \texttt{SNLM} + Group-64 4-bit QAT objective:
+\begin{equation}
+  \mathcal{L}_{\text{SNLM-KD}} = (1-\beta)\mathcal{L}_{\text{CE}} + \beta\mathcal{L}_{\text{KL}}(p_T \| p_\theta) + \lambda_Z(\log Z_\theta(\bm{h}) - c_Z)^2.
+  \label{eq:snlm-loss}
+\end{equation}
+\begin{enumerate}
+  \item \textbf{Parent~A ($18\text{L}\to 12\text{L}$ Born-Again + SNLM + 4-bit QAT, 8,000 steps)}: Achieved $\sigma(\log Z)=0.1323$, jumping $+1.28$ blind points over its own 18L teacher ($92.28\%\to 93.56\%$, Dev~95.39\%) while slashing p50 from 148.7\,ms to 92.6\,ms.
+  \item \textbf{Parent~B (Online \texttt{Qwen3-14B-Base}$\to$12L from Parent~A, 3,000 steps)}: Reached 90.76\% \texttt{val\_hom} and 100.0\% on blind science/polyphone/typo/Shuangpin categories, but solo Blind-1010 dipped to 93.17\% as $\sigma(\log Z)$ rose to 0.2574.
+  \item \textbf{Same-Basin \texttt{SOUP-50} (50\% A + 50\% B)}: Linear FP16 weight averaging~\cite{wortsman2022modelsoups} in the shared optimization basin before \texttt{e8\_l4} quantization reconciles both teachers at zero inference cost (Table~\ref{tab:soup}), reaching \textbf{93.76\%} solo Blind-1010 (\texttt{v0.17}; \textbf{94.06\%} with \texttt{v0.18} decoder) and \textbf{91.25\% Hit@5} on Blind-10K (p99 769.9\,ms, $4.33\times$ faster than \texttt{v0.16 + 4B}).
+\end{enumerate}
+
+\begin{table*}[t]
+  \centering
+  \small
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \textbf{Tier-1 \texttt{BI-12L} Model Soup \& DPO Ablation} & \textbf{Size} & \textbf{Dev-1258} & \textbf{Blind-1010} & \textbf{p50} \\
+    \midrule
+    \texttt{v0.15.5} Baseline (\texttt{BI-18L e8\_l4}) & 190.3\,MB & 95.31\% & 92.28\% & 148.7\,ms \\
+    Parent~A: $18\text{L}\to 12\text{L}$ Born-Again ($\sigma=0.132$) & 139.6\,MB & \textbf{95.39\%} & 93.56\% & 92.6\,ms \\
+    Parent~B: $14\text{B}\to 12\text{L}$ Online ($\sigma=0.257$) & 139.6\,MB & 94.91\% & 93.17\% & \textbf{90.5\,ms} \\
+    \texttt{SOUP-35} (65\% A + 35\% B) & 139.6\,MB & 95.23\% & 93.56\% & 95.0\,ms \\
+    \textbf{\texttt{SOUP-50} (50\% A + 50\% B, shipped \texttt{v0.17}+)} & \textbf{139.6\,MB} & 95.31\% & \textbf{93.76\%} & 91.9\,ms \\
+    \texttt{SOUP-50} + Beam-DPO ($\beta=0.12$, +\texttt{16L} T2) & 139.6\,MB & --- & 94.16\%$^\dagger$ & 94.2\,ms \\
+    \bottomrule
+  \end{tabular}
+  \caption{Same-Basin \texttt{BI-12L} Born-Again Soup \& Beam-DPO Ablation (native Rust Metal, \texttt{beam\_width=8}). Merging $18\text{L}\to 12\text{L}$ and $14\text{B}\to 12\text{L}$ beats both parents at $-26.6\%$ footprint. $^\dagger$Measured with 481\,MB \texttt{14B-BI-16L} Tier-2 (94.16\% vs.\ 94.36\% for clean \texttt{SOUP-50} + \texttt{16L}).}
+  \label{tab:soup}
+\end{table*}
+
+\subsection{Controlled Negative \& Exploratory Results}
+\label{sec:neg}
+Table~\ref{tab:neg} consolidates our controlled negative and exploratory studies (H1--H6):
+\begin{itemize}
+  \item \textbf{H4 (On-Policy 14B Beam-DPO)}: 500-step DPO~\cite{rafailov2023dpo} ($\beta=0.12$) reached 92.2\% pairwise win rate and boosted \texttt{tech\_engineering} to 83.33\% ($+3.33\%$), but slightly overfit \texttt{everyday\_chat} ($-1.4\%$), yielding 94.16\% vs.\ 94.36\% for clean \texttt{SOUP-50}.
+  \item \textbf{H5 (Non-AR 8L Pinyin Bi-Encoder)}: Trained over 429 syllables$\to$8,498 Hanzi on 120K sentences (6.9\,min on A100), reaching 89.46\% character accuracy but only 49.02\% full-sentence EM as train loss collapsed to 0.03---proving non-AR phonetic decoding needs $\ge 1$M unique sentences.
+  \item \textbf{H6 (8L 14B-Distilled Bidirectional Listwise Judge)}: Trained with \texttt{Qwen3-14B-Base} listwise supervision (313\,MB FP16 / $\sim 95$\,MB 4-bit), achieving 99.65\% validation accuracy, 0.11\% false regression, and rescuing \textbf{14/43 (32.6\%)} of real \texttt{SOUP-50} Dev errors in \textbf{4.85\,ms}---pointing toward future sub-100\,MB rerankers.
+\end{itemize}
+
+\begin{table*}[t]
+  \centering
+  \small
+  \begin{tabular}{@{}lrrl@{}}
+    \toprule
+    \textbf{Controlled Negative / Exploratory Probe} & \textbf{Size} & \textbf{Key Metric} & \textbf{Diagnosis \& Decision} \\
+    \midrule
+    H1: End-to-end Pinyin$\to$Char \texttt{BI-18L} (20M tok) & 190\,MB & \textcolor{crimson}{Regressed} & Weak scheme/typo transfer; stopped \\
+    H2: 40M 6-source 14B Soft-KL + Soup (\texttt{BI-18L}) & 190\,MB & 94.28\% Dev & Flat vs.\ 94.44\% baseline under PTQ \\
+    H3: PTQ sweep (\texttt{e8\_l4\_g32} / \texttt{e8\_l6} / \texttt{mlx8}) & 207--325\,MB & 93.7--94.3\% & $+0.0\%$ Acc@1 at $+135$\,MB; \texttt{e8\_l4} optimal \\
+    H4: On-Policy 14B Beam-DPO on \texttt{SOUP-50} & 140\,MB & 92.2\% win & Tech 83.3\%, chat $-1.4\%$; deferred \\
+    H5: 8L Non-AR Pinyin Bi-Encoder (120K sent.) & 313\,MB & 49.02\% EM & 89.5\% char; memorizes (loss 0.03), needs 1M+ \\
+    H6: 8L 14B Bidir Listwise Judge (v2, 4.85\,ms) & 313 / $\sim$95\,MB & \textbf{32.6\% rescue} & 99.65\% val, 0.11\% reg; future ultra-light T2 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Controlled negative and exploratory probes across \texttt{v0.16}--\texttt{v0.17}.}
+  \label{tab:neg}
+\end{table*}
+
+\section{Rank-Stacked SNLM-Anchored Multi-LoRA \texttt{.imepack} Cartridges}
+\label{sec:lora}
+
+To adapt Chime to classical poetry, developer prose, and personal writing without duplicating the 139.6\,MB base model, \texttt{.imepack} v2 cartridges co-mount \texttt{pack.imedict} (zero-copy \texttt{CHIMED02} lexical slice + $O(\log C)$ \texttt{Tab} chains), \texttt{lora.safetensors} (Rank-8 FP16 LoRA adapters~\cite{hu2022lora} across all 7 projections), and routing metadata (\texttt{manifest.json}).
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{fig2_scaling.pdf}
-  \vspace{-1.2em}
-  \caption{\textbf{(a)} Measured 6-candidate Metal reranking latency (p50, ms) across $K = 0, \dots, 6$ Rank-8 cartridges: Rank-Stacked GEMMs flatten the $O(K)$ kernel ramp ($10.74 \to 3.11$\,ms), and Batched Broadcast KV-Gather cuts it to \textbf{0.85\,ms} ($K=0$) and \textbf{1.41\,ms} ($K=6$, \textbf{$7.60\times$ speedup}). \textbf{(b)} Classical validation NLL vs.\ adapter scale $\gamma$: zero-shot transfer of an FP16-trained LoRA overshoots base at $\gamma = 1.0$ (6.117), whereas \textbf{Q4-Manifold Aligned LoRA} training directly on dequantized 4-bit weights eliminates overshoot and deepens NLL reduction by 75\% ($6.041 \to \mathbf{5.740}$, $-0.301$\,nats).}
+  \caption{\textbf{Multi-LoRA Kernel Fusion \& Q4-Manifold Alignment.} (a) 6-candidate Metal latency (p50, ms) across $K=0..6$ Rank-8 adapters: Rank-Stacked GEMM Fusion + Batched KV-Gather flatten the $O(K)$ ramp from 10.74\,ms to \textbf{1.41\,ms} (\textbf{$7.60\times$ speedup}, $+39.4\,\mu\text{s}$/adapter). (b) Classical validation NLL vs.\ scale $\gamma$: zero-shot FP16$\to$4-bit mounting overshoots base at $\gamma=1.0$, whereas Q4-Manifold Aligned LoRA eliminates overshoot ($-0.301$\,nats on 18L; $-0.487$\,nats on 12L SNLM-anchored \texttt{SOUP-50} in 4.14\,MB).}
   \label{fig:scaling}
 \end{figure*}
 
-\subsection{Rank-Stacked GEMM Fusion \& Batched KV-Gather}
-
-Evaluating $K$ active adapters sequentially inside every linear layer dispatches $42 \times 2K$ tiny skinny-matrix multiplications per forward pass:
-\begin{equation}\label{eq:unfused}
-  \bm{y} = \text{QuantMatmul}_{\text{4bit}}(\bm{x}, \widehat{\bm{W}}) + \sum_{k=1}^K \gamma_k (\bm{x} \bm{A}_k^\top) \bm{B}_k^\top
-\end{equation}
-inflating 6-candidate reranking latency linearly by $+1.57$\,ms/adapter to 10.74\,ms at $K=6$ (Figure~\ref{fig:scaling}a).
-
-At cartridge mount time, \textbf{Rank-Stacked GEMM Fusion} pre-transposes and concatenates all $K$ adapters along rank $R = 8K$ once in Unified Memory ($\bm{A}_{\text{cat}}^\top \in \mathbb{R}^{d_{\text{in}} \times R}, \bm{B}_{\text{cat}}^\top \in \mathbb{R}^{R \times d_{\text{out}}}$). Replicating routing weights $\bm{\gamma} \in \mathbb{R}^K$ into $\bm{g} = \text{repeat}(\bm{\gamma}, r) \in \mathbb{R}^{1 \times 1 \times R}$ collapses Eq.~\eqref{eq:unfused} into \emph{two} GEMMs regardless of $K$:
-\begin{equation}\label{eq:fused}
-  \Delta \bm{y} = \big((\bm{x} \bm{A}_{\text{cat}}^\top) \odot \bm{g}\big) \bm{B}_{\text{cat}}^\top
-\end{equation}
-Simultaneously, \textbf{Batched Broadcast KV-Gather} packs all multi-token continuations into a single right-padded \texttt{[B, L\_max]} tensor, zero-copy broadcasts \texttt{MlxPrefixCache} along axis~0, applies lower-right causal masking, and extracts target token log-probabilities on GPU via \texttt{take\_along\_axis} ($\le 128$\,bytes GPU$\to$CPU readout, a $4{,}600\times$ bandwidth reduction).
-
-\subsection{Register Superposition \& Q4-Manifold Alignment}
-
-Concurrent multi-adapter composition exhibits two statistical failure modes:
 \begin{enumerate}
-  \item \textbf{Register Superposition Drift}: Domain packs trained on formal written corpora over-represent literary/technical compounds (\zh{多达}) over spoken interrogatives (\zh{多大}). Uncalibrated summation ($\sum_k \gamma_k = 2.85$) constructively amplifies their shared written-register direction into SwiGLU saturation, dropping classical accuracy to 6/8 and spiking NLL from 6.041 to 7.146 (Table~\ref{tab:routing}).
-  \item \textbf{FP16$\to$INT4 Manifold Shift \& Q4-Aligned Training}: Zero-shot mounting of an FP16-trained \texttt{LoRA} onto quantized weights $\widehat{\bm{W}} = \bm{W} + \bm{E}_Q$ incurs cross-term $\frac{1}{2} \|\bm{E}_Q + \gamma \Delta \bm{W}\|_{\bm{H}}^2$, overshooting base NLL at $\gamma = 1.0$ (6.117 vs.\ 6.041; Figure~\ref{fig:scaling}b). Training \texttt{LoRA} directly on dequantized 4-bit runtime weights $\widehat{\bm{W}}$ lets $\Delta \bm{W} = \bm{B}\bm{A}$ jointly adapt domain priors and compensate for quantization residuals $\bm{E}_Q$, achieving \textbf{$-0.301$\,nats} (5.740) without overshoot.
+  \item \textbf{Rank-Stacked GEMM Fusion \& Batched KV-Gather}: Pre-transposing and concatenating $K$ mounted adapters along rank $R=8K$ at mount time collapses sequential per-adapter Metal GEMMs into two fused GEMMs per projection:
+  \begin{equation}
+    \Delta\bm{y} = \bigl((\bm{x}\bm{A}_{\text{cat}}^\top)\odot\bm{g}(C,a)\bigr)\bm{B}_{\text{cat}}^\top,
+    \label{eq:lora}
+  \end{equation}
+  cutting $K=6$ adapter latency from 10.74\,ms to \textbf{1.41\,ms} ($7.60\times$ speedup, Figure~\ref{fig:scaling}a).
+  \item \textbf{Q4-Manifold \& \texttt{SNLM} Anchoring (12L v2 Packs, 4.14\,MB, $-33\%$)}: Training \texttt{LoRA} directly on dequantized runtime weights $\hat{\bm{W}} = \bm{W} + \bm{E}_Q$ with the \texttt{SNLM} log-partition variance anchor prevents $\log Z_\theta(\bm{h})$ drift away from $c_Z=12.5219$, shrinks each adapter by $-33\%$ ($6.2\to \mathbf{4.14}$\,MB), and lowers held-out NLL by \textbf{$-0.487$\,nats} on classical literature and \textbf{$-0.089$\,nats} on developer prose ($-0.401$\,nats on an air-gapped 815K-char personal essay corpus), bounded by our Couplet-Aware Simplex Router ($\gamma_k\le 0.80, \sum_k \gamma_k \le 0.90$).
 \end{enumerate}
 
-Chime pairs Q4-Manifold training with a \textbf{Couplet-Aware Simplex Router}: \texttt{Classical} activates on archaic particles (\zh{之乎者也矣焉哉兮}) or symmetric $5+5$/$7+7$ couplet cadence while staying $0$ on colloquial chat; \texttt{Developer} activates on ASCII/code cues ($1.0 s_k$) or IDE/terminal bundle IDs ($0.25 s_k$); \texttt{Always} attenuates to $0.45 s_k$ on short $\le 2$-char colloquial inputs; and scales project onto $\gamma_k \le 0.80, \sum_{k=1}^K \gamma_k \le 0.90$.
+\section{Sub-500\,MB QAT Two-Tier Reranking \& Shared-State Predictive Heads}
+
+\subsection{\texttt{14B-BI-16L} 4-bit QAT: Surpassing 2.27\,GB \texttt{4B} in 481\,MB}
+\label{sec:t2}
+Because \texttt{BI-12L SOUP-50}'s Hit@5 is already 96.63\% on Blind Holdout-1010 and 91.25\% on Blind Holdout-10K, single-pass batched Tier-2 reranking only needs stronger world knowledge to promote the right candidate to \#1. Starting from \texttt{Qwen3-1.7B-Base} (28L, 151,936 vocab), we prune 12 redundant middle layers via Block Influence to retain 16 layers $\mathcal{I}_{\text{T2}}=\{0..7,9,10,16..20,27\}$ and prune the vocabulary losslessly to 44,672 tokens (\textbf{481.3\,MB}, $4.7\times$ smaller than \texttt{4B}).
+
+In Phase~1 (steps 1--3,200), online BF16 distillation from \texttt{Qwen3-14B-Base} left a $+0.0986$\,nats 4-bit PTQ gap (BF16 KL 0.9024 vs.\ 4-bit KL 1.0010). Entering Phase~2 (steps 3,201--4,000) with exact Group-64 4-bit affine QAT~\cite{jacob2018quantization} collapsed the gap \textbf{$20\times$} to \textbf{0.0049\,nats} (0.9063 vs.\ 0.9112, Figure~\ref{fig:qat}a). At runtime, Tier-2 triggers strictly when Tier-1's margin falls below $\tau$:
+\begin{equation}
+  \Delta s = s_1 - s_2 < \tau \quad (\tau = 2.2\ \text{default}),
+  \label{eq:gate}
+\end{equation}
+escalating only \textbf{14.5\%} of Blind-1010 queries, scoring all $K=5$ hypotheses in one batched $[5, L_{\max}]$ Metal forward pass over a shared \texttt{MlxPrefixCache}, and blending scores linearly:
+\begin{equation}
+  S_{\text{final}}(c_i) = (1-\alpha)\ell_{\text{T1}}(c_i) + \alpha\ell_{\text{T2}}(c_i) + c_{\text{chan}}(c_i) + c_{\text{extra}}(c_i)
+  \label{eq:blend}
+\end{equation}
+with $\alpha=0.45$, a \{\zh{的}, \zh{地}, \zh{得}\} grammatical guard, and 5-minute idle auto-unload reclaiming 100\% of Tier-2 Metal RAM.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig3_qat_heads.pdf}
+  \caption{\textbf{Sub-500\,MB QAT Tier-2 \& Shared-State Predictive Heads.} (a) Two-phase online \texttt{Qwen3-14B-Base}$\to$\texttt{BI-16L} (481.3\,MB) distillation: Group-64 4-bit Affine QAT collapses the 4-bit KL gap $20\times$ from $+0.0986$ to \textbf{0.0049\,nats}. (b) Reusing Tier-1's 12L hidden state $\bm{h}_t$: recurrent \texttt{EAGLE-1L} (8.3\,MB) reaches \textbf{80.36\% Top-5} agreement ($+28.5\%$ over parallel Medusa), while \texttt{SmartPunctHead} (1.1\,MB, $<0.2$\,ms) hits 96.45\% \texttt{NONE} and 73.95\% \zh{？} F1.}
+  \label{fig:qat}
+\end{figure*}
+
+\subsection{Zero-Blocking \texttt{EAGLE-1L} Ghost Tab \& \texttt{SmartPunctHead}}
+\label{sec:heads}
+Reusing Tier-1's committed final hidden state $\bm{h}_t \in \mathbb{R}^{1024}$ powers two lowest-priority async heads ($<9.4$\,MB total, 0\,ms active typing overhead, instantaneously preempted via an atomic generation counter):
+\begin{enumerate}
+  \item \textbf{\texttt{EAGLE-1L} Recurrent Ghost Tab (8.27\,MB 4-bit MLX)}: Following \texttt{EAGLE}~\cite{li2024eagle}, one compact Qwen3 layer ($d=1024, d_{\text{ff}}=2048$) conditioned on $\bm{W}_{\text{fc}}[\mathrm{embed}(y_t);\bm{h}_t]$ lifts step-1 agreement by $+21.3\%$ Top-1 (53.51\%) and $+28.5\%$ Top-5 (\textbf{80.36\%}, Figure~\ref{fig:qat}b) over 4-head parallel Medusa (51.89\% Top-5), decoding up to 4 continuation tokens under calibrated confidence gates ($p_1\ge 0.12, p_{\text{step}}\ge 0.20, p_{\text{avg}}\ge 0.18$).
+  \item \textbf{\texttt{SmartPunctHead} (1.06\,MB FP16, $<0.2$\,ms)}: A 2-layer MLP ($1024\to 512\to 7$) trained on expressive Chinese dialogue + educational prose predicts $\{\texttt{NONE}, \zh{，}, \zh{。}, \zh{？}, \zh{！}, \zh{、}, \zh{；}\}$ (96.45\% \texttt{NONE}, 73.95\% \zh{？} F1, 64.59\% \zh{，}, 63.07\% \zh{。}, macro punct F1 53.97\%).
+\end{enumerate}
+
+\section{100\% Offline MLX-Native Voice Dictation (\texttt{v0.19})}
+\label{sec:voice}
+
+Voice dictation inside an IME faces an even tighter systems envelope than Pinyin typing: cloud speech APIs violate zero-telemetry privacy, bundling a 500\,MB--1.5\,GB ASR model bloats the installer for keyboard-only users, third-party C++ runtimes duplicate GPU frameworks, and global key taps (\texttt{CGEventTap}) trigger intrusive Accessibility prompts. In \texttt{v0.19.0}--\texttt{v0.19.1}, Chime extends its existing \texttt{mlx-rs 0.34} Metal runtime with a pure-Rust (\texttt{\#![forbid(unsafe\_code)]}) offline speech engine (\texttt{crates/voice}) built around \texttt{Qwen3-ASR-0.6B}.
+
+\subsection{Process Isolation, Zero-Bloat Lifecycle \& Audio Hardening}
+\begin{itemize}
+  \item \textbf{Zero Bundled Weights \& Strict Lifecycle}: Voice dictation ships \emph{disabled by default} (\texttt{voice.enabled = false}) and adds only \textbf{$+2$\,MB} to the executable (155\,MB \texttt{.pkg}). Enabling voice downloads a SHA-256 verified self-quantized pack (484.1\,MB compressed / 526.9\,MB weights) over a zero-cookie \texttt{URLSessionConfiguration.ephemeral} session; disabling terminates the worker immediately and prompts to remove 100\% of voice disk usage.
+  \item \textbf{Same-Binary Isolated \texttt{--voice-worker}}: Rather than hosting a 0.9\,GB ASR graph inside \texttt{IMKServer}, Chime spawns itself with \texttt{--voice-worker} (dispatched before \texttt{NSApplication}/\texttt{IMKServer}) over anonymous binary length-prefixed pipes (zero audio disk writes, zero TCP sockets). After 120\,s of inactivity, the subprocess exits so macOS reclaims \textbf{100\%} of Metal unified memory; consecutive utterances reuse resident weights with 0.1\,ms warm readiness.
+  \item \textbf{Zero Accessibility Permission \& Hardware Audio Resilience}: Hold-to-talk modifier detection (Right/Left/Any Option, Right Command, Right Control, Fn) observes \texttt{flagsChanged} with \texttt{CGEventSource} side disambiguation and requires \emph{zero} Accessibility permissions, guarded at three checkpoints by \texttt{IsSecureEventInputEnabled()}. To survive heterogeneous macOS audio hardware (Bluetooth HFP rate switches, multi-channel USB/Studio Display mics, or headless Macs), \texttt{VoiceAudioCapture} wraps \texttt{AVAudioEngine} inside an Objective-C \texttt{@try/@catch} bridge (\texttt{chime\_objc\_try}), passes \texttt{format: nil} to \texttt{installTap}, and downmixes/resamples arbitrary 1--16 channel \texttt{f32}/\texttt{i16}/\texttt{i32} buffers via pure-Swift boxcar anti-aliasing (\texttt{VoiceAudioResampler}).
+\end{itemize}
+
+\subsection{Mixed-Precision \texttt{a4e8d4} Quantization Discovery}
+\texttt{Qwen3-ASR-0.6B} combines a 128-bin Slaney Whisper log-mel frontend~\cite{radford2023whisper}, an 18-layer Audio Transformer (\texttt{AuT}) with $3\times$ stride-2 Conv2d downsampling and block-diagonal 8.0\,s attention windows, and a 28-layer \texttt{Qwen3-0.6B} decoder with tied \texttt{embed\_tokens}/\texttt{lm\_head}. Quantizing the checkpoint (\texttt{tools/quantize\_qwen3\_asr.py}) revealed a sharp tied-embedding sensitivity (Table~\ref{tab:voice-quant}): uniform 4-bit (\texttt{a4e4d4}, 449.1\,MB) or 8-bit encoder + 4-bit embeddings (\texttt{a8e4d4}, 539.2\,MB) degraded rare English technical tokens (\texttt{Qwen3}$\to$\zh{鲲}). Protecting \emph{only} tied embeddings at 8-bit while keeping both 18L \texttt{AuT} and 28L decoder linear layers at 4-bit (\texttt{a4e8d4}, \texttt{group\_size=64}) matches 1,564.9\,MB FP16 accuracy 100\% at \textbf{526.9\,MB} ($3.0\times$ smaller, 0.88\,GB peak RAM).
 
 \begin{table*}[t]
   \centering
-  {\small
-  \setlength{\tabcolsep}{4.8pt}
-  \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+  \small
+  \begin{tabular}{@{}lrrrl@{}}
     \toprule
-    \textbf{Model Checkpoint} & \textbf{Size} & \textbf{Compr.} & $\cos(\bm{u}_S, \bm{u}_T)$ & \textbf{Stress Acc.} & \textbf{Margin $\Delta\ell$} & \textbf{Rerank-6 p50} \\
+    \textbf{\texttt{Qwen3-ASR-0.6B} Pack} & \textbf{Weights} & \textbf{Peak RAM} & \textbf{Mean RTF} & \textbf{Rare Token (\texttt{Qwen3})} \\
     \midrule
-    \texttt{Qwen3-0.6B} (28L, 152K, FP16) & 1,191.5 MB & $1.0\times$ & 1.0000 & 93.8\% (15/16) & +5.27 nats & $\approx 14.2$ ms \\
-    \texttt{Qwen3-28L} (24K vocab, 4-bit) & 249.95 MB & $4.8\times$ & 1.0000 & 93.8\% (15/16) & +5.22 nats & 5.32 ms \\
-    \texttt{Qwen3-6L-NaiveSkip} (4-bit) & 64.15 MB & $18.6\times$ & \textcolor{crimson}{0.0221} & \textcolor{crimson}{43.8\% (7/16)} & +0.14 nats & 1.43 ms \\
-    \texttt{Qwen3-6L-StageA} (FP16) & 228.03 MB & $5.2\times$ & 0.8125 & 93.8\% (15/16) & +5.91 nats & 2.64 ms \\
-    \texttt{Qwen3-6L-StageA} (4-bit, Seq.) & 64.15 MB & $18.6\times$ & 0.8531 & 93.8\% (15/16) & +6.02 nats & 1.41 ms \\
-    \texttt{Qwen3-6L-Chime} (4-bit, Seq.) & 64.17 MB & $18.6\times$ & 0.8631 & 93.8\% (15/16) & +6.04 nats & 1.43 ms \\
-    \textbf{\texttt{Qwen3-6L-Chime} (4-bit, Batched)} & \textbf{64.17 MB} & $\bm{18.6\times}$ & \textbf{0.8631} & \textbf{93.8\% (15/16)} & \textbf{+6.04 nats} & \textbf{0.86 ms} \\
+    \texttt{fp16} (Reference) & 1,564.9\,MB & 1.89\,GB & 0.0338 & \texttt{Qwen3} (exact) \\
+    \texttt{a4e4d4} (AuT 4 / Emb 4 / Dec 4) & 449.1\,MB & 0.81\,GB & 0.0258 & \textcolor{crimson}{Degraded (\zh{鲲})} \\
+    \texttt{a8e4d4} (AuT 8 / Emb 4 / Dec 4) & 539.2\,MB & 0.90\,GB & 0.0276 & \textcolor{crimson}{Degraded (\zh{鲲})} \\
+    \textbf{\texttt{a4e8d4} (AuT 4 / Emb 8 / Dec 4)} & \textbf{526.9\,MB} & \textbf{0.88\,GB} & \textbf{0.0277} & \textbf{\texttt{Qwen3} (matches FP16)} \\
     \bottomrule
-  \end{tabular*}%
-  }
-  \vspace{-0.3em}
-  \caption{\textbf{Teacher-to-Student Compression \& Batched Metal Reranking Pareto Frontier} ($T=16$ prefix tokens + 6 homophone candidates). Two-stage trajectory + homophone-subspace distillation lifts 4-bit teacher alignment to \textbf{0.8631} and matches 28-layer accuracy (15/16) in 64.17\,MB at \textbf{0.86\,ms} ($6.20\times$ faster than 28L 4-bit).}
-  \label{tab:pareto}
+  \end{tabular}
+  \caption{Mixed-Precision Quantization Ablation on \texttt{Qwen3-ASR-0.6B} (\texttt{group\_size=64}, across 8 bilingual ZH/EN/ITN/long-form utterances). Protecting tied \texttt{embed\_tokens}/\texttt{lm\_head} at 8-bit eliminates rare-token degradation while saving 1.04\,GB ($-66.3\%$) vs.\ FP16.}
+  \label{tab:voice-quant}
 \end{table*}
+
+\subsection{Pure-Rust MLX Acceleration, Context Biasing \& Post-Processing}
+In \texttt{v0.19.1}, four pure-Rust \texttt{mlx-rs} optimizations cut end-to-end ASR latency by \textbf{19\%--26\%} at 100\% bit-exact parity (Table~\ref{tab:voice-bench}): (1) \textbf{Single-Pass Batched Windowed AuT} runs unmasked Flash-SDPA for $\le 8$\,s audio and batches all windows of longer audio into a single $[n_{\text{win}}, 104, 896]$ 18-layer Metal pass with a compact $[n_{\text{win}}, 1, 1, 104]$ tail key mask; (2) \textbf{Chunked Pre-Allocated \texttt{KvCache}} (256-token step, \texttt{TryIndexMutOp}) eliminates $O(N^2)$ per-token \texttt{concatenate} across 28 layers; (3) \textbf{Double-Buffered \texttt{async\_eval} Pipelining} enqueues step $t+1$ directly from symbolic \texttt{cur\_tok} before synchronizing \texttt{item\_cast::<i32>()}, overlapping CPU graph construction with Metal GPU execution; and (4) \textbf{Post-\texttt{Ready} Warmup \& 220\,ms Streaming Cadence} hides first-run Metal JIT compilation behind the first syllable, driving an auto-scrolling 9-bar waveform HUD (33\,ms poll, 16\,s rolling commit, 108.7--145.1\,ms release-to-commit). Read-only \texttt{UserStore} entity + \texttt{left\_context} biasing boosts domain terms, while \texttt{postprocess.rs} strips Chinese/English hesitation fillers (\zh{呃}, \zh{嗯}, \zh{啊}, \texttt{um}, \texttt{uh}, \texttt{ah}---preserving \zh{呃逆}/\zh{额头}/\zh{金额}, \zh{好啊}, Cantonese \zh{唔好}, and single-word replies) and applies spoken version/decimal ITN (\zh{零点一九点一}$\to$\texttt{0.19.1}, \zh{零点六B}$\to$\texttt{0.6B}, preserving clock times like \zh{下午三点半}).
+
+\begin{table}[t]
+  \centering
+  \footnotesize
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \textbf{Pure-Rust MLX} & \textbf{Dur.} & \textbf{\texttt{v0.19.0}} & \textbf{\texttt{v0.19.1}} & \textbf{Gain} \\
+    \midrule
+    \texttt{mix\_dev2.wav} & 7.5\,s & 125.5\,ms & \textbf{101.6\,ms} & \textbf{$-19.0\%$} \\
+    \texttt{mix\_ai.wav} & 9.2\,s & 145.8\,ms & \textbf{116.4\,ms} & \textbf{$-20.2\%$} \\
+    \texttt{zh\_long.wav} & 19.3\,s & 345.6\,ms & \textbf{255.9\,ms} & \textbf{$-26.0\%$} \\
+    \bottomrule
+  \end{tabular}
+  \caption{Pure-Rust \texttt{mlx-rs 0.34} \texttt{Qwen3-ASR-0.6B a4e8d4} warm benchmarks on Apple M5 Pro Metal (RTF 0.0127--0.0135, 100\% exact parity).}
+  \label{tab:voice-bench}
+\end{table}
+
+\section{Experiments \& Analysis}
+
+\subsection{Strictly Decontaminated 12,268-Query Evaluation Suite}
+All Pinyin benchmarks run natively in Rust on an Apple M5 Pro (\texttt{mlx-rs 0.34}, Metal GPU): \textbf{Dev-1258} (1,258 curated queries across 17 categories), \textbf{Blind Holdout-1010} (1,010 unseen whole sentences across 16 domains, 0\% overlap, all benchmark 5/8-grams excluded from training), and \textbf{Blind Holdout-10K} (10,000 strictly blind open-domain sentences).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig4_evolution.pdf}
+  \caption{(a) Longitudinal Top-1 accuracy across Chime generations (\texttt{v0.8}$\to$\texttt{v0.18}): Route~A (\texttt{v0.13}), \texttt{BI-18L} (\texttt{v0.15}), Two-Tier \texttt{4B} (\texttt{v0.16}), 12L \texttt{SOUP-50 + SNLM} + 481\,MB \texttt{14B-BI-16L} (\texttt{v0.17}), and dynamic personal entities + code-switch recovery (\texttt{v0.18}) push solo 12L past 94\% (\textbf{94.06\%}) and Blind Holdout-1010 from 71.39\% to a record \textbf{94.55\%} ($+23.16$ points). (b) Blind-1010 Pareto frontier (Acc@1 vs.\ p50 latency): \texttt{v0.18 + 16L} surpasses \texttt{v0.16 + 2.27\,GB 4B} (94.55\% vs.\ 94.36\%) at 36\% lower p50 (93.4\,ms) and $4.7\times$ smaller Tier-2 footprint.}
+  \label{fig:evol}
+\end{figure*}
+
+\subsection{Longitudinal \& End-to-End Pure-Rust Results}
+Tables~\ref{tab:main} and~\ref{tab:t2} summarize the ten-generation trajectory (\texttt{chime bench --route-a --beam-width 8}):
+\begin{enumerate}
+  \item \textbf{Generational Leap in Solo Tier-1}: Without Tier-2, 139.6\,MB \texttt{BI-12L SOUP-50 + SNLM} lifts Blind-1010 from 92.28\% to 93.76\% (\texttt{v0.17}) and \textbf{94.06\%} (\texttt{v0.18}+, MRR~0.9530, \texttt{code\_switch\_mixed} $+5.08\%$ to 93.22\%), lifts Blind-10K to \textbf{82.07\%} (\textbf{91.25\% Hit@5}, beating \texttt{v0.16 + 2.27\,GB 4B}'s 91.05\%), cuts Blind-10K p50 $2.14\times$ (193.8$\to$90.5\,ms) and p99 $3.09\times$ (2,381$\to$769.9\,ms), and reaches \textbf{13.1\,ms/keystroke} incremental p50.
+  \item \textbf{Sub-500\,MB \texttt{14B-BI-16L} Surpasses 2.27\,GB \texttt{4B}}: At $\tau=2.2, \alpha=0.45$, 481.3\,MB \texttt{14B-BI-16L} escalates only \textbf{14.5\%} of Blind-1010 queries ($+1.5$\,ms p50), setting a record \textbf{94.55\%} Blind-1010 (\textbf{MRR 0.9560} vs.\ 0.9531 for \texttt{v0.16 + 4B}) at 36\% faster p50 (93.4\,ms vs.\ 147.0\,ms) and 41\% faster p99 (429.7\,ms vs.\ 722.6\,ms), sitting within 0.40\% of a 1.96\,GB \texttt{4B-44.7K} reference (94.95\%) at one-quarter the footprint.
+  \item \textbf{Gated Ensemble Synergy \& Zero-GPU Compounding}: Confidence-gated fusion beats 100\% standalone \texttt{4B} replacement ($+1.90$ pts on \texttt{dev10k\_mini}), \texttt{guard\_de\_di\_de} lifts Dev \texttt{de\_di\_de\_zai} from 93.0\% to 98.0\% (96.0\% Blind), and every zero-GPU refinement (\texttt{v0.15.5} lossless caching + \texttt{v0.18} dynamic entities, mixed Jianpin, code-switch recovery) compounds cleanly without retraining.
+\end{enumerate}
 
 \begin{table*}[t]
   \centering
-  {\small
-  \setlength{\tabcolsep}{5pt}
-  \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+  \small
+  \begin{tabular}{@{}lrrrrrr@{}}
     \toprule
-    & \multicolumn{3}{c}{\textbf{Dev-1258 (17 Categories)}} & \multicolumn{3}{c}{\textbf{Blind Holdout-1010 (16 Unseen Domains)}} \\
-    \cmidrule(lr){2-4} \cmidrule(lr){5-7}
-    \textbf{System Configuration} & \textbf{Acc@1} & \textbf{Hit@5} & \textbf{MRR} & \textbf{Acc@1} & \textbf{Hit@5} & \textbf{MRR} \\
+    & & \textbf{Dev-1258} & \multicolumn{2}{c}{\textbf{Blind Holdout-1010}} & \multicolumn{2}{c}{\textbf{Blind Holdout-10K}} \\
+    \textbf{System / Generation} & \textbf{Size} & \textbf{Acc@1} & \textbf{Acc@1} & \textbf{p50} & \textbf{Acc@1} & \textbf{Hit@5} \\
     \midrule
-    S1: Stage-1 Lattice Only (\texttt{CHIMED02}, 0\,MB SLM) & 67.41\% & 86.01\% & 0.7579 & 42.87\% & 64.46\% & 0.5211 \\
-    S2: Stage-1 + \texttt{Chime-6L} (64.17\,MB 4-bit MLX) & 85.45\% & 92.45\% & 0.8868 & 70.59\% & 76.83\% & 0.7335 \\
-    \textbf{S3: Stage-1 + \texttt{Chime-6L} + \texttt{.imepack} ($K=2$)} & \textbf{85.85\%} & \textbf{93.00\%} & \textbf{0.8913} & \textbf{71.39\%} & \textbf{77.13\%} & \textbf{0.7392} \\
+    \texttt{v0.8} $\cdot$ Stage-1 Lattice Only & 0\,MB & 67.41\% & 42.87\% & $<1$\,ms & --- & --- \\
+    \texttt{v0.8} $\cdot$ 6L Stage-2 Rerank + Packs & 64.2\,MB & 85.85\% & 71.39\% & --- & --- & --- \\
+    \texttt{v0.12} $\cdot$ 8L 36K Stage-2 Rerank & 87.8\,MB & 89.51\% & 75.84\% & --- & 66.45\% & --- \\
+    \texttt{v0.13} $\cdot$ 8L 36K \textbf{Route~A Beam} & 87.8\,MB & 91.49\% & 83.66\% & --- & 75.31\% & 87.58\% \\
+    \texttt{v0.14} $\cdot$ 28L 14B-Distill Route~A & 256.7\,MB & 93.16\% & 90.00\% & $\sim$240\,ms & 79.70\% & 87.36\% \\
+    \texttt{v0.15.0} $\cdot$ \texttt{BI-18L e8\_l4} Dual-Prop. & 190.3\,MB & 93.80\% & 90.59\% & 141.6\,ms & 80.93\% & 90.58\% \\
+    \texttt{v0.15.5} $\cdot$ \texttt{BI-18L} + Decoder Fixes & 190.3\,MB & 95.31\% & 92.28\% & 148.7\,ms & 81.55\% & 91.05\% \\
+    \texttt{v0.16} $\cdot$ \texttt{18L} + Two-Tier \texttt{4B 4b} & 190M+2.27G & 95.63\% & 94.36\% & 147.0\,ms & \textbf{84.58\%} & 91.05\% \\
+    \texttt{v0.17} $\cdot$ \texttt{BI-12L SOUP-50 + SNLM} & 139.6\,MB & 95.31\% & 93.76\% & \textbf{91.9\,ms} & 82.07\% & \textbf{91.25\%} \\
+    \texttt{v0.17} $\cdot$ \texttt{12L} + \texttt{14B-BI-16L} QAT & 140M+481M & \textbf{96.26\%} & 94.36\% & 93.4\,ms & --- & --- \\
+    \textbf{\texttt{v0.18}--\texttt{v0.19} $\cdot$ \texttt{12L} Solo + DynEnt} & \textbf{139.6\,MB} & 95.31\% & \textbf{94.06\%} & \textbf{91.9\,ms} & --- & --- \\
+    \textbf{\texttt{v0.18}--\texttt{v0.19} $\cdot$ \texttt{12L} + \texttt{16L} QAT} & \textbf{140M+481M} & 96.10\% & \textbf{94.55\%} & \textbf{93.4\,ms} & --- & --- \\
     \bottomrule
-  \end{tabular*}%
-  }
-  \vspace{-0.3em}
-  \caption{\textbf{Large-Scale End-to-End Evaluation across 2,268 Decontaminated Queries} (zero open-domain phrase hardcoding; all 12,455 benchmark 5-grams excluded from distillation and \texttt{LoRA} corpora). Stage-2 \texttt{Chime-6L} + \texttt{.imepack} cartridges lift Top-1 accuracy by \textbf{+18.44} points on Dev-1258 and by \textbf{+28.52} points (\textbf{49.9\% relative error reduction}) on unseen whole-sentence Blind Holdout-1010.}
-  \label{tab:bench}
+  \end{tabular}
+  \caption{Longitudinal end-to-end evaluation across 12,268 strictly decontaminated queries (\texttt{chime bench --route-a --beam-width 8}, pure Rust + Apple Silicon Metal).}
+  \label{tab:main}
 \end{table*}
 
-\section{Experiments \& Analysis}\label{sec:exp}
-
-\subsection{Experimental Setup \& Decontaminated Suites}
-
-All runtime experiments run natively on an Apple Silicon Mac (\texttt{mlx-rs 0.34}, Metal GPU, lock-free single-threaded actor). Stage-A distillation ran on an NVIDIA L4 GPU; Stage-B homophone distillation and all Q4-aligned Rank-8 \texttt{LoRA}s (240--320 steps, 2.07\,MB FP16, 5-gram decontaminated) ran on Apple Silicon MPS:
-\begin{itemize}
-  \item \textbf{\texttt{classics-poetry.imepack}}: 37 canonical Tang/Song/Guwen masterpieces, 21 \texttt{chinese-poetry} collections, and Xinhua idioms/xiehouyu (\textbf{266,816} lexical entries, \textbf{231,593} \texttt{Tab} chains, 18,482 training paragraphs).
-  \item \textbf{\texttt{tech-developer.imepack}}: Bilingual systems/AI/cloud lexicon + 1.20M characters (2,510 passages from \texttt{FineWeb-Edu-Chinese-V2.1} \& \texttt{BelleGroup}, 0\% 5-gram overlap with benchmarks).
-  \item \textbf{Air-Gapped Personal Pack}: \textbf{222 human-authored essays} (2013--2020; 814,988 chars pre-dating generative AI), PII-scrubbed into 8,000 personal words + 4,727 bigrams.
-  \item \textbf{Decontaminated Benchmark Hierarchy}: (i)~\textbf{56-case Golden Regression} (\texttt{eval}), (ii)~\textbf{Dev-1258} across 17 linguistic categories (spoken chat, copula+classifiers, \zh{的}/\zh{地}/\zh{得}, verbal complements, homophones, polyphones, hiatus, code-switching, Shuangpin, fuzzy rhymes, QWERTY typos), and (iii)~\textbf{Blind Holdout-1010}, an unseen 1,010-case whole-sentence suite across 16 domains (0\% sentence overlap with Dev-1258; all 12,455 benchmark 5-grams excluded from neural training).
-\end{itemize}
-
 \begin{table}[t]
   \centering
-  {\small
-  \setlength{\tabcolsep}{3.5pt}
-  \begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}
+  \footnotesize
+  \begin{tabular}{@{}lrrrrr@{}}
     \toprule
-    \textbf{Configuration} & \textbf{Verse Top-1} & \textbf{Cls.\ NLL} & \textbf{Pers.\ NLL} \\
+    \textbf{Two-Tier Config.} & \textbf{T2} & \textbf{Esc.} & \textbf{Blind} & \textbf{MRR} & \textbf{p50} \\
     \midrule
-    C0: Modern Base Only & 10.0\% (3/30) & 6.041 & 5.628 \\
-    C1: \texttt{LoRA} Sidecar Only & 10.0\% (3/30) & 5.740 & 5.227 \\
-    C2: \texttt{pack.imedict} Only & 90.0\% (27/30) & 6.041 & 5.628 \\
-    \textbf{C3: Full \texttt{.imepack}} & \textbf{90.0\% (27/30)} & \textbf{5.740} & \textbf{5.227} \\
+    \texttt{18L} Solo (\texttt{v0.15.5}) & 0 & 0.0\% & 92.28\% & 0.9409 & 148.7 \\
+    \texttt{18L} + \texttt{1.7B} ($\tau=3$) & 984 & 18.7\% & 93.96\% & 0.9525 & 155.3 \\
+    \texttt{18L} + \texttt{4B} ($\tau=3$) & 2,270 & 18.7\% & 94.36\% & 0.9531 & 147.0 \\
+    \texttt{12L} Solo (\texttt{v0.17}) & 0 & 0.0\% & 93.76\% & 0.9505 & \textbf{91.9} \\
+    \texttt{12L} Solo (\texttt{v0.18}) & 0 & 0.0\% & 94.06\% & 0.9530 & \textbf{91.9} \\
+    \texttt{12L} + \texttt{16L} (\texttt{v0.17}) & 481 & 14.8\% & 94.36\% & 0.9543 & 93.4 \\
+    \textbf{\texttt{12L} + \texttt{16L} (\texttt{v0.18}+)} & \textbf{481} & \textbf{14.5\%} & \textbf{94.55\%} & \textbf{0.9560} & \textbf{93.4} \\
+    \emph{Ref:} \texttt{12L}+\texttt{4B-44K} & \emph{1,960} & \emph{14.8\%} & \emph{94.95\%} & \emph{0.9580} & \emph{104.6} \\
     \bottomrule
-  \end{tabular*}%
-  }
-  \vspace{-0.3em}
-  \caption{\textbf{Verification of Recall--Rerank Decoupling} on 30 held-out OOV classical verses and held-out Q4 prose validation blocks.}
-  \label{tab:decouple}
+  \end{tabular}
+  \caption{Pure-Rust Two-Tier Matrix on Blind Holdout-1010 (T2 size in MB, p50 in ms, all guarded with \{\zh{的}, \zh{地}, \zh{得}\}).}
+  \label{tab:t2}
 \end{table}
 
-\begin{table}[t]
-  \centering
-  {\small
-  \setlength{\tabcolsep}{2.5pt}
-  \begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrrr@{}}
-    \toprule
-    \textbf{Routing ($K=3$)} & \textbf{Colloq.} & \textbf{Class.} & \textbf{Dev.} & \textbf{NLL} \\
-    \midrule
-    R0: Base ($\bm{\gamma}=\bm{0}$) & 8/8 (+8.4) & 8/8 (+4.1) & 8/8 (+9.4) & 6.041 \\
-    R1: Uncalib.\ Sum & 8/8 (+3.8) & \textcolor{crimson}{6/8 (+2.0)} & 8/8 (+6.9) & \textcolor{crimson}{7.146} \\
-    R2: Uniform $1/K$ & 8/8 (+7.8) & 8/8 (+4.3) & 8/8 (+9.5) & 5.880 \\
-    \textbf{R3: Simplex-Gated} & \textbf{8/8 (+9.0)} & \textbf{8/8 (+4.3)} & \textbf{8/8 (+9.9)} & \textbf{5.812} \\
-    \bottomrule
-  \end{tabular*}%
-  }
-  \vspace{-0.3em}
-  \caption{\textbf{Multi-LoRA Interference vs.\ Simplex-Gated Routing} with 3 concurrent Q4-aligned packs (\texttt{classics} + \texttt{tech} + \texttt{personal}).}
-  \label{tab:routing}
-\end{table}
+\section{Discussion, Limitations \& Future Work}
 
-\begin{table}[t]
-  \centering
-  {\small
-  \setlength{\tabcolsep}{3.5pt}
-  \begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}crrrr@{}}
-    \toprule
-    $K$ & \textbf{Unfused} & \textbf{Stacked} & \textbf{Batched+Stk} & \textbf{Speedup} \\
-    \midrule
-    0 & 1.41 ms & 1.41 ms & \textbf{0.85 ms} & $\bm{1.66\times}$ \\
-    1 & 2.91 ms & 2.95 ms & \textbf{1.22 ms} & $\bm{2.39\times}$ \\
-    2 & 4.49 ms & 2.98 ms & \textbf{1.34 ms} & $\bm{3.35\times}$ \\
-    3 & 5.97 ms & 3.05 ms & \textbf{1.36 ms} & $\bm{4.40\times}$ \\
-    4 & 7.53 ms & 3.03 ms & \textbf{1.38 ms} & $\bm{5.47\times}$ \\
-    5 & 9.14 ms & 3.11 ms & \textbf{1.40 ms} & $\bm{6.52\times}$ \\
-    6 & 10.74 ms & 3.11 ms & \textbf{1.41 ms} & $\bm{7.60\times}$ \\
-    \bottomrule
-  \end{tabular*}%
-  }
-  \vspace{-0.3em}
-  \caption{\textbf{Multi-LoRA Scaling on Metal} ($K = 0, \dots, 6$ Rank-8 adapters, 6-candidate p50). Rank-Stacked GEMMs + Batched KV-Gather cut $K=6$ latency from 10.74\,ms to \textbf{1.41\,ms} ($+39.4\,\mu\text{s}$/adapter from $K = 1 \to 6$, \textbf{$7.60\times$ speedup}).}
-  \label{tab:scaling}
-\end{table}
+\textbf{From 2.27\,GB to Sub-100\,MB Tier-2.} Chime \texttt{v0.17}--\texttt{v0.19} compress a 14B-distilled Tier-2 into 481.3\,MB (0.0049\,nats QAT gap, 5-minute idle eviction) while surpassing \texttt{v0.16 + 2.27\,GB 4B} at 94.55\% blind holdout. Our exploratory 8-layer 14B-distilled Bidirectional Listwise Judge (H6: $\sim 95$\,MB 4-bit, 4.85\,ms, rescuing 32.6\% of residual \texttt{SOUP-50} Dev errors at 0.11\% regression) suggests a future sub-100\,MB reranker could live inside the default bundle.
 
-\subsection{Main Results \& Ablation Studies}
+\textbf{Long-Sentence Tail Latency, Multimodal Expansion \& Mobile Deployment.} While \texttt{BI-12L SNLM} slashes Blind-10K p99 $3.09\times$ and \texttt{v0.18} dynamic personal entity injection improves unseen proper nouns across both typing and \texttt{v0.19} voice biasing, 18+ syllable inputs under widened early funnels still dominate the typing upper tail (motivating entropy-adaptive funnel narrowing). Extending Chime to iOS introduces strict platform boundaries ($\sim 60$\,MB Keyboard Extension Jetsam ceiling, no subprocesses or extension microphone access, and no background Metal GPU), pointing to a dual-process design pairing a $\le 28$\,MB pure-UIKit + \texttt{mmap} symbolic / CoreML-ANE keyboard extension with foreground MLX (or background CoreML-ANE) offline voice in the containing app.
 
-\textbf{1.\ Distillation \& Batched Reranking Pareto Frontier (Table~\ref{tab:pareto}).} Naive 6-layer skipping collapses $\cos(\bm{u}_S, \bm{u}_T)$ to $0.0221$ and halves stress accuracy (7/16). Stage-A trajectory distillation restores $\cos = 0.8531$ (15/16), and Stage-B homophone-subspace distillation further aligns the 4-bit representation ($\cos = \mathbf{0.8631}$, cohort KL $0.1389 \to 0.0265$) while Batched Broadcast KV-Gather cuts 6-candidate latency from 1.43\,ms to \textbf{0.86\,ms} ($6.20\times$ faster than 28L 4-bit).
-
-\textbf{2.\ Thousand-Sentence End-to-End Gain (Table~\ref{tab:bench}).} Across 2,268 queries without hardcoded open-domain phrases, pure statistical lattice decoding (S1) achieves 67.41\% Acc@1 on Dev-1258 (strong on idioms 100\%, motor typos 97.3\%, fuzzy Pinyin 96.0\%, and Shuangpin 95.8\%) but drops to \textbf{42.87\%} on unseen 8--14 character whole sentences in Blind Holdout-1010 due to combinatorial homophone ambiguity. Enabling Stage-2 \texttt{Chime-6L} rescoring with pruned-BPE partition calibration (S2) surges Acc@1 by \textbf{+18.04} points on Dev-1258 (\textbf{85.45\%}) and by \textbf{+27.72} points on Blind Holdout-1010 (\textbf{70.59\%}, MRR $0.5211 \to 0.7335$). Co-mounting \texttt{classics-poetry} and \texttt{tech-developer} cartridges (S3) further lifts Acc@1 to \textbf{85.85\%} (Hit@5 \textbf{93.00\%}) on Dev-1258 and \textbf{71.39\%} (Hit@5 \textbf{77.13\%}, \textbf{+28.52} points total) on Blind Holdout-1010---reaching 100\% on classical idioms, 92.5\% on dialect mergers, 92.3\% on minimal-pair homophones, 86.7\% on Shuangpin sentences, 86.0\% on polyphones, and \textbf{56/56 (100\%)} on golden regression (\texttt{p50 = 8.76}\,ms).
-
-\textbf{3.\ Lexical-Neural Decoupling \& Multi-LoRA Routing (Tables~\ref{tab:decouple}--\ref{tab:routing}).} Mounting \texttt{classics\_lora} alone (C1) reduces classical NLL by \textbf{$-0.301$\,nats} ($6.041 \to 5.740$) and personal \texttt{LoRA} cuts held-out personal essay NLL by \textbf{$-0.401$\,nats} ($5.628 \to 5.227$), yet OOV verse conversion stays at 10.0\% until \texttt{pack.imedict} is co-mounted (C3: \textbf{90.0\%}, and \textbf{20/20} on canonical masterpieces). Under $K=3$ concurrent packs (Table~\ref{tab:routing}), uncalibrated summation (R1) spikes NLL to 7.146 and drops classical accuracy to 6/8, whereas our Couplet-Aware Simplex Router (R3) preserves \textbf{8/8} across all regimes with top colloquial ($+9.00$) and developer ($+9.91$) margins.
-
-\textbf{4.\ Kernel Fusion \& Scaling (Table~\ref{tab:scaling}).} From $K=1$ to $6$, Rank-Stacked GEMMs + Batched KV-Gather hold 6-candidate latency at \textbf{1.22\,ms $\to$ 1.41\,ms} ($+39.4\,\mu\text{s}$/adapter vs.\ $+1{,}567\,\mu\text{s}$/adapter unfused---a \textbf{$39.8\times$ reduction} in marginal adapter cost and \textbf{$7.60\times$ speedup}).
-
-\subsection{Qualitative Case Studies}
-
-\begin{itemize}
-  \item \textbf{Syntactic Diversity \& Classifier Selection}: On \texttt{woshiyigebing}, standard beam search fills top slots with ungrammatical open-class collisions (\zh{我试一个并}, \zh{卧室一个并}); Chime's prefix-diverse beam retains the copula-classifier skeleton \zh{我是一个} + \texttt{bing}, and \texttt{Chime-6L} selects human predicate \textbf{\zh{我是一个兵}} (while selecting \textbf{\zh{吃了两个饼}} on \texttt{chilelianggebing}).
-  \item \textbf{Pruned-BPE Partition Calibration}: On \texttt{shiyongdeguochengzhong} after \zh{我在}, penalizing extra BPE splits ($\Delta T = 1$ on OOV \zh{试}+\zh{用}) prevents partition-function leakage from flipping \textbf{\zh{使用的过程中}} (\texttt{-5.53}) to \zh{试用的过程中} (\texttt{-6.36}) even under active developer \texttt{LoRA}.
-  \item \textbf{Poetry Chaining \& Motor-Slip Recovery}: Typing \texttt{junbujianhuanghe} + \texttt{Tab} chains all 24 clauses of \emph{Qiang Jin Jiu} while anti-repeat promotes \zh{君不见高堂明镜悲白发} on manual \texttt{junbujian}; \texttt{nianquuqqianliyanbo} recovers transposed \texttt{uq} $\to$ \texttt{qu} into \textbf{\zh{念去去，千里烟波}}.
-\end{itemize}
-
-\section{Limitations \& Ethical Considerations}
-
-\textbf{Limitations.} First, novel neologisms absent from all mounted \texttt{.imepack}s still require first-time prefix composition (\zh{今天} + \texttt{wo'men}) before online SQLite bigram learning caches them; while \texttt{Chime-6L} lifts blind whole-sentence accuracy by +28.52 points to 71.39\%, closing the remaining gap on 12+ syllable technical sentences motivates compact phonetic-lattice reranking over wider $M > 20$ candidate graphs. Second, learning a $< 10$\,KB linear gate over pooled prefix embeddings could further refine soft adapter blending in mixed classical-modern prose.
-
-\textbf{Privacy \& Broader Impact.} Chime enforces zero network entitlement, bypasses \texttt{IsSecureEventInputEnabled()} password fields in hardware, and enables air-gapped personal \texttt{LoRA} training directly on local Apple Silicon GPUs after deterministic PII/secret redaction---proving that LLM personalization need not require keystroke surveillance.
+\textbf{Privacy \& Ethical Considerations.} Chime enforces zero telemetry, defaults voice dictation to \emph{off} with zero bundled weights and one-click full disk cleanup, requires \emph{zero} Accessibility permissions, bypasses \texttt{IsSecureEventInputEnabled()} password fields for both typing and audio capture, stores typing habits strictly in local SQLite WAL, and runs Tier-1, \texttt{EAGLE-1L}, \texttt{SmartPunctHead}, Tier-2, personal \texttt{LoRA} adaptation, and \texttt{Qwen3-ASR-0.6B} speech recognition 100\% offline on Apple Silicon.
 
 \section{Conclusion}
 
-Chime demonstrates that client-side IMEs benefit most from LLMs not as latency-heavy sequence generators, but as \emph{trajectory- and homophone-distilled, partition-calibrated parallel rescorers} co-designed with prefix-diverse zero-copy lattices and \emph{Q4-Aligned Rank-Stacked Multi-LoRA cartridges}. Compressing \texttt{Qwen3-0.6B} by $18.6\times$ into 64.17\,MB delivers 0.86\,ms base reranking, 1.41\,ms 6-adapter inference, +28.52-point blind whole-sentence gains, and strictly offline personal adaptation on everyday laptops.
+Chime (\texttt{v0.19.1}) demonstrates that a 100\% offline, \textbf{155\,MB} client-side neural IME can unify high-accuracy Pinyin conversion, zero-blocking predictive assistance, and sub-real-time bilingual voice dictation on everyday Apple Silicon laptops with zero cloud round-trips. By co-designing Route~A Bayesian beam search with native Metal \texttt{SNLM} sparse candidate gathering, two-parent Born-Again 12-layer \texttt{SOUP-50} distillation (139.6\,MB), dynamic personal entity injection \& code-switch recovery, 12L SNLM-anchored Rank-Stacked Multi-LoRA cartridges (4.14\,MB), shared-state \texttt{EAGLE-1L} Ghost Tab (8.3\,MB) and \texttt{SmartPunctHead} (1.1\,MB), a sub-500\,MB \texttt{14B-BI-16L} 4-bit QAT Tier-2 (481.3\,MB), and an optional process-isolated \texttt{Qwen3-ASR-0.6B a4e8d4} pure-Rust MLX voice engine (526.9\,MB on-demand, RTF 0.0127--0.0135, 120\,s idle memory reclaim), Chime achieves \textbf{94.06\%} solo and a record \textbf{94.55\%} Two-Tier on Blind Holdout-1010 (MRR~0.9560, p50~93.4\,ms), \textbf{96.26\%} on Dev-1258, and \textbf{91.25\% Hit@5} solo on Blind Holdout-10K.
 
+\begingroup
+\footnotesize
 \input{main.bbl}
+\endgroup
 
 \end{document}
