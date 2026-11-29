@@ -1,9 +1,9 @@
 {
-  "version": "0.19.0",
+  "version": "0.19.1",
   "packs_version": "0.17.1",
   "packs_release_tag": "v0.17.1",
-  "pkg_sha256": "a220a1d5dc5d2317b0d0143befcbc3564afd07fd432f716cb631ea379750c9de",
-  "zip_sha256": "c35a50e89c22d96fd94866f872ea9d706aae2f23fcfb3be9ad85ae4cb3f11506",
+  "pkg_sha256": "a2977f3004db57ddad3fa910666f458a11c685384b89cc784d345916d2d83ce5",
+  "zip_sha256": "09abfb22af7ec65d2bf21cdb8719e078c55629e1e50f4c260d69eb9fa740a7a8",
   "classics_sha256": "4f33b2f59ee06f719f9e52e18d8fce7ad90acd2c351bffb9153601e8d5d61441",
   "tech_sha256": "2a468e87f38930c90bcea4be0635e0e4beea26e94528dc4995f52582b6b3f5c1",
   "voice_pack_url": "https://github.com/tyrchen/chime/releases/download/v0.19.0/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip",
