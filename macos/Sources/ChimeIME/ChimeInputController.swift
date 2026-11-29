@@ -6,8 +6,14 @@ import InputMethodKit
 /// and avoiding non-Sendable `self` captures across Swift 6 `@MainActor` isolation boundaries.
 @objc(ChimeInputController)
 public final class ChimeInputController: IMKInputController {
+    override public init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
+        super.init(server: server, delegate: delegate, client: inputClient)
+        ChimeEngineBridge.overrideAsciiKeyboardLayout(for: inputClient)
+    }
+
     override public func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        ChimeEngineBridge.overrideAsciiKeyboardLayout(for: sender)
         let key = ObjectIdentifier(self)
         let clientObj = sender as AnyObject?
         let bundleId = (sender as? IMKTextInput)?.bundleIdentifier() ?? ""
@@ -116,10 +122,11 @@ public final class ChimeInputController: IMKInputController {
         importItem.target = self
         menu.addItem(importItem)
 
+        // Never bind a Command key equivalent on the IMK menu; ⌘R belongs to host apps.
         let reloadItem = NSMenuItem(
             title: "热重载配置与模型",
             action: #selector(reloadEngineAssets(_:)),
-            keyEquivalent: "r"
+            keyEquivalent: ""
         )
         reloadItem.target = self
         menu.addItem(reloadItem)
@@ -211,8 +218,25 @@ public final class ChimeInputController: IMKInputController {
         let hasCmdOrCtrl = !flags.isDisjoint(with: [.command, .control, .option])
         let secure = IsSecureEventInputEnabled()
 
+        // Fast-path Command shortcuts (`Cmd+W`, `Cmd+Q`, etc.) straight back to the host app
+        // with zero client IPC when idle so Qt/Telegram and Electron never lose shortcuts.
+        if input.isCommandShortcut {
+            let needsClearMarked: Bool = MainActor.assumeIsolated {
+                ChimeEngineBridge.shared.noteKeyActivityDuringShift()
+                return ChimeEngineBridge.shared.clearActiveCompositionForShortcut(controllerKey: key)
+            }
+            if needsClearMarked {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            }
+            return false
+        }
+
         let observedLeftContext: String? = {
-            if secure || type != .keyDown {
+            if secure || !input.shouldReadSurroundingContext {
                 return nil
             }
             let sel = client.selectedRange()

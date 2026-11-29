@@ -110,4 +110,61 @@ final class ClientInputTests: XCTestCase {
             isHealthy: false
         ))
     }
+
+    func testCommandShortcutsBypassSurroundingContextAndMarkAsCommand() throws {
+        let cmdW = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .command,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "w",
+            charactersIgnoringModifiers: "w",
+            isARepeat: false,
+            keyCode: 13
+        ))
+        let cmdInput = try XCTUnwrap(ChimeKeyInput(cmdW))
+        XCTAssertTrue(cmdInput.isCommandShortcut)
+        XCTAssertFalse(cmdInput.shouldReadSurroundingContext)
+
+        let ctrlPeriod = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .control,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: ".",
+            charactersIgnoringModifiers: ".",
+            isARepeat: false,
+            keyCode: 0x2F
+        ))
+        let ctrlInput = try XCTUnwrap(ChimeKeyInput(ctrlPeriod))
+        XCTAssertFalse(ctrlInput.isCommandShortcut)
+        XCTAssertTrue(ctrlInput.isControlPeriod)
+        XCTAssertFalse(ctrlInput.shouldReadSurroundingContext)
+
+        let plainW = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "w",
+            charactersIgnoringModifiers: "w",
+            isARepeat: false,
+            keyCode: 13
+        ))
+        let plainInput = try XCTUnwrap(ChimeKeyInput(plainW))
+        XCTAssertFalse(plainInput.isCommandShortcut)
+        XCTAssertTrue(plainInput.shouldReadSurroundingContext)
+    }
+
+    func testPreferredAsciiKeyboardLayoutIsNonEmpty() {
+        let layoutId = ChimeEngineBridge.preferredAsciiKeyboardLayoutID()
+        XCTAssertFalse(layoutId.isEmpty)
+        XCTAssertTrue(layoutId.contains("keylayout") || layoutId == "com.apple.keylayout.ABC")
+    }
 }

@@ -10,6 +10,17 @@ struct ChimeKeyInput {
     let ascii: UInt8
     let isControlPeriod: Bool
 
+    /// `Command`-modified keydowns (e.g., `Cmd+W`, `Cmd+Q`, `Cmd+C`) always belong to the host
+    /// app and must bypass surrounding-text IPC and IME key decoding.
+    var isCommandShortcut: Bool {
+        type == .keyDown && flags.contains(.command)
+    }
+
+    /// Only plain typing (no Command/Control/Option shortcut modifiers) needs surrounding-text IPC.
+    var shouldReadSurroundingContext: Bool {
+        type == .keyDown && flags.isDisjoint(with: [.command, .control, .option])
+    }
+
     init?(_ event: NSEvent) {
         let type = event.type
         guard type == .keyDown || type == .flagsChanged else { return nil }

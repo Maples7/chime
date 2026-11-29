@@ -7,7 +7,7 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 LOG_FILE="/tmp/chime-install.log"
 
 {
-    echo "=== Chime postinstall v0.18.1 started at $(date) ==="
+    echo "=== Chime postinstall v0.18.2 started at $(date) ==="
 
     CONSOLE_USER="$(/usr/bin/stat -f "%Su" /dev/console 2>/dev/null || true)"
     CONSOLE_UID=""
@@ -144,7 +144,9 @@ LOG_FILE="/tmp/chime-install.log"
             chmod 644 /System/Library/Caches/com.apple.IntlDataCache.le* 2>/dev/null || true
         fi
 
-        killall imklaunchagent TextInputMenuAgent TextInputSwitcher CursorUIViewService 2>&1 || true
+        # Never kill imklaunchagent on fresh install: doing so severs IMK XPC connections for
+        # already-running apps (especially Finder, which stays alive from login until reboot).
+        killall TextInputMenuAgent TextInputSwitcher CursorUIViewService 2>&1 || true
         sleep 1
 
         if [ -n "$CONSOLE_UID" ] && [ -x "$APP_BIN" ]; then
@@ -171,7 +173,7 @@ LOG_FILE="/tmp/chime-install.log"
         fi
     fi
 
-    echo "=== Chime postinstall v0.18.1 finished at $(date) ==="
+    echo "=== Chime postinstall v0.18.2 finished at $(date) ==="
 } >> "$LOG_FILE" 2>&1 || true
 
 chmod 644 "$LOG_FILE" 2>/dev/null || true

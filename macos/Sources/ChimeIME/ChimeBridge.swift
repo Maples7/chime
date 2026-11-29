@@ -470,6 +470,27 @@ public final class ChimeEngineBridge {
         return srcId.hasPrefix("app.tyrchen.inputmethod.Chime")
     }
 
+    /// Returns the user's current ASCII-capable keyboard layout identifier (e.g.,
+    /// `com.apple.keylayout.ABC` / `com.apple.keylayout.US` / Dvorak), falling back to ABC.
+    /// Overriding the IMK client's underlying keyboard layout ensures non-native shortcut systems
+    /// (such as Qt/Telegram's `Cmd+W`) always resolve ASCII key equivalents cleanly under Chime.
+    public nonisolated static func preferredAsciiKeyboardLayoutID() -> String {
+        if let src = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+           let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID)
+        {
+            let layoutId = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+            if !layoutId.isEmpty {
+                return layoutId
+            }
+        }
+        return "com.apple.keylayout.ABC"
+    }
+
+    public nonisolated static func overrideAsciiKeyboardLayout(for client: Any?) {
+        guard let textClient = client as? IMKTextInput else { return }
+        textClient.overrideKeyboard(withKeyboardNamed: preferredAsciiKeyboardLayoutID())
+    }
+
     private func syncMenuBarEnBadge() {
         let shouldShow = inlineEnglishModeGlobal && Self.isChimeSelectedInTIS()
         if shouldShow {
@@ -651,6 +672,25 @@ public final class ChimeEngineBridge {
         CandidatePanel.shared.hide()
         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
         chime_reset_session(handle, slot.sessionId)
+    }
+
+    public func noteKeyActivityDuringShift() {
+        keyOrMouseDuringShift = true
+    }
+
+    /// Tears down any active composition before passing a `Command` shortcut straight to the host.
+    /// Returns `true` only if the caller must also clear marked text on the `IMKTextInput` client;
+    /// when idle, performs ZERO IMK client IPC so non-native shortcut dispatchers (e.g. Qt/Telegram
+    /// `Cmd+W`) receive the event untouched.
+    public func clearActiveCompositionForShortcut(controllerKey: ObjectIdentifier) -> Bool {
+        let hadMarked = hadMarkedPreedit(for: controllerKey)
+        let panelVisible = CandidatePanel.shared.isVisible
+        guard hadMarked || panelVisible else { return false }
+        reset(controllerKey: controllerKey)
+        if hadMarked {
+            setHadMarkedPreedit(for: controllerKey, value: false)
+        }
+        return hadMarked
     }
 
     public func commitComposition(controllerKey: ObjectIdentifier) {
