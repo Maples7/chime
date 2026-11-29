@@ -21,9 +21,7 @@ import argparse
 import json
 import pathlib
 import time
-from typing import Dict, List, Set, Tuple
-
-import mlx.core as mx
+from typing import Any, Dict, List, Set, Tuple
 
 
 def build_gpt2_byte_encoder() -> Dict[int, str]:
@@ -46,7 +44,9 @@ def utf8_to_gpt2(text: str, enc: Dict[int, str]) -> str:
     return "".join(enc[b] for b in text.encode("utf-8"))
 
 
-def load_safetensors_dir(src: pathlib.Path) -> Dict[str, mx.array]:
+def load_safetensors_dir(src: pathlib.Path) -> Dict[str, Any]:
+    import mlx.core as mx
+
     single = src / "model.safetensors"
     if single.exists():
         return mx.load(str(single))
@@ -55,7 +55,7 @@ def load_safetensors_dir(src: pathlib.Path) -> Dict[str, mx.array]:
         raise FileNotFoundError(f"No model.safetensors or index found in {src}")
     idx = json.loads(idx_path.read_text("utf-8"))
     shards = sorted(set(idx["weight_map"].values()))
-    tensors: Dict[str, mx.array] = {}
+    tensors: Dict[str, Any] = {}
     for shard in shards:
         tensors.update(mx.load(str(src / shard)))
     return tensors
@@ -210,8 +210,10 @@ def main() -> None:
     in_gs = int(q_in.get("group_size", 64))
     in_emb_bits = int(q_in.get("embed_bits", in_bits))
 
+    import mlx.core as mx
+
     tensors = load_safetensors_dir(args.src)
-    out_tensors: Dict[str, mx.array] = {}
+    out_tensors: Dict[str, Any] = {}
     keep_mx = mx.array(keep_ids, dtype=mx.uint32)
 
     # Identify quantized prefixes (those having `.scales`)

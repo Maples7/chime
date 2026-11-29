@@ -35,8 +35,10 @@ final class ClientInputTests: XCTestCase {
         let legacyConfig = try JSONDecoder().decode(ChimeConfigDTO.self, from: Data("{}".utf8))
         XCTAssertFalse(legacyConfig.tier2_enabled)
         XCTAssertEqual(legacyConfig.tier2_model_dir, "")
-        XCTAssertEqual(legacyConfig.tier2_margin_threshold, 3.0, accuracy: 1e-6)
-        XCTAssertEqual(legacyConfig.tier2_alpha, 0.65, accuracy: 1e-6)
+        XCTAssertEqual(legacyConfig.tier2_margin_threshold, 2.2, accuracy: 1e-6)
+        XCTAssertEqual(legacyConfig.tier2_alpha, 0.45, accuracy: 1e-6)
+        XCTAssertTrue(legacyConfig.neural_ghost_tab)
+        XCTAssertTrue(legacyConfig.smart_punct_ghost)
 
         let tier2JSON = """
         {"tier2_enabled":true,"tier2_model_dir":"/tmp/qwen3-4b","tier2_margin_threshold":4.5,"tier2_alpha":0.75}

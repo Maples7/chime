@@ -147,9 +147,15 @@ pub struct ChimeConfig {
     /// Escalate to Tier-2 only when Tier-1 `score[0] - score[1] < tier2_margin_threshold`.
     #[serde(default = "default_tier2_margin")]
     pub tier2_margin_threshold: f32,
-    /// Interpolation weight for Tier-2 LM log-probability (`0.65` => `0.35 * T1 + 0.65 * T2`).
+    /// Interpolation weight for Tier-2 LM log-probability (`0.45` => `0.55 * T1 + 0.45 * T2`).
     #[serde(default = "default_tier2_alpha")]
     pub tier2_alpha: f32,
+    /// Enable asynchronous `EAGLE-1L` neural multi-character ghost-Tab continuation (`⇥ Tab`).
+    #[serde(default = "default_true")]
+    pub neural_ghost_tab: bool,
+    /// Enable asynchronous `SmartPunctHead` post-commit punctuation hints (`？/！/。/，`).
+    #[serde(default = "default_true")]
+    pub smart_punct_ghost: bool,
 }
 
 const fn default_true() -> bool {
@@ -169,11 +175,11 @@ const fn default_candidate_font_size() -> u32 {
 }
 
 const fn default_tier2_margin() -> f32 {
-    3.0
+    2.2
 }
 
 const fn default_tier2_alpha() -> f32 {
-    0.65
+    0.45
 }
 
 impl Default for ChimeConfig {
@@ -203,8 +209,10 @@ impl Default for ChimeConfig {
             suppress_emoji_in_ide: false,
             tier2_enabled: false,
             tier2_model_dir: String::new(),
-            tier2_margin_threshold: 3.0,
-            tier2_alpha: 0.65,
+            tier2_margin_threshold: 2.2,
+            tier2_alpha: 0.45,
+            neural_ghost_tab: true,
+            smart_punct_ghost: true,
         }
     }
 }
@@ -269,8 +277,10 @@ mod tests {
         let defaults = ChimeConfig::from_toml_str("")?;
         assert!(!defaults.tier2_enabled);
         assert_eq!(defaults.tier2_model_dir, "");
-        assert!((defaults.tier2_margin_threshold - 3.0).abs() < 1e-6);
-        assert!((defaults.tier2_alpha - 0.65).abs() < 1e-6);
+        assert!((defaults.tier2_margin_threshold - 2.2).abs() < 1e-6);
+        assert!((defaults.tier2_alpha - 0.45).abs() < 1e-6);
+        assert!(defaults.neural_ghost_tab);
+        assert!(defaults.smart_punct_ghost);
 
         let clamped = ChimeConfig::from_toml_str(
             r#"

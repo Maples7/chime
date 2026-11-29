@@ -20,7 +20,7 @@ use crate::{
 pub struct Tier2Config {
     /// Escalate to Tier-2 only when `cands[0].score - cands[1].score < margin_threshold`.
     pub margin_threshold: f32,
-    /// Interpolation weight for Tier-2 LM log-probability (`0.65` => `0.35 * T1 + 0.65 * T2`).
+    /// Interpolation weight for Tier-2 LM log-probability (`0.45` => `0.55 * T1 + 0.45 * T2`).
     pub alpha: f32,
     /// Maximum number of top Tier-1 candidates to rescore in one batched GPU forward pass.
     pub top_k: usize,
@@ -34,8 +34,8 @@ pub struct Tier2Config {
 impl Default for Tier2Config {
     fn default() -> Self {
         Self {
-            margin_threshold: 3.0,
-            alpha: 0.65,
+            margin_threshold: 2.2,
+            alpha: 0.45,
             top_k: 5,
             closure_weight: 0.25,
             guard_de_di_de: true,

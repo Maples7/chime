@@ -841,11 +841,15 @@ impl ChimeEngine {
     /// decodes, applying the Anti-Jitter Freeze Window before refreshing the candidate bar.
     #[allow(clippy::too_many_lines)]
     pub fn poll_async_rerank(&mut self, session_id: u64) -> Option<EngineResponse> {
-        let (results, route_a_results) = {
+        let (results, route_a_results, ghost_results) = {
             let worker = self.async_reranker.as_ref()?;
-            (worker.drain_results(), worker.drain_route_a_results())
+            (
+                worker.drain_results(),
+                worker.drain_route_a_results(),
+                worker.drain_ghost_results(),
+            )
         };
-        if results.is_empty() && route_a_results.is_empty() {
+        if results.is_empty() && route_a_results.is_empty() && ghost_results.is_empty() {
             return None;
         }
 
@@ -955,6 +959,24 @@ impl ChimeEngine {
             }
         }
 
+        for ghost in ghost_results {
+            let Some(pos) = self.sessions.iter().position(|s| s.id == ghost.session_id) else {
+                continue;
+            };
+            let sess = &mut self.sessions[pos];
+            if sess.generation_id != ghost.generation_id
+                || sess.is_composing()
+                || sess.ghost_dismissed
+                || sess.ghost_suggestion.is_some()
+            {
+                continue;
+            }
+            sess.ghost_suggestion = Some(ghost.ghost_text);
+            if ghost.session_id == session_id {
+                updated_for_target = true;
+            }
+        }
+
         if updated_for_target {
             let pos = self.sessions.iter().position(|s| s.id == session_id)?;
             Some(self.build_snapshot(pos, true, String::new()))
@@ -1009,6 +1031,7 @@ impl ChimeEngine {
                     self.sessions[idx].last_committed_word.clone_from(&ghost);
                     self.sessions[idx].record_emitted_text(&ghost);
                     self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+                    self.maybe_dispatch_neural_ghost(idx);
                     return self.build_snapshot(idx, true, ghost);
                 }
             }
@@ -1169,6 +1192,7 @@ impl ChimeEngine {
         {
             self.sessions[idx].record_emitted_text(&ghost);
             self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+            self.maybe_dispatch_neural_ghost(idx);
             return self.build_snapshot(idx, true, ghost);
         }
         let page_size = self.effective_page_size(idx);
@@ -2123,6 +2147,7 @@ impl ChimeEngine {
         self.sessions[idx].record_emitted_text(&spaced_output);
         self.sessions[idx].clear_composing();
         self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+        self.maybe_dispatch_neural_ghost(idx);
 
         self.build_snapshot(idx, true, spaced_output)
     }
@@ -2226,6 +2251,36 @@ impl ChimeEngine {
             return Some(couplet_next);
         }
         self.user_store.predict_next_phrase(left)
+    }
+
+    /// Fires a non-blocking, lowest-priority post-commit neural ghost suggestion job (`EAGLE-1L`
+    /// and `SmartPunctHead`) on the Metal GPU worker whenever no deterministic couplet/bigram ghost
+    /// is already queued.
+    fn maybe_dispatch_neural_ghost(&mut self, idx: usize) {
+        let enable_eagle = self.config.neural_ghost_tab;
+        let enable_smart_punct = self.config.smart_punct_ghost && self.config.chinese_punctuation;
+        if !enable_eagle && !enable_smart_punct {
+            return;
+        }
+        let Some(worker) = self.async_reranker.as_ref() else {
+            return;
+        };
+        if !worker.has_neural_ghost() {
+            return;
+        }
+        let sess = &mut self.sessions[idx];
+        if sess.is_composing() || sess.ghost_suggestion.is_some() || sess.inline_english_mode {
+            return;
+        }
+        sess.ghost_dismissed = false;
+        sess.generation_id = sess.generation_id.wrapping_add(1);
+        let _ = worker.try_submit_ghost(chime_neural::GhostJob {
+            session_id: sess.id,
+            generation_id: sess.generation_id,
+            left_context: sess.left_context.clone(),
+            enable_eagle,
+            enable_smart_punct,
+        });
     }
 
     fn build_snapshot(&self, idx: usize, handled: bool, committed_text: String) -> EngineResponse {

@@ -353,17 +353,27 @@ struct ChimeSettingsView: View {
 
                 Picker("置信度触发阈值 (margin)", selection: $config.tier2_margin_threshold) {
                     Text("保守 (1.5 · 仅极低置信度)").tag(1.5)
-                    Text("平衡 (3.0 · 推荐)").tag(3.0)
+                    Text("精准 (2.2 · 推荐)").tag(2.2)
+                    Text("平衡 (3.0)").tag(3.0)
                     Text("积极 (4.5 · 更多长句精排)").tag(4.5)
                 }
 
                 Picker("Tier-2 语义融合权重 (alpha)", selection: $config.tier2_alpha) {
-                    Text("温和 (0.50)").tag(0.50)
-                    Text("均衡 (0.65 · 推荐)").tag(0.65)
+                    Text("温和 (0.35)").tag(0.35)
+                    Text("黄金配比 (0.45 · 推荐)").tag(0.45)
+                    Text("均衡 (0.65)").tag(0.65)
                     Text("偏重 Tier-2 (0.85)").tag(0.85)
                 }
 
-                Text("16 GB+ 统一内存推荐 Qwen3-4B-Base 4-bit (~2.3 GB)；8–16 GB 推荐 Qwen3-1.7B-Base 4-bit (~1.0 GB)。仅在 Tier-1 前两名分差低于阈值时触发，并自动保护「的/地/得」语法精度。")
+                Text("推荐使用 14B 蒸馏 BI-16L 4-bit (~481 MB，盲测 94.36%，p50 零额外开销)；也兼容 Qwen3-1.7B/4B-Base 4-bit。仅在 Tier-1 前两名分差低于阈值时触发，5 分钟空闲自动卸载释放内存。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("神经灰字 Tab 联想与智能标点（离线 Metal · 异步零阻塞）") {
+                Toggle("EAGLE-1L 神经灰字 Tab 续写（~8 MB · 1.5 ms）", isOn: $config.neural_ghost_tab)
+                Toggle("智能标点 Tab 提示（？/！/。/，· ~1 MB · <0.2 ms）", isOn: $config.smart_punct_ghost)
+                Text("上屏后在后台异步预测高置信度后续词组或句末标点，仅在置信度达标时于候选栏右侧以「⇥ 联想」灰字提示，按 Tab 即可一键上屏，继续打字自动消失。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

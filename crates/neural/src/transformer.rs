@@ -54,6 +54,11 @@ pub struct ModelConfig {
     /// Optional conditioning mode (e.g. `"pinyin_char_v1"` for full-sentence Pinyin lookahead).
     #[serde(default)]
     pub conditioning: Option<String>,
+    /// Optional Self-Normalizing LM Head constant `C ≈ E[logsumexp(logits)]`. When set on a
+    /// tied-embedding model, [`MlxTransformer`] skips the full `[B, vocab_size]` `lm_head`
+    /// projection + `logsumexp` and evaluates only the allowed candidate rows (`h @ E_sub^T - C`).
+    #[serde(default)]
+    pub snlm_log_z: Option<f32>,
 }
 
 impl ModelConfig {
@@ -458,6 +463,7 @@ impl TinyModelBuilder {
             rope_theta: 10_000.0,
             quantization: None,
             conditioning: None,
+            snlm_log_z: None,
         };
 
         // Construct orthogonal basis embeddings so context -> target associations score

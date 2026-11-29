@@ -180,6 +180,8 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var tier2_model_dir: String
     public var tier2_margin_threshold: Double
     public var tier2_alpha: Double
+    public var neural_ghost_tab: Bool
+    public var smart_punct_ghost: Bool
 
     public static let `default` = ChimeConfigDTO(
         scheme: "full",
@@ -206,8 +208,10 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         suppress_emoji_in_ide: false,
         tier2_enabled: false,
         tier2_model_dir: "",
-        tier2_margin_threshold: 3.0,
-        tier2_alpha: 0.65
+        tier2_margin_threshold: 2.2,
+        tier2_alpha: 0.45,
+        neural_ghost_tab: true,
+        smart_punct_ghost: true
     )
 
     public init(
@@ -235,8 +239,10 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         suppress_emoji_in_ide: Bool,
         tier2_enabled: Bool = false,
         tier2_model_dir: String = "",
-        tier2_margin_threshold: Double = 3.0,
-        tier2_alpha: Double = 0.65
+        tier2_margin_threshold: Double = 2.2,
+        tier2_alpha: Double = 0.45,
+        neural_ghost_tab: Bool = true,
+        smart_punct_ghost: Bool = true
     ) {
         self.scheme = scheme
         self.fuzzy = fuzzy
@@ -264,6 +270,8 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.tier2_model_dir = tier2_model_dir
         self.tier2_margin_threshold = tier2_margin_threshold
         self.tier2_alpha = tier2_alpha
+        self.neural_ghost_tab = neural_ghost_tab
+        self.smart_punct_ghost = smart_punct_ghost
     }
 
     public init(from decoder: Decoder) throws {
@@ -292,8 +300,10 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.suppress_emoji_in_ide = try c.decodeIfPresent(Bool.self, forKey: .suppress_emoji_in_ide) ?? false
         self.tier2_enabled = try c.decodeIfPresent(Bool.self, forKey: .tier2_enabled) ?? false
         self.tier2_model_dir = try c.decodeIfPresent(String.self, forKey: .tier2_model_dir) ?? ""
-        self.tier2_margin_threshold = try c.decodeIfPresent(Double.self, forKey: .tier2_margin_threshold) ?? 3.0
-        self.tier2_alpha = try c.decodeIfPresent(Double.self, forKey: .tier2_alpha) ?? 0.65
+        self.tier2_margin_threshold = try c.decodeIfPresent(Double.self, forKey: .tier2_margin_threshold) ?? 2.2
+        self.tier2_alpha = try c.decodeIfPresent(Double.self, forKey: .tier2_alpha) ?? 0.45
+        self.neural_ghost_tab = try c.decodeIfPresent(Bool.self, forKey: .neural_ghost_tab) ?? true
+        self.smart_punct_ghost = try c.decodeIfPresent(Bool.self, forKey: .smart_punct_ghost) ?? true
     }
 }
 
@@ -838,7 +848,7 @@ public final class ChimeEngineBridge {
         let resp = decodeAndFree(rawPtr)
         inlineEnglishModeGlobal = resp.inline_english_mode
         syncMenuBarEnBadge()
-        if !resp.candidates.isEmpty {
+        if !resp.candidates.isEmpty || (!resp.committed_text.isEmpty && resp.ghost_text.isEmpty) {
             scheduleAsyncRerankPoll(controllerKey: controllerKey, sessionId: slot.sessionId)
         }
         return resp
@@ -849,7 +859,11 @@ public final class ChimeEngineBridge {
             return .unhandled
         }
         let rawPtr = chime_select_candidate(handle, slot.sessionId, index)
-        return decodeAndFree(rawPtr)
+        let resp = decodeAndFree(rawPtr)
+        if !resp.committed_text.isEmpty && resp.ghost_text.isEmpty {
+            scheduleAsyncRerankPoll(controllerKey: controllerKey, sessionId: slot.sessionId)
+        }
+        return resp
     }
 
     public func updateCandidatePanel(

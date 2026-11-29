@@ -22,14 +22,18 @@ pub use crate::{
         decode_constrained_beam,
     },
     mlx_backend::{
-        LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache, MlxTransformer,
+        EagleGhostHead, LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache,
+        MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
     transformer::{
         ModelConfig, PrefixKvCache, QuantizationConfig, TinyModelBuilder, TransformerWeights,
     },
-    worker::{AsyncRerankHandle, RerankJob, RerankResult, RouteADecodeRequest, RouteAResult},
+    worker::{
+        AsyncRerankHandle, GhostJob, GhostResult, RerankJob, RerankResult, RouteADecodeRequest,
+        RouteAResult,
+    },
 };
 
 /// Scoring mode controlling right-boundary punctuation closure and logit calibration.
@@ -135,10 +139,13 @@ impl CompactVocab {
 pub struct SafetensorsReranker {
     mlx_model: MlxTransformer,
     vocab: CompactVocab,
+    vocab_tokens: Vec<String>,
     kv_cache: MlxPrefixCache,
     beam_cache: RouteABeamCache,
     pinyin_index: Option<TokenPinyinIndex>,
     tier2: Option<Tier2Reranker>,
+    smart_punct: Option<SmartPunctHead>,
+    eagle_ghost: Option<EagleGhostHead>,
     closure_token_ids: Vec<u32>,
     closure_weight: f32,
     weight_scale: f32,
@@ -187,8 +194,20 @@ impl SafetensorsReranker {
         let vocab_bytes = std::fs::read(model_dir.join("vocab.json"))?;
         let tokens: Vec<String> = serde_json::from_slice(&vocab_bytes)?;
         let vocab = CompactVocab::from_tokens(&tokens);
+        let vocab_tokens = tokens.clone();
         let pinyin_index = if model_dir.join("token_pinyin.json").is_file() {
             TokenPinyinIndex::load_from_dir(model_dir, tokens).ok()
+        } else {
+            None
+        };
+        let smart_punct_path = model_dir.join("smart_punct_head_fp16.safetensors");
+        let smart_punct = if smart_punct_path.is_file() {
+            SmartPunctHead::load_safetensors(&smart_punct_path).ok()
+        } else {
+            None
+        };
+        let eagle_ghost = if model_dir.join("eagle_ghost.safetensors").is_file() {
+            EagleGhostHead::load_dir(model_dir, &config).ok()
         } else {
             None
         };
@@ -240,14 +259,123 @@ impl SafetensorsReranker {
         Ok(Self {
             mlx_model,
             vocab,
+            vocab_tokens,
             kv_cache,
             beam_cache: RouteABeamCache::default(),
             pinyin_index,
             tier2: None,
+            smart_punct,
+            eagle_ghost,
             closure_token_ids,
             closure_weight,
             weight_scale: 1.02,
         })
+    }
+
+    /// Returns `true` when the optional `SmartPunctHead` (`~1.06 MB`) sidecar is loaded.
+    #[must_use]
+    pub const fn has_smart_punct(&self) -> bool {
+        self.smart_punct.is_some()
+    }
+
+    /// Returns `true` when the optional `EagleGhostHead` (`~8.27 MB` 4-bit) sidecar is loaded.
+    #[must_use]
+    pub const fn has_eagle_ghost(&self) -> bool {
+        self.eagle_ghost.is_some()
+    }
+
+    /// Runs a single shared Tier-1 backbone forward pass over `left_context` and evaluates both
+    /// `SmartPunctHead` (`< 0.2 ms`) and `EagleGhostHead` (`~1.5 ms`) with strict confidence
+    /// gating so post-commit `⇥ Tab` suggestions are always high-signal and never noisy.
+    #[must_use]
+    pub fn predict_post_commit_ghost(
+        &self,
+        left_context: &str,
+        enable_eagle: bool,
+        enable_smart_punct: bool,
+    ) -> Option<String> {
+        let want_punct = enable_smart_punct && self.smart_punct.is_some();
+        let want_eagle = enable_eagle && self.eagle_ghost.is_some();
+        if !want_punct && !want_eagle {
+            return None;
+        }
+        let trimmed = left_context.trim_end();
+        let last_ch = trimmed.chars().next_back()?;
+        // Only trigger after a non-punctuation CJK character (never double-punctuate!).
+        if !('\u{4e00}'..='\u{9fff}').contains(&last_ch) {
+            return None;
+        }
+        let clause_len = trimmed
+            .rsplit(['，', '。', '？', '！', '；', '：', '\n', ',', '.', '?', '!'])
+            .next()
+            .unwrap_or(trimmed)
+            .chars()
+            .count();
+        if clause_len < 3 {
+            return None;
+        }
+        // Keep the trailing ~40 characters for fast ~3 ms 12L forward pass.
+        let tail: String = trimmed
+            .chars()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let prompt_ids = self.vocab.encode(&tail, true);
+        if prompt_ids.len() < 2 {
+            return None;
+        }
+        let h_seq = self.mlx_model.forward_hidden_sequence(&prompt_ids).ok()?;
+        let seq_len = h_seq.shape()[1];
+        let h_last =
+            mlx_rs::ops::indexing::TryIndexOp::try_index(&h_seq, (.., (seq_len - 1)..seq_len, ..))
+                .ok()?;
+
+        let punct_pred = if want_punct {
+            self.smart_punct
+                .as_ref()
+                .and_then(|head| head.predict(&h_last).ok())
+        } else {
+            None
+        };
+
+        // 1. Expressive sentence-ending smart punctuation (`？`, `！`, or high-certainty `。`)
+        if let Some((cls, prob)) = punct_pred {
+            let strong_end = match cls {
+                3 => prob >= 0.75,                    // ？
+                4 => prob >= 0.72,                    // ！
+                2 => prob >= 0.84 && clause_len >= 6, // 。
+                _ => false,
+            };
+            if strong_end {
+                return Some(SMART_PUNCT_LABELS[cls].to_string());
+            }
+        }
+
+        // 2. High-confidence anti-repetition EAGLE-1L multi-char phrase continuation
+        if want_eagle
+            && let Some(eagle) = &self.eagle_ghost
+            && let Ok(Some(phrase)) =
+                eagle.draft_phrase(&self.mlx_model, &prompt_ids, &h_seq, &self.vocab_tokens)
+        {
+            return Some(phrase);
+        }
+
+        // 3. Clause pause smart punctuation (`，` or `、`) when no phrase continuation fired
+        if let Some((cls, prob)) = punct_pred {
+            let strong_pause = match cls {
+                1 => prob >= 0.80 && clause_len >= 5, // ，
+                5 => prob >= 0.78,                    // 、
+                _ => false,
+            };
+            if strong_pause {
+                return Some(SMART_PUNCT_LABELS[cls].to_string());
+            }
+        }
+
+        None
     }
 
     /// Mounts an optional local Tier-2 MLX reranker (`Qwen3-1.7B/4B-Base` 4-bit) for
@@ -1313,6 +1441,54 @@ mod tests {
             "divergent prefix score {} != fresh {}",
             diverged[0].score,
             diverged_fresh[0].score
+        );
+    }
+
+    #[test]
+    fn test_smart_punct_and_eagle_ghost_on_real_bundle() {
+        let model_dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/base_neural");
+        if !model_dir
+            .join("smart_punct_head_fp16.safetensors")
+            .is_file()
+            || !model_dir.join("eagle_ghost.safetensors").is_file()
+        {
+            return;
+        }
+        let slm =
+            SafetensorsReranker::load_dir(&model_dir).unwrap_or_else(|_| std::process::abort());
+        assert!(slm.has_smart_punct());
+        assert!(slm.has_eagle_ghost());
+
+        // 1. Expressive question mark via SmartPunctHead (`你明天下午有空吗` -> `？`)
+        let q = slm.predict_post_commit_ghost("你明天下午有空吗", true, true);
+        assert_eq!(
+            q.as_deref(),
+            Some("？"),
+            "expected SmartPunct question mark for interrogative sentence, got {q:?}"
+        );
+
+        // 2. Clause pause via SmartPunctHead when EAGLE disabled (`如果明天不下雨的话` -> `，`)
+        let comma = slm.predict_post_commit_ghost("如果明天不下雨的话", false, true);
+        assert_eq!(
+            comma.as_deref(),
+            Some("，"),
+            "expected SmartPunct comma pause, got {comma:?}"
+        );
+
+        // 3. Never double-punctuate when left_context already ends with punctuation
+        assert_eq!(
+            slm.predict_post_commit_ghost("你明天下午有空吗？", true, true),
+            None
+        );
+
+        // 4. EAGLE-1L 4-bit draft produces crisp anti-repetition phrase (`周末有空的话我们一起` ->
+        //    `出去玩`)
+        let draft = slm.predict_post_commit_ghost("周末有空的话我们一起", true, false);
+        assert_eq!(
+            draft.as_deref(),
+            Some("出去玩"),
+            "expected clean anti-repetition EAGLE-1L phrase, got {draft:?}"
         );
     }
 }

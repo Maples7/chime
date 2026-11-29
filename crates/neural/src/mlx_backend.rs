@@ -1830,32 +1830,57 @@ impl MlxTransformer {
 
         let out_norm =
             rms_norm(&hidden, Some(&self.final_norm), self.config.rms_norm_eps).map_err(mlx_err)?;
-        let logits = self
-            .lm_head
-            .forward(&out_norm)?
-            .reshape(&[batch_size, self.config.vocab_size as i32])
-            .map_err(mlx_err)?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(mlx_err)?;
-
         let m_usize = allowed_next_ids.len();
         let m_i32 = m_usize as i32;
         let allowed_row: Vec<i32> = allowed_next_ids
             .iter()
             .map(|&id| i32::try_from(id).unwrap_or(0).clamp(0, vocab_max))
             .collect();
-        let allowed_1d = Array::from_slice(&allowed_row, &[1, m_i32]);
-        let allowed_2d = broadcast_to(&allowed_1d, &[batch_size, m_i32]).map_err(mlx_err)?;
-        // Compute exact `log_softmax(logits)[allowed_ids] = logits[allowed_ids] -
-        // logsumexp(logits)` without allocating a full `[B, vocab_size]` float32 subtracted buffer!
-        let lse = logsumexp_axis(&logits, -1, true).map_err(mlx_err)?;
-        let gathered = logits
-            .take_along_axis(&allowed_2d, -1)
-            .map_err(mlx_err)?
-            .subtract(&lse)
-            .map_err(mlx_err)?
-            .reshape(&[batch_size * m_i32])
-            .map_err(mlx_err)?;
+
+        let gathered = if let Some(snlm_log_z) = self.config.snlm_log_z {
+            // Self-Normalizing LM Head fast path: gather & dequantize ONLY the `M` allowed
+            // candidate rows (`M << vocab_size`, typically 8..64) from `embed_tokens` instead of
+            // projecting across the entire 36K vocabulary + computing `logsumexp`!
+            let sub_w = self
+                .embed_tokens
+                .lookup_batch(&allowed_row, 1, m_i32, d)?
+                .reshape(&[m_i32, d])
+                .map_err(mlx_err)?;
+            let out_2d = out_norm.reshape(&[batch_size, d]).map_err(mlx_err)?;
+            let sub_w_t = sub_w.transpose().map_err(mlx_err)?;
+            let sub_logits = out_2d
+                .matmul(&sub_w_t)
+                .map_err(mlx_err)?
+                .as_dtype(MlxDtype::Float32)
+                .map_err(mlx_err)?;
+            let c_arr = Array::from_f32(snlm_log_z);
+            sub_logits
+                .subtract(&c_arr)
+                .map_err(mlx_err)?
+                .reshape(&[batch_size * m_i32])
+                .map_err(mlx_err)?
+        } else {
+            let logits = self
+                .lm_head
+                .forward(&out_norm)?
+                .reshape(&[batch_size, self.config.vocab_size as i32])
+                .map_err(mlx_err)?
+                .as_dtype(MlxDtype::Float32)
+                .map_err(mlx_err)?;
+            let allowed_1d = Array::from_slice(&allowed_row, &[1, m_i32]);
+            let allowed_2d = broadcast_to(&allowed_1d, &[batch_size, m_i32]).map_err(mlx_err)?;
+            // Compute exact `log_softmax(logits)[allowed_ids] = logits[allowed_ids] -
+            // logsumexp(logits)` without allocating a full `[B, vocab_size]` float32 subtracted
+            // buffer!
+            let lse = logsumexp_axis(&logits, -1, true).map_err(mlx_err)?;
+            logits
+                .take_along_axis(&allowed_2d, -1)
+                .map_err(mlx_err)?
+                .subtract(&lse)
+                .map_err(mlx_err)?
+                .reshape(&[batch_size * m_i32])
+                .map_err(mlx_err)?
+        };
 
         if !need_child_kvs {
             eval([&gathered]).map_err(mlx_err)?;
@@ -1991,6 +2016,493 @@ impl MlxTransformer {
             .reshape(&[batch_size * step_len * gather_width])
             .map_err(mlx_err)
     }
+
+    /// Runs the base causal Transformer forward over `tokens` (`[1, L]`) and returns the final
+    /// RMS-normalized hidden states `[1, L, hidden_size]` on Metal GPU (shared by both
+    /// `SmartPunctHead` and `EagleGhostHead`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError::Safetensors`] if Metal execution fails.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub fn forward_hidden_sequence(&self, tokens: &[u32]) -> Result<Array, NeuralError> {
+        let len = tokens.len();
+        if len == 0 {
+            return Err(NeuralError::Safetensors(
+                "forward_hidden_sequence requires non-empty tokens".to_string(),
+            ));
+        }
+        let vocab_max = (self.config.vocab_size as i32).saturating_sub(1);
+        let ids: Vec<i32> = tokens
+            .iter()
+            .map(|&t| i32::try_from(t).unwrap_or(0).clamp(0, vocab_max))
+            .collect();
+        let d = self.config.hidden_size as i32;
+        let mut hidden = self.embed_tokens.lookup_batch(&ids, 1, len as i32, d)?;
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let (h, _, _) =
+                self.forward_layer(l_idx, layer, &hidden, 1, len as i32, 0, None, &[])?;
+            hidden = h;
+        }
+        rms_norm(&hidden, Some(&self.final_norm), self.config.rms_norm_eps).map_err(mlx_err)
+    }
+
+    /// Embeds a 1-D token sequence `[1, L]` into `[1, L, hidden_size]` via the base embedding
+    /// table (used by `EagleGhostHead`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError::Safetensors`] if lookup fails.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub fn embed_sequence(&self, tokens: &[u32]) -> Result<Array, NeuralError> {
+        let vocab_max = (self.config.vocab_size as i32).saturating_sub(1);
+        let ids: Vec<i32> = tokens
+            .iter()
+            .map(|&t| i32::try_from(t).unwrap_or(0).clamp(0, vocab_max))
+            .collect();
+        self.embed_tokens
+            .lookup_batch(&ids, 1, tokens.len() as i32, self.config.hidden_size as i32)
+    }
+
+    /// Projects a single hidden state `[1, 1, hidden_size]` through the tied `lm_head`, masks
+    /// special tokens (`0`, `1`), and returns `(top1_token_id, top1_softmax_prob)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError::Safetensors`] if Metal execution fails.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub fn lm_head_top1(&self, h_last: &Array) -> Result<(u32, f32), NeuralError> {
+        let logits = self
+            .lm_head
+            .forward(h_last)?
+            .reshape(&[self.config.vocab_size as i32])
+            .map_err(mlx_err)?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(mlx_err)?;
+        eval([&logits]).map_err(mlx_err)?;
+        let vals = logits.as_slice::<f32>();
+        if vals.len() <= 2 {
+            return Ok((0, 0.0));
+        }
+        let mut best_idx = 2usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &v) in vals.iter().enumerate().skip(2) {
+            if v > best_val {
+                best_val = v;
+                best_idx = idx;
+            }
+        }
+        let mut sum_exp = 0.0_f64;
+        for &v in vals.iter().skip(2) {
+            sum_exp += f64::from((v - best_val).exp());
+        }
+        let prob = if sum_exp > 0.0 {
+            (1.0 / sum_exp) as f32
+        } else {
+            0.0
+        };
+        Ok((u32::try_from(best_idx).unwrap_or(0), prob))
+    }
+}
+
+/// Seven output classes predicted by [`SmartPunctHead`] matching `train_smart_punct_head.py`.
+pub const SMART_PUNCT_LABELS: [&str; 7] = ["", "，", "。", "？", "！", "、", "；"];
+
+/// Zero-latency (`~1.06 MB` FP16, `< 0.2 ms`) 2-layer MLP head on top of the Tier-1 backbone's
+/// final hidden state predicting post-commit punctuation (`，。？！、；` or `NONE`).
+#[derive(Debug, Clone)]
+pub struct SmartPunctHead {
+    fc1_w_t: Array,
+    fc1_b: Array,
+    fc2_w_t: Array,
+    fc2_b: Array,
+}
+
+impl SmartPunctHead {
+    /// Loads `smart_punct_head_fp16.safetensors` onto Metal unified memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError::Safetensors`] if loading or tensor shapes fail.
+    pub fn load_safetensors(path: &Path) -> Result<Self, NeuralError> {
+        let mut raw = Array::load_safetensors(path).map_err(|e| {
+            NeuralError::Safetensors(format!(
+                "MLX load_safetensors {} failed: {e}",
+                path.display()
+            ))
+        })?;
+        let fc1_w_t = transpose_2d(&take_tensor(&mut raw, "punct_head.fc1.weight")?)?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(mlx_err)?;
+        let fc1_b = take_tensor(&mut raw, "punct_head.fc1.bias")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(mlx_err)?;
+        let fc2_w_t = transpose_2d(&take_tensor(&mut raw, "punct_head.fc2.weight")?)?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(mlx_err)?;
+        let fc2_b = take_tensor(&mut raw, "punct_head.fc2.bias")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(mlx_err)?;
+        eval([&fc1_w_t, &fc1_b, &fc2_w_t, &fc2_b]).map_err(mlx_err)?;
+        Ok(Self {
+            fc1_w_t,
+            fc1_b,
+            fc2_w_t,
+            fc2_b,
+        })
+    }
+
+    /// Predicts `(class_idx, softmax_prob)` from the backbone's final hidden state `[1, 1, D]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError::Safetensors`] if Metal execution fails.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn predict(&self, h_last: &Array) -> Result<(usize, f32), NeuralError> {
+        let hf = h_last.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
+        let h1 = silu(
+            &hf.matmul(&self.fc1_w_t)
+                .map_err(mlx_err)?
+                .add(&self.fc1_b)
+                .map_err(mlx_err)?,
+        )
+        .map_err(mlx_err)?;
+        let logits = h1
+            .matmul(&self.fc2_w_t)
+            .map_err(mlx_err)?
+            .add(&self.fc2_b)
+            .map_err(mlx_err)?
+            .reshape(&[7])
+            .map_err(mlx_err)?;
+        eval([&logits]).map_err(mlx_err)?;
+        let vals = logits.as_slice::<f32>();
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in vals.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        let sum_exp: f64 = vals.iter().map(|&v| f64::from((v - best_v).exp())).sum();
+        let prob = if sum_exp > 0.0 {
+            (1.0 / sum_exp) as f32
+        } else {
+            0.0
+        };
+        Ok((best_i, prob))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EagleConfigJson {
+    #[serde(default = "default_eagle_inter")]
+    inter_size: usize,
+    #[serde(default)]
+    quantization: Option<QuantizationConfig>,
+}
+
+const fn default_eagle_inter() -> usize {
+    2048
+}
+
+/// Single-layer EAGLE recurrent neural ghost-Tab draft head (`~8.27 MB` 4-bit MLX, `~1.5 ms`),
+/// aligned to the `SOUP-50` 12-layer Tier-1 backbone (`80.36%` Top-5 backbone agreement).
+#[derive(Debug, Clone)]
+pub struct EagleGhostHead {
+    fc: MlxLinear,
+    input_norm: Array,
+    qkv_proj: MlxLinear,
+    q_norm: Array,
+    k_norm: Array,
+    o_proj: MlxLinear,
+    post_norm: Array,
+    gate_up_proj: MlxLinear,
+    down_proj: MlxLinear,
+    out_norm: Array,
+    n_heads: i32,
+    n_kv: i32,
+    head_dim: i32,
+    inter_size: i32,
+    eps: f32,
+    rope_theta: f32,
+}
+
+impl EagleGhostHead {
+    /// Loads `eagle_ghost.safetensors` (+ optional `eagle_config.json`) from `model_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError`] if loading or weight fusion fails.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub fn load_dir(model_dir: &Path, base_cfg: &ModelConfig) -> Result<Self, NeuralError> {
+        let cfg_path = model_dir.join("eagle_config.json");
+        let ecfg: EagleConfigJson = if cfg_path.is_file() {
+            serde_json::from_slice(&std::fs::read(&cfg_path)?)?
+        } else {
+            EagleConfigJson {
+                inter_size: 2048,
+                quantization: None,
+            }
+        };
+        let st_path = model_dir.join("eagle_ghost.safetensors");
+        let mut raw = Array::load_safetensors(&st_path).map_err(|e| {
+            NeuralError::Safetensors(format!(
+                "MLX load_safetensors {} failed: {e}",
+                st_path.display()
+            ))
+        })?;
+        let qcfg = ecfg.quantization;
+        let fc = MlxLinear::load(&mut raw, "eagle.fc", qcfg)?;
+        let input_norm = take_tensor(&mut raw, "eagle.input_norm.weight")?;
+        let q_proj = MlxLinear::load(&mut raw, "eagle.q_proj", qcfg)?;
+        let k_proj = MlxLinear::load(&mut raw, "eagle.k_proj", qcfg)?;
+        let v_proj = MlxLinear::load(&mut raw, "eagle.v_proj", qcfg)?;
+        let qkv_proj = MlxLinear::concat_outputs(&[&q_proj, &k_proj, &v_proj])?;
+        let q_norm = take_tensor(&mut raw, "eagle.q_norm.weight")?;
+        let k_norm = take_tensor(&mut raw, "eagle.k_norm.weight")?;
+        let o_proj = MlxLinear::load(&mut raw, "eagle.o_proj", qcfg)?;
+        let post_norm = take_tensor(&mut raw, "eagle.post_norm.weight")?;
+        let gate_proj = MlxLinear::load(&mut raw, "eagle.gate_proj", qcfg)?;
+        let up_proj = MlxLinear::load(&mut raw, "eagle.up_proj", qcfg)?;
+        let gate_up_proj = MlxLinear::concat_outputs(&[&gate_proj, &up_proj])?;
+        let down_proj = MlxLinear::load(&mut raw, "eagle.down_proj", qcfg)?;
+        let out_norm = take_tensor(&mut raw, "eagle.out_norm.weight")?;
+        eval([&input_norm, &q_norm, &k_norm, &post_norm, &out_norm]).map_err(mlx_err)?;
+
+        Ok(Self {
+            fc,
+            input_norm,
+            qkv_proj,
+            q_norm,
+            k_norm,
+            o_proj,
+            post_norm,
+            gate_up_proj,
+            down_proj,
+            out_norm,
+            n_heads: base_cfg.num_attention_heads as i32,
+            n_kv: base_cfg.num_key_value_heads as i32,
+            head_dim: base_cfg.effective_head_dim() as i32,
+            inter_size: ecfg.inter_size as i32,
+            eps: base_cfg.rms_norm_eps,
+            rope_theta: base_cfg.rope_theta,
+        })
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn step_draft(&self, h_hist: &Array, tok_emb_hist: &Array) -> Result<Array, NeuralError> {
+        let seq_len = h_hist.shape()[1];
+        let tok_cast = if tok_emb_hist.dtype() == h_hist.dtype() {
+            tok_emb_hist.clone()
+        } else {
+            tok_emb_hist.as_dtype(h_hist.dtype()).map_err(mlx_err)?
+        };
+        let fused_in = concatenate(&[h_hist, &tok_cast], -1).map_err(mlx_err)?;
+        let x = self.fc.forward(&fused_in)?;
+        let h = rms_norm(&x, Some(&self.input_norm), self.eps).map_err(mlx_err)?;
+
+        let q_out = self.n_heads * self.head_dim;
+        let kv_out = self.n_kv * self.head_dim;
+        let qkv = self.qkv_proj.forward(&h)?;
+        let q_raw = qkv
+            .try_index((.., .., ..q_out))
+            .map_err(mlx_err)?
+            .reshape(&[1, seq_len, self.n_heads, self.head_dim])
+            .map_err(mlx_err)?;
+        let k_raw = qkv
+            .try_index((.., .., q_out..(q_out + kv_out)))
+            .map_err(mlx_err)?
+            .reshape(&[1, seq_len, self.n_kv, self.head_dim])
+            .map_err(mlx_err)?;
+        let v_heads = qkv
+            .try_index((.., .., (q_out + kv_out)..(q_out + kv_out * 2)))
+            .map_err(mlx_err)?
+            .reshape(&[1, seq_len, self.n_kv, self.head_dim])
+            .map_err(mlx_err)?
+            .transpose_axes(&[0, 2, 1, 3])
+            .map_err(mlx_err)?;
+
+        let q_normed = rms_norm(&q_raw, Some(&self.q_norm), self.eps)
+            .map_err(mlx_err)?
+            .transpose_axes(&[0, 2, 1, 3])
+            .map_err(mlx_err)?;
+        let k_normed = rms_norm(&k_raw, Some(&self.k_norm), self.eps)
+            .map_err(mlx_err)?
+            .transpose_axes(&[0, 2, 1, 3])
+            .map_err(mlx_err)?;
+        let q_rope = rope(
+            &q_normed,
+            self.head_dim,
+            false,
+            self.rope_theta,
+            1.0,
+            0,
+            None,
+        )
+        .map_err(mlx_err)?;
+        let k_rope = rope(
+            &k_normed,
+            self.head_dim,
+            false,
+            self.rope_theta,
+            1.0,
+            0,
+            None,
+        )
+        .map_err(mlx_err)?;
+
+        let scale = 1.0_f32 / f32::from(u16::try_from(self.head_dim).unwrap_or(128)).sqrt();
+        let mask = (seq_len > 1).then_some(ScaledDotProductAttentionMask::Causal);
+        let attn = scaled_dot_product_attention(&q_rope, &k_rope, &v_heads, scale, mask, None)
+            .map_err(mlx_err)?
+            .transpose_axes(&[0, 2, 1, 3])
+            .map_err(mlx_err)?
+            .reshape(&[1, seq_len, q_out])
+            .map_err(mlx_err)?;
+        let after_attn = x.add(&self.o_proj.forward(&attn)?).map_err(mlx_err)?;
+
+        let h2 = rms_norm(&after_attn, Some(&self.post_norm), self.eps).map_err(mlx_err)?;
+        let gu = self.gate_up_proj.forward(&h2)?;
+        let gate =
+            silu(&gu.try_index((.., .., ..self.inter_size)).map_err(mlx_err)?).map_err(mlx_err)?;
+        let up = gu
+            .try_index((.., .., self.inter_size..(self.inter_size * 2)))
+            .map_err(mlx_err)?;
+        let mlp = self
+            .down_proj
+            .forward(&gate.multiply(&up).map_err(mlx_err)?)?;
+        let out = rms_norm(
+            &after_attn.add(&mlp).map_err(mlx_err)?,
+            Some(&self.out_norm),
+            self.eps,
+        )
+        .map_err(mlx_err)?;
+        out.try_index((.., (seq_len - 1)..seq_len, ..))
+            .map_err(mlx_err)
+    }
+
+    /// Drafts a high-confidence, anti-repetition `2..=10` char Chinese continuation phrase off
+    /// `h_seq` (`[1, L, D]`), returning `None` whenever confidence or fluency is below threshold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError::Safetensors`] if Metal execution fails.
+    pub fn draft_phrase(
+        &self,
+        backbone: &MlxTransformer,
+        prompt_ids: &[u32],
+        h_seq: &Array,
+        vocab_tokens: &[String],
+    ) -> Result<Option<String>, NeuralError> {
+        const MIN_FIRST_PROB: f32 = 0.12;
+        const MIN_STEP_PROB: f32 = 0.20;
+        const MIN_AVG_PROB: f32 = 0.18;
+        const MAX_EXTRA_STEPS: usize = 3;
+        const MAX_CHARS: usize = 10;
+
+        let seq_len = h_seq.shape()[1];
+        if seq_len < 2 || prompt_ids.len() < 2 {
+            return Ok(None);
+        }
+        let h_last = h_seq
+            .try_index((.., (seq_len - 1)..seq_len, ..))
+            .map_err(mlx_err)?;
+        let (first_tid, p0) = backbone.lm_head_top1(&h_last)?;
+        if p0 < MIN_FIRST_PROB {
+            return Ok(None);
+        }
+        let Some(first_piece) = vocab_tokens.get(first_tid as usize) else {
+            return Ok(None);
+        };
+        if !is_clean_ghost_piece(first_piece) {
+            return Ok(None);
+        }
+
+        let mut drafted_ids = vec![first_tid];
+        let mut out = first_piece.clone();
+        let mut prob_sum = p0;
+
+        let mut cur_h_hist = h_seq.clone();
+        let mut cur_tok_hist: Vec<u32> = Vec::with_capacity(prompt_ids.len() + MAX_EXTRA_STEPS);
+        cur_tok_hist.extend_from_slice(&prompt_ids[1..]);
+        cur_tok_hist.push(first_tid);
+
+        for _ in 0..MAX_EXTRA_STEPS {
+            if out.chars().count() >= MAX_CHARS {
+                break;
+            }
+            let tok_emb = backbone.embed_sequence(&cur_tok_hist)?;
+            let h_new = self.step_draft(&cur_h_hist, &tok_emb)?;
+            let (nxt_tid, p_step) = backbone.lm_head_top1(&h_new)?;
+            if p_step < MIN_STEP_PROB || drafted_ids.contains(&nxt_tid) {
+                break;
+            }
+            let Some(piece) = vocab_tokens.get(nxt_tid as usize) else {
+                break;
+            };
+            if !is_clean_ghost_piece(piece) {
+                break;
+            }
+            if out.chars().count() + piece.chars().count() > MAX_CHARS {
+                break;
+            }
+            out.push_str(piece);
+            drafted_ids.push(nxt_tid);
+            prob_sum += p_step;
+            cur_h_hist = concatenate(&[&cur_h_hist, &h_new], 1).map_err(mlx_err)?;
+            cur_tok_hist.push(nxt_tid);
+        }
+
+        let avg_prob = prob_sum / f32::from(u16::try_from(drafted_ids.len()).unwrap_or(1));
+        let n_chars = out.chars().count();
+        if n_chars >= 2 && avg_prob >= MIN_AVG_PROB {
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn is_clean_ghost_piece(piece: &str) -> bool {
+    if piece.is_empty() || piece.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = piece.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Reject punctuation-bearing tokens so `SmartPunctHead` owns punctuation cleanly and EAGLE
+    // never suggests stray commas or sentence breaks!
+    !trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '，' | '。'
+                | '？'
+                | '！'
+                | '、'
+                | '；'
+                | '：'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '（'
+                | '）'
+                | '《'
+                | '》'
+                | ','
+                | '.'
+                | '?'
+                | '!'
+                | ';'
+                | ':'
+                | '"'
+                | '\''
+                | '('
+                | ')'
+        )
+    })
 }
 
 fn take_tensor(map: &mut HashMap<String, Array>, name: &str) -> Result<Array, NeuralError> {

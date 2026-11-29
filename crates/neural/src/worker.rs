@@ -93,6 +93,33 @@ pub struct RouteAResult {
     pub elapsed_ms: u64,
 }
 
+/// Asynchronous post-commit neural ghost suggestion job (`SmartPunctHead` + `EagleGhostHead`),
+/// strictly lowest priority so it never delays active keystroke decoding.
+#[derive(Debug, Clone)]
+pub struct GhostJob {
+    /// Target session ID.
+    pub session_id: u64,
+    /// Monotonic session generation ID (drops stale ghost if user starts typing).
+    pub generation_id: u64,
+    /// Trailing committed context ending at cursor.
+    pub left_context: String,
+    /// Whether `EAGLE-1L` multi-char phrase continuation is enabled.
+    pub enable_eagle: bool,
+    /// Whether `SmartPunctHead` punctuation prediction is enabled.
+    pub enable_smart_punct: bool,
+}
+
+/// Completed asynchronous post-commit ghost suggestion delivered back to the coordinator.
+#[derive(Debug, Clone)]
+pub struct GhostResult {
+    /// Target session ID.
+    pub session_id: u64,
+    /// Monotonic session generation ID.
+    pub generation_id: u64,
+    /// High-confidence ghost text (`⇥ Tab` to accept).
+    pub ghost_text: String,
+}
+
 enum ActorCmd {
     Async(RerankJob),
     TimedOrAsync {
@@ -117,6 +144,7 @@ enum ActorCmd {
         req: RouteADecodeRequest,
         sync_reply_tx: Sender<Vec<NeuralBeamCandidate>>,
     },
+    Ghost(GhostJob),
     ConfigureTier2 {
         model_dir: Option<PathBuf>,
         config: Tier2Config,
@@ -130,9 +158,11 @@ pub struct AsyncRerankHandle {
     cmd_tx: Sender<ActorCmd>,
     result_rx: Receiver<RerankResult>,
     route_a_result_rx: Receiver<RouteAResult>,
+    ghost_result_rx: Receiver<GhostResult>,
     config: ModelConfig,
     lora_count: usize,
     has_constrained_decoder: bool,
+    has_neural_ghost: bool,
     tier2_active: Arc<AtomicBool>,
 }
 
@@ -160,10 +190,11 @@ impl AsyncRerankHandle {
     ) -> Result<Self, NeuralError> {
         let dir_owned = model_dir.to_path_buf();
         let (init_tx, init_rx) =
-            flume::bounded::<Result<(ModelConfig, usize, bool), NeuralError>>(1);
+            flume::bounded::<Result<(ModelConfig, usize, bool, bool), NeuralError>>(1);
         let (cmd_tx, cmd_rx) = flume::bounded::<ActorCmd>(16);
         let (result_tx, result_rx) = flume::bounded::<RerankResult>(16);
         let (route_a_result_tx, route_a_result_rx) = flume::bounded::<RouteAResult>(16);
+        let (ghost_result_tx, ghost_result_rx) = flume::bounded::<GhostResult>(8);
         let tier2_active = Arc::new(AtomicBool::new(false));
         let tier2_flag = Arc::clone(&tier2_active);
 
@@ -174,6 +205,7 @@ impl AsyncRerankHandle {
                         r.config().clone(),
                         r.lora_count(),
                         r.has_constrained_decoder(),
+                        r.has_smart_punct() || r.has_eagle_ghost(),
                     )));
                     r
                 }
@@ -309,6 +341,7 @@ impl AsyncRerankHandle {
                                         &reply_tx,
                                     );
                                 }
+                                ActorCmd::Ghost(_) => {}
                             }
                         }
                         let bonuses = reranker.score_candidates_with_scoring_mode(
@@ -392,7 +425,8 @@ impl AsyncRerankHandle {
                                 }
                                 ActorCmd::Async(_)
                                 | ActorCmd::TimedOrAsync { .. }
-                                | ActorCmd::RouteATimedOrAsync { .. } => {}
+                                | ActorCmd::RouteATimedOrAsync { .. }
+                                | ActorCmd::Ghost(_) => {}
                             }
                         }
                         let out = run_route_a_request(&mut reranker, &req);
@@ -459,7 +493,9 @@ impl AsyncRerankHandle {
                                         &t2_tx,
                                     );
                                 }
-                                ActorCmd::Async(_) | ActorCmd::TimedOrAsync { .. } => {}
+                                ActorCmd::Async(_)
+                                | ActorCmd::TimedOrAsync { .. }
+                                | ActorCmd::Ghost(_) => {}
                             }
                         }
                         // Phase 1: emit fast Tier-1 Route A candidates immediately (0 ms Tier-2
@@ -523,6 +559,34 @@ impl AsyncRerankHandle {
                             }
                         }
                     }
+                    ActorCmd::Ghost(mut job) => {
+                        // Lowest-priority post-commit ghost prediction: coalesce to latest Ghost
+                        // job, and immediately yield to any real typing command!
+                        let mut preempted = false;
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            match next_cmd {
+                                ActorCmd::Ghost(newer) => job = newer,
+                                other => {
+                                    pending_cmd = Some(other);
+                                    preempted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !preempted
+                            && let Some(ghost_text) = reranker.predict_post_commit_ghost(
+                                &job.left_context,
+                                job.enable_eagle,
+                                job.enable_smart_punct,
+                            )
+                        {
+                            let _ = ghost_result_tx.try_send(GhostResult {
+                                session_id: job.session_id,
+                                generation_id: job.generation_id,
+                                ghost_text,
+                            });
+                        }
+                    }
                     ActorCmd::ConfigureTier2 {
                         model_dir,
                         config,
@@ -542,7 +606,7 @@ impl AsyncRerankHandle {
             }
         });
 
-        let (config, lora_count, has_constrained_decoder) = init_rx
+        let (config, lora_count, has_constrained_decoder, has_neural_ghost) = init_rx
             .recv()
             .map_err(|e| NeuralError::Safetensors(format!("worker init channel closed: {e}")))??;
 
@@ -550,11 +614,38 @@ impl AsyncRerankHandle {
             cmd_tx,
             result_rx,
             route_a_result_rx,
+            ghost_result_rx,
             config,
             lora_count,
             has_constrained_decoder,
+            has_neural_ghost,
             tier2_active,
         })
+    }
+
+    /// Returns `true` when either `SmartPunctHead` or `EagleGhostHead` is loaded on the worker.
+    #[must_use]
+    pub const fn has_neural_ghost(&self) -> bool {
+        self.has_neural_ghost
+    }
+
+    /// Enqueues a non-blocking, lowest-priority post-commit ghost suggestion job.
+    #[must_use]
+    pub fn try_submit_ghost(&self, job: GhostJob) -> bool {
+        if !self.has_neural_ghost {
+            return false;
+        }
+        self.cmd_tx.try_send(ActorCmd::Ghost(job)).is_ok()
+    }
+
+    /// Drains all completed post-commit ghost suggestions from the Metal GPU worker.
+    #[must_use]
+    pub fn drain_ghost_results(&self) -> Vec<GhostResult> {
+        let mut out = Vec::new();
+        while let Ok(res) = self.ghost_result_rx.try_recv() {
+            out.push(res);
+        }
+        out
     }
 
     /// Hot-mounts or unloads an optional local Tier-2 MLX reranker (`Qwen3-1.7B/4B-Base` 4-bit) on

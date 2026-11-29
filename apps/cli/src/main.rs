@@ -101,10 +101,10 @@ enum Commands {
         #[arg(long)]
         tier2: Option<PathBuf>,
         /// Confidence margin threshold for escalating to Tier-2 (`score[0] - score[1] < margin`).
-        #[arg(long, default_value_t = 3.0)]
+        #[arg(long, default_value_t = 2.2)]
         tier2_margin: f32,
-        /// Tier-2 LM interpolation weight (`0.65` => `0.35 * Tier1 + 0.65 * Tier2`).
-        #[arg(long, default_value_t = 0.65)]
+        /// Tier-2 LM interpolation weight (`0.45` => `0.55 * Tier1 + 0.45 * Tier2`).
+        #[arg(long, default_value_t = 0.45)]
         tier2_alpha: f32,
         /// Use Route A (first-principles Pinyin-constrained autoregressive neural beam search).
         #[arg(long, default_value_t = false)]
@@ -243,10 +243,10 @@ enum Commands {
         #[arg(long)]
         tier2: Option<PathBuf>,
         /// Confidence margin threshold for escalating to Tier-2 (`score[0] - score[1] < margin`).
-        #[arg(long, default_value_t = 3.0)]
+        #[arg(long, default_value_t = 2.2)]
         tier2_margin: f32,
-        /// Tier-2 LM interpolation weight (`0.65` => `0.35 * Tier1 + 0.65 * Tier2`).
-        #[arg(long, default_value_t = 0.65)]
+        /// Tier-2 LM interpolation weight (`0.45` => `0.55 * Tier1 + 0.45 * Tier2`).
+        #[arg(long, default_value_t = 0.45)]
         tier2_alpha: f32,
         /// Disable the `{的, 地, 得}` grammatical guard on Tier-2 (for ablation).
         #[arg(long, default_value_t = false)]

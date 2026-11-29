@@ -363,6 +363,8 @@ def train_one_lora(
     batch_size: int = 32,
     lr: float = 4e-4,
     device: torch.device = torch.device("cuda"),
+    snlm_log_z: float | None = None,
+    snlm_lambda: float = 0.25,
 ) -> None:
     model.reset_lora()
     params = [p for p in model.parameters() if p.requires_grad]
@@ -404,7 +406,12 @@ def train_one_lora(
         idx = torch.randint(0, train_blocks.shape[0], (batch_size,))
         batch = train_blocks[idx].to(device, non_blocking=True)
         logits = model.forward_logits(batch[:, :-1], cos, sin)
-        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), batch[:, 1:].reshape(-1))
+        ce_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), batch[:, 1:].reshape(-1))
+        if snlm_log_z is not None and snlm_lambda > 0.0:
+            log_z = torch.logsumexp(logits, dim=-1)
+            loss = ce_loss + snlm_lambda * (log_z - snlm_log_z).pow(2).mean()
+        else:
+            loss = ce_loss
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -431,6 +438,12 @@ def train_one_lora(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--layers-st", type=Path, default=Path("/content/layers_6l_fp16.safetensors"))
+    parser.add_argument(
+        "--student-dir",
+        type=Path,
+        default=None,
+        help="Optional FP16 student directory containing student_fp16.safetensors (with fine-tuned embed_tokens), config.json, and vocab.json.",
+    )
     parser.add_argument(
         "--q4-model-dir",
         type=Path,
@@ -466,7 +479,19 @@ def main() -> None:
 
     vocab_strings = json.loads(args.vocab.read_text(encoding="utf-8"))
 
-    if args.q4_model_dir is not None and (args.q4_model_dir / "model.safetensors").exists():
+    if args.student_dir is not None and (args.student_dir / "student_fp16.safetensors").exists():
+        orig_cfg = json.loads((args.student_dir / "config.json").read_text(encoding="utf-8"))
+        vocab_path = args.student_dir / "vocab.json"
+        if vocab_path.exists():
+            vocab_strings = json.loads(vocab_path.read_text(encoding="utf-8"))
+        student_st = load_file(str(args.student_dir / "student_fp16.safetensors"))
+        embed_pruned = student_st["model.embed_tokens.weight"].contiguous()
+        print(
+            f"Loaded FP16 student manifold from {args.student_dir} "
+            f"(layers={orig_cfg.get('num_hidden_layers')}, snlm_log_z={orig_cfg.get('snlm_log_z')})",
+            flush=True,
+        )
+    elif args.q4_model_dir is not None and (args.q4_model_dir / "model.safetensors").exists():
         import mlx.core as mx
         import numpy as np
 
@@ -557,6 +582,10 @@ def main() -> None:
     model = Qwen3FrozenBaseWithLora(
         student_st, embed_pruned, orig_cfg, rank=args.rank, compute_dtype=compute_dtype
     ).to(device)
+    snlm_log_z = orig_cfg.get("snlm_log_z")
+    if snlm_log_z is not None:
+        snlm_log_z = float(snlm_log_z)
+        print(f"SNLM anchor enabled for LoRA training: snlm_log_z={snlm_log_z:.4f}", flush=True)
     cos, sin = build_rope_cache(256, orig_cfg["head_dim"], float(orig_cfg["rope_theta"]), device)
     compact_tok = GreedyCompactTokenizer(vocab_strings)
 
@@ -573,6 +602,7 @@ def main() -> None:
             steps=args.steps,
             batch_size=args.batch_size,
             device=device,
+            snlm_log_z=snlm_log_z,
         )
 
     if args.tech_txt.exists():
@@ -590,6 +620,7 @@ def main() -> None:
             batch_size=args.batch_size,
             lr=6e-5,
             device=device,
+            snlm_log_z=snlm_log_z,
         )
 
     if args.private_txt.exists() and not args.only_tech:
@@ -607,6 +638,7 @@ def main() -> None:
             batch_size=args.batch_size,
             lr=3e-4,
             device=device,
+            snlm_log_z=snlm_log_z,
         )
 
 
