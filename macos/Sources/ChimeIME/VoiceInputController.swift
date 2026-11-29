@@ -78,59 +78,157 @@ struct VoiceSnapshotDTO: Decodable {
     let limit_reached: Bool
 }
 
-/// Feeds one audio tap buffer into `AVAudioConverter` once without terminating resampler state.
-private final class OneShotAudioFeeder: @unchecked Sendable {
-    private var buffer: AVAudioPCMBuffer?
+/// Extracts mono `f32` PCM from any hardware audio format (1..N channels, float32/int16/int32,
+/// interleaved or planar) and resamples cleanly to `16 kHz` with boxcar anti-aliasing.
+///
+/// Avoids `AVAudioConverter` channel-layout pitfalls on multi-channel USB/Studio Display mics and
+/// Bluetooth HFP sample-rate switches.
+public enum VoiceAudioResampler {
+    /// Downmixes and resamples `samples` (mono `f32` at `sourceRate`) to `targetRate`.
+    public static func resampleMono(
+        _ mono: [Float],
+        sourceRate: Double,
+        targetRate: Double = 16_000
+    ) -> [Float] {
+        guard !mono.isEmpty, sourceRate.isFinite, sourceRate > 0, targetRate.isFinite, targetRate > 0 else {
+            return []
+        }
+        if abs(sourceRate - targetRate) < 1.0 {
+            return mono
+        }
+        let ratio = sourceRate / targetRate
+        let outCount = Int((Double(mono.count) / ratio).rounded(.down))
+        guard outCount > 0 else { return [] }
 
-    init(_ buffer: AVAudioPCMBuffer) {
-        self.buffer = buffer
+        var out = [Float]()
+        out.reserveCapacity(outCount)
+        if ratio > 1.25 {
+            // Boxcar anti-aliased decimation (e.g. 48 kHz -> 16 kHz averages 3 source samples).
+            for i in 0..<outCount {
+                let start = Int(floor(Double(i) * ratio))
+                let end = min(mono.count, max(start + 1, Int(ceil(Double(i + 1) * ratio))))
+                var sum: Float = 0
+                for j in start..<end {
+                    sum += mono[j]
+                }
+                out.append(sum / Float(end - start))
+            }
+        } else {
+            let maxIdx = mono.count - 1
+            for i in 0..<outCount {
+                let pos = Double(i) * ratio
+                let idx = min(maxIdx, Int(pos))
+                let next = min(maxIdx, idx + 1)
+                let frac = Float(pos - Double(idx))
+                out.append(mono[idx] * (1 - frac) + mono[next] * frac)
+            }
+        }
+        return out
     }
 
-    func next(_ outStatus: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
-        guard let buffer else {
-            outStatus.pointee = .noDataNow
-            return nil
+    static func extractMonoFloat(_ buffer: AVAudioPCMBuffer) -> [Float] {
+        let frames = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        guard frames > 0, channels > 0 else { return [] }
+
+        var mono = [Float](repeating: 0, count: frames)
+        let invCh = 1.0 / Float(channels)
+        let interleaved = buffer.format.isInterleaved
+
+        if let floatData = buffer.floatChannelData {
+            if interleaved {
+                let ptr = floatData[0]
+                for i in 0..<frames {
+                    var acc: Float = 0
+                    let base = i * channels
+                    for c in 0..<channels {
+                        acc += ptr[base + c]
+                    }
+                    mono[i] = acc * invCh
+                }
+            } else {
+                for c in 0..<channels {
+                    let ch = floatData[c]
+                    for i in 0..<frames {
+                        mono[i] += ch[i] * invCh
+                    }
+                }
+            }
+            return mono
         }
-        self.buffer = nil
-        outStatus.pointee = .haveData
-        return buffer
+
+        if let i16Data = buffer.int16ChannelData {
+            let scale = invCh / 32768.0
+            if interleaved {
+                let ptr = i16Data[0]
+                for i in 0..<frames {
+                    var acc: Float = 0
+                    let base = i * channels
+                    for c in 0..<channels {
+                        acc += Float(ptr[base + c])
+                    }
+                    mono[i] = acc * scale
+                }
+            } else {
+                for c in 0..<channels {
+                    let ch = i16Data[c]
+                    for i in 0..<frames {
+                        mono[i] += Float(ch[i]) * scale
+                    }
+                }
+            }
+            return mono
+        }
+
+        if let i32Data = buffer.int32ChannelData {
+            let scale = invCh / 2_147_483_648.0
+            if interleaved {
+                let ptr = i32Data[0]
+                for i in 0..<frames {
+                    var acc: Float = 0
+                    let base = i * channels
+                    for c in 0..<channels {
+                        acc += Float(ptr[base + c])
+                    }
+                    mono[i] = acc * scale
+                }
+            } else {
+                for c in 0..<channels {
+                    let ch = i32Data[c]
+                    for i in 0..<frames {
+                        mono[i] += Float(ch[i]) * scale
+                    }
+                }
+            }
+            return mono
+        }
+
+        return []
     }
 }
 
 /// Resamples realtime microphone buffers to `16 kHz` mono `f32` and pushes them to Rust without blocking.
 private final class VoicePCMSink: @unchecked Sendable {
-    private let converter: AVAudioConverter
-    private let outFormat: AVAudioFormat
-    private let ratio: Double
     private let handle: OpaquePointer
 
-    init?(inputFormat: AVAudioFormat, handle: OpaquePointer) {
-        guard let out = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: ChimeVoiceController.sampleRate,
-            channels: 1,
-            interleaved: false
-        ),
-            let conv = AVAudioConverter(from: inputFormat, to: out)
-        else {
-            return nil
-        }
-        self.converter = conv
-        self.outFormat = out
-        self.ratio = out.sampleRate / inputFormat.sampleRate
+    init(handle: OpaquePointer) {
         self.handle = handle
     }
 
     func consume(_ buffer: AVAudioPCMBuffer) {
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-        guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return }
-        let feeder = OneShotAudioFeeder(buffer)
-        var error: NSError?
-        let status = converter.convert(to: out, error: &error) { _, outStatus in
-            feeder.next(outStatus)
+        let rate = buffer.format.sampleRate
+        guard rate.isFinite, rate > 0, buffer.frameLength > 0 else { return }
+        let mono = VoiceAudioResampler.extractMonoFloat(buffer)
+        let resampled = VoiceAudioResampler.resampleMono(
+            mono,
+            sourceRate: rate,
+            targetRate: ChimeVoiceController.sampleRate
+        )
+        guard !resampled.isEmpty else { return }
+        resampled.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            chime_voice_push_pcm(handle, base, ptr.count)
         }
-        guard status != .error, out.frameLength > 0, let channel = out.floatChannelData?[0] else { return }
-        chime_voice_push_pcm(handle, channel, Int(out.frameLength))
     }
 
     nonisolated static func makeTapBlock(_ sink: VoicePCMSink) -> AVAudioNodeTapBlock {
@@ -140,47 +238,72 @@ private final class VoicePCMSink: @unchecked Sendable {
 
 private enum VoiceCaptureError: LocalizedError {
     case noInputDevice
-    case unsupportedFormat
+    case objcException(String)
 
     var errorDescription: String? {
         switch self {
         case .noInputDevice: "没有可用的麦克风输入设备"
-        case .unsupportedFormat: "麦克风音频格式无法转换为 16 kHz 单声道"
+        case .objcException(let reason): reason
         }
     }
 }
 
-/// Owns a fresh `AVAudioEngine` per recording so AirPods / USB mic switches are picked up cleanly.
+/// Owns a fresh `AVAudioEngine` per recording so AirPods / USB mic switches are picked up cleanly,
+/// with Objective-C `@try/@catch` guards so hardware audio faults never crash the IME daemon.
 @MainActor
 private final class VoiceAudioCapture {
     private var engine: AVAudioEngine?
 
     func start(handle: OpaquePointer) throws {
         stop()
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
+        guard AVCaptureDevice.default(for: .audio) != nil else {
             throw VoiceCaptureError.noInputDevice
         }
-        guard let sink = VoicePCMSink(inputFormat: format, handle: handle) else {
-            throw VoiceCaptureError.unsupportedFormat
+
+        let engine = AVAudioEngine()
+        let sink = VoicePCMSink(handle: handle)
+        var startError: Error?
+        var objcErr: NSError?
+
+        let ok = chime_objc_try({
+            let input = engine.inputNode
+            let hwFormat = input.inputFormat(forBus: 0)
+            guard hwFormat.sampleRate.isFinite, hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+                startError = VoiceCaptureError.noInputDevice
+                return
+            }
+            // Passing `format: nil` adopts the live hardware bus format and prevents CoreAudio
+            // sample-rate / channel-count mismatch `NSException`s on Bluetooth & multi-channel mics.
+            input.installTap(onBus: 0, bufferSize: 1024, format: nil, block: VoicePCMSink.makeTapBlock(sink))
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                input.removeTap(onBus: 0)
+                startError = error
+            }
+        }, &objcErr)
+
+        if !ok {
+            let reason = objcErr?.localizedDescription ?? "音频输入初始化异常"
+            _ = chime_objc_try({
+                engine.stop()
+                engine.inputNode.removeTap(onBus: 0)
+            }, nil)
+            throw VoiceCaptureError.objcException(reason)
         }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: VoicePCMSink.makeTapBlock(sink))
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            throw error
+        if let startError {
+            throw startError
         }
         self.engine = engine
     }
 
     func stop() {
         guard let engine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        _ = chime_objc_try({
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }, nil)
         self.engine = nil
     }
 }
@@ -206,7 +329,7 @@ public final class ChimeVoiceController {
         case finishing
     }
 
-    private static let holdThreshold: Duration = .milliseconds(280)
+    private static let holdThreshold: Duration = .milliseconds(220)
     private static let escKeyCode: UInt16 = 0x35
 
     private let handle: OpaquePointer?
@@ -428,7 +551,7 @@ public final class ChimeVoiceController {
                 anchor: caret,
                 isError: false
             )
-            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            Task { _ = await AVCaptureDevice.requestAccess(for: .audio) }
             return
         default:
             phase = .idle
@@ -497,7 +620,7 @@ public final class ChimeVoiceController {
         lastText = ""
         phase = .recording
         voiceLog.info("voice dictation recording started")
-        VoiceInputPanel.shared.present(anchor: caret, hint: recordingHint(spec: spec, elapsedMs: 0))
+        VoiceInputPanel.shared.present(anchor: caret, hotkeyLabel: spec.label)
         startPolling()
     }
 
@@ -559,7 +682,7 @@ public final class ChimeVoiceController {
         pollTask?.cancel()
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(60))
+                try? await Task.sleep(for: .milliseconds(33))
                 guard let self, !Task.isCancelled else { return }
                 if !self.tick() {
                     return
@@ -608,18 +731,12 @@ public final class ChimeVoiceController {
             showInlinePreview(snap.text)
         }
 
-        let hint: String = if let error = snap.error {
-            "⚠︎ \(error)"
-        } else if phase == .recording, let spec = activeSpec {
-            recordingHint(spec: spec, elapsedMs: snap.elapsed_ms)
-        } else {
-            "生成最终稿中… · Esc 取消"
-        }
         VoiceInputPanel.shared.update(
             text: snap.text,
             level: snap.level,
-            hint: hint,
-            isError: snap.error != nil,
+            elapsedMs: snap.elapsed_ms,
+            hotkeyLabel: activeSpec?.label ?? "右 ⌥",
+            errorMessage: snap.error.map { "⚠︎ \($0)" },
             listening: phase == .recording
         )
         return true
@@ -637,12 +754,6 @@ public final class ChimeVoiceController {
             replacementRange: NSRange(location: NSNotFound, length: 0)
         )
         hasMarkedText = !text.isEmpty
-    }
-
-    private func recordingHint(spec: VoiceHotkeySpec, elapsedMs: UInt64) -> String {
-        let secs = Int(elapsedMs / 1000)
-        let timer = String(format: "%d:%02d", secs / 60, secs % 60)
-        return "离线聆听中 \(timer) · 松开 \(spec.label) 上屏 · Esc 取消"
     }
 
     private func snapshot(_ handle: OpaquePointer) -> VoiceSnapshotDTO? {

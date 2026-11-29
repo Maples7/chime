@@ -236,4 +236,14 @@ final class ClientInputTests: XCTestCase {
         XCTAssertTrue(rightOpt.hasOtherChordModifiers([.option, .command]))
         XCTAssertFalse(rightOpt.hasOtherChordModifiers([.option]))
     }
+
+    func testVoiceAudioResamplerHandlesStandardAndDegenerateRates() {
+        let src48k = (0..<480).map { Float($0) / 480.0 }
+        let out16k = VoiceAudioResampler.resampleMono(src48k, sourceRate: 48_000, targetRate: 16_000)
+        XCTAssertEqual(out16k.count, 160)
+        XCTAssertEqual(VoiceAudioResampler.resampleMono(src48k, sourceRate: 16_000, targetRate: 16_000).count, 480)
+        XCTAssertTrue(VoiceAudioResampler.resampleMono(src48k, sourceRate: 0).isEmpty)
+        XCTAssertTrue(VoiceAudioResampler.resampleMono(src48k, sourceRate: .nan).isEmpty)
+        XCTAssertTrue(VoiceAudioResampler.resampleMono([], sourceRate: 48_000).isEmpty)
+    }
 }

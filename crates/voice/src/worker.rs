@@ -23,16 +23,16 @@ use crate::{
 
 /// Default idle warm-residency timeout (`120` seconds) before the worker exits to reclaim RAM.
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 120;
-/// Minimum interval between incremental streaming preview decodes.
-const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(550);
-/// Minimum newly captured audio (`0.5 s`) before triggering another live preview decode.
-const STREAM_MIN_NEW_SAMPLES: usize = SAMPLE_RATE / 2;
-/// Maximum active audio window (`24 s`) before committing a low-energy prefix chunk.
-const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 24;
-/// Minimum prefix chunk length when rolling a long utterance (`16 s`).
-const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 16;
-/// Maximum split search point (`22 s`).
-const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 22;
+/// Minimum interval between incremental streaming preview decodes (`220 ms` for snappy live words).
+const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(220);
+/// Minimum newly captured audio (`0.25 s`) before triggering another live preview decode.
+const STREAM_MIN_NEW_SAMPLES: usize = SAMPLE_RATE / 4;
+/// Maximum active audio window (`16 s`) before committing a low-energy prefix chunk.
+const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 16;
+/// Minimum prefix chunk length when rolling a long utterance (`10 s`).
+const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 10;
+/// Maximum split search point (`14 s`).
+const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 14;
 
 struct ActiveUtterance {
     system_prompt: String,
@@ -185,6 +185,11 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                     max_record_secs,
                 ));
                 write_json_frame(&mut stdout, &WorkerMsg::Ready)?;
+                if needs_load && let Some(eng) = engine.as_ref() {
+                    // Pre-compile Metal shaders immediately after Ready while the user is still
+                    // speaking their first ~250 ms syllable.
+                    eng.warmup();
+                }
             }
             InboundHostFrame::Control(HostMsg::AudioChunk) => {}
             InboundHostFrame::Pcm(mut samples) => {
@@ -236,7 +241,9 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                     {
                         utt.last_preview_samples = utt.active_pcm.len();
                         utt.last_preview_at = Instant::now();
-                        match eng.transcribe(&utt.active_pcm, &utt.system_prompt, 160) {
+                        let approx_secs = utt.active_pcm.len().div_ceil(SAMPLE_RATE);
+                        let preview_budget = (approx_secs * 14).clamp(32, 160);
+                        match eng.transcribe(&utt.active_pcm, &utt.system_prompt, preview_budget) {
                             Ok(tail) => {
                                 let combined = clean_transcript(&utt.join_with_prefix(&tail));
                                 if combined != utt.last_emitted {
