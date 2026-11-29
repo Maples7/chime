@@ -1,4 +1,4 @@
-// Pure-vector publication figures for Chime Paper v2 (zero raster bitmaps).
+// Pure-vector publication figures for Chime Paper v3 (zero raster bitmaps).
 
 #let ink = rgb("#18181b")
 #let muted = rgb("#52525b")
@@ -23,30 +23,30 @@
   fill: fill-c,
   stroke: 0.8pt + stroke-c,
   radius: 5pt,
-  inset: (x: 6.5pt, y: 5.5pt),
+  inset: (x: 6.2pt, y: 5.2pt),
 )[
   #set par(justify: false, leading: 0.42em)
   #set text(hyphenate: false)
-  #text(size: 7.8pt, weight: "bold", fill: stroke-c)[#title]
+  #text(size: 7.7pt, weight: "bold", fill: stroke-c)[#title]
   #if subtitle != "" [
-    #h(2.5pt)
-    #text(size: 6.4pt, fill: muted)[(#subtitle)]
+    #h(2.2pt)
+    #text(size: 6.2pt, fill: muted)[(#subtitle)]
   ]
-  #v(2.5pt)
-  #text(size: 7.0pt, fill: ink)[#body]
+  #v(2.4pt)
+  #text(size: 6.9pt, fill: ink)[#body]
 ]
 
 #let fig-architecture() = block(
   width: 100%,
   stroke: 0.6pt + border-col,
   radius: 6pt,
-  inset: 9pt,
+  inset: 8.5pt,
   fill: white,
 )[
   #set par(justify: false, leading: 0.42em)
-  #show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.90em)
+  #show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.89em)
   #grid(
-    columns: (1.02fr, 11pt, 1.48fr, 11pt, 1.40fr, 11pt, 0.96fr),
+    columns: (0.98fr, 10pt, 1.48fr, 10pt, 1.50fr, 10pt, 0.94fr),
     align: (left + horizon, center + horizon, left + horizon, center + horizon, left + horizon, center + horizon, left + horizon),
     arch-box(
       "1. Fast Path",
@@ -61,50 +61,50 @@
       teal-soft,
       teal,
     ),
-    text(size: 10.5pt, weight: "bold", fill: teal)[$arrow.r$],
+    text(size: 10pt, weight: "bold", fill: teal)[$arrow.r$],
     arch-box(
-      "2. Tier-1 Route A Beam Search",
-      "190.3 MB · BI-18L e8_l4",
+      "2. Tier-1 Route A + SNLM",
+      "139.6 MB · BI-12L SOUP-50",
       [
         • Syllable-sync `TokenPinyinIndex` (36K)\
-        • Exact Bayesian $log P_"LM" + log P_"chan"$\
-        • Exact BPE `logaddexp` + Dual-Proposal\
-        • Lossless `RouteABeamCache` (`src_pos`)\
-        • Surprisal-spike rescue + Multi-LoRA
+        • Native Metal *SNLM* sparse gather ($M$ rows)\
+        • Exact BPE `logaddexp` + `RouteABeamCache`\
+        • Surprisal-spike rescue + Dual-Proposal\
+        • 12L SNLM-anchored Multi-LoRA (4.1 MB)
       ],
       blue-soft,
       blue,
     ),
-    text(size: 10.5pt, weight: "bold", fill: blue)[$arrow.r$],
+    text(size: 10pt, weight: "bold", fill: blue)[$arrow.r$],
     arch-box(
-      "3. Confidence-Gated Tier-2",
-      "Opt-in · 18.7% Escalation",
+      "3. Shared Heads & <500 MB T2",
+      "Async + 14.8% Gate",
       [
-        • Gate: $s_1 - s_2 < tau$ ($tau = 3.0$)\
-        • Local 4-bit `Qwen3-1.7B/4B-Base`\
-        • Single batched `[5, L]` Metal pass\
-        • Shared `MlxPrefixCache` + linear blend\
-        • `{的, 地, 得}` grammatical guard
+        • Async `EAGLE-1L` Ghost Tab (8.3 MB 4b)\
+        • Async `SmartPunct` (1.1 MB, $<0.2$ ms)\
+        • Opt. `14B-BI-16L` QAT (481 MB, $tau=2.2$)\
+        • Batched `[5, L]` pass + `{的, 地, 得}` guard\
+        • 5-min idle auto-unload (0 MB idle RAM)
       ],
       violet-soft,
       violet,
     ),
-    text(size: 10.5pt, weight: "bold", fill: violet)[$arrow.r$],
+    text(size: 10pt, weight: "bold", fill: violet)[$arrow.r$],
     arch-box(
       "4. Zero-Jitter UI",
       "Swift 6 IMK",
       [
         • Session anchor lock\
         • 60 ms slot-\#1 freeze\
-        • SQLite WAL habits\
-        • Offline Emoji / `Tab`\
+        • Instant key preemption\
+        • Post-commit `Tab` pill\
         • 0-byte telemetry
       ],
       emerald-soft,
       emerald,
     ),
   )
-  #v(5.5pt)
+  #v(5.2pt)
   #block(
     width: 100%,
     fill: amber-soft,
@@ -113,20 +113,20 @@
     inset: (x: 8pt, y: 4.2pt),
   )[
     #set par(justify: true, leading: 0.42em)
-    #text(size: 7.0pt, fill: ink)[
-      *Dual Co-Design & Zero Default Bloat*: Pluggable `.imepack` cartridges (`classics-poetry`, `tech-developer`, air-gapped `personal-style`) co-mount `pack.imedict` into Fast Path and 18L Rank-8 `LoRA` into Tier-1 via Rank-Stacked GEMMs. Tier-2 is strictly opt-in (zero footprint in the 192 MB base `.pkg`) and runs natively in pure Rust + `mlx-rs` with live hot-mount on the dedicated Metal GPU actor thread.
+    #text(size: 6.95pt, fill: ink)[
+      *Smaller Full Bundle & Shared-State Co-Design*: Pruning Tier-1 from 18L (190.3 MB) to 12L `SOUP-50 + SNLM` (139.6 MB) shrinks the entire Apple-notarized `.pkg` from 192 MB to *154 MB* ($-38$ MB) even with `EAGLE-1L` (8.3 MB) and `SmartPunctHead` (1.1 MB) bundled inside. Both predictive heads reuse Tier-1's final hidden state $h_t$ at lowest async priority (preempted on any new keystroke), while optional `14B-BI-16L` Tier-2 (481.3 MB) mounts cleanly on the dedicated Metal actor with zero default footprint.
     ]
   ]
 ]
 
-#let fig-evolution-and-twotier(holdout10k_t2: 85.00) = {
+#let fig-evolution-and-pareto() = {
   set par(justify: false, leading: 0.42em)
-  show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.90em)
+  show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.89em)
   grid(
     columns: (1.06fr, 0.94fr),
     gutter: 11pt,
 
-    // Panel (a): Multi-Generation Accuracy Trajectory (v0.8 -> v0.16)
+    // Panel (a): Multi-Generation Accuracy Trajectory (v0.8 -> v0.17.0)
     block(
       width: 100%,
       stroke: 0.6pt + border-col,
@@ -135,90 +135,96 @@
       fill: white,
     )[
       #align(center)[
-        #text(size: 7.6pt, weight: "bold", fill: ink)[(a) End-to-End Top-1 Accuracy Across Generations (%)]
+        #text(size: 7.5pt, weight: "bold", fill: ink)[(a) End-to-End Top-1 Accuracy Across Generations (%)]
       ]
       #v(4pt)
-      #let w = 216pt
+      #let w = 220pt
       #let h = 118pt
       #let ymin = 62.0
-      #let ymax = 98.0
+      #let ymax = 99.0
+      #let nsteps = 7.0
       #align(center)[
-        #box(width: w + 28pt, height: h + 26pt)[
+        #box(width: w + 28pt, height: h + 28pt)[
           #for (val, lbl) in ((65.0, "65"), (70.0, "70"), (75.0, "75"), (80.0, "80"), (85.0, "85"), (90.0, "90"), (95.0, "95")) {
             let y = h - ((val - ymin) / (ymax - ymin)) * h
             place(dx: 24pt, dy: y, line(length: w, stroke: 0.4pt + rgb("#e4e4e7")))
-            place(dx: 0pt, dy: y - 4pt, box(width: 20pt, align(right, text(size: 6.3pt, fill: muted)[#lbl])))
+            place(dx: 0pt, dy: y - 4pt, box(width: 20pt, align(right, text(size: 6.2pt, fill: muted)[#lbl])))
           }
-          // Vertical divider: Stage-2 Rerank -> Route A Beam Search
-          #let x_routea = 24pt + (1.5 / 6.0) * w
-          #place(dx: x_routea, dy: 0pt, line(end: (0pt, h), stroke: (thickness: 0.7pt, paint: amber, dash: "dashed")))
-          #place(dx: x_routea + 3pt, dy: 3pt, text(size: 5.8pt, fill: amber, weight: "bold")[Route A paradigm])
+          // Vertical divider: Stage-2 Rerank -> Route A
+          #let x_routea = 24pt + (1.5 / nsteps) * w
+          #place(dx: x_routea, dy: 0pt, line(end: (0pt, h), stroke: (thickness: 0.65pt, paint: amber, dash: "dashed")))
+          #place(dx: x_routea + 2.5pt, dy: 2.5pt, text(size: 5.5pt, fill: amber, weight: "bold")[Route A])
+
+          // Vertical divider: BI-12L SNLM era
+          #let x_v17 = 24pt + (5.5 / nsteps) * w
+          #place(dx: x_v17, dy: 0pt, line(end: (0pt, h), stroke: (thickness: 0.65pt, paint: teal, dash: "dashed")))
+          #place(dx: x_v17 + 2.5pt, dy: 2.5pt, text(size: 5.5pt, fill: teal, weight: "bold")[v0.17])
 
           // Axes
           #place(dx: 24pt, dy: 0pt, line(end: (0pt, h), stroke: 0.7pt + ink))
           #place(dx: 24pt, dy: h, line(length: w, stroke: 0.7pt + ink))
 
-          #let labels = ("v0.8\n6L", "v0.12\n8L", "v0.13\n8L-A", "v0.14\n28L", "v0.15.0\nBI-18L", "v0.15.5\nDec.", "v0.16\n2-Tier")
-          #for i in range(0, 7) {
-            let x = 24pt + (i / 6.0) * w
-            place(dx: x - 14pt, dy: h + 3pt, box(width: 28pt, align(center, text(size: 5.7pt, fill: muted)[#labels.at(i)])))
+          #let labels = ("v0.8\n6L", "v0.12\n8L", "v0.13\n8L-A", "v0.14\n28L", "v0.15.5\n18L", "v0.16\n+4B", "v0.17\n12L", "v0.17\n+16L")
+          #for i in range(0, 8) {
+            let x = 24pt + (i / nsteps) * w
+            place(dx: x - 13.5pt, dy: h + 3pt, box(width: 27pt, align(center, text(size: 5.3pt, fill: muted)[#labels.at(i)])))
           }
 
-          // Dev-1258 (blue)
-          #let dev = ((0, 85.85), (1, 89.51), (2, 91.49), (3, 93.16), (4, 93.80), (5, 95.31), (6, 95.63))
-          // Blind Holdout-1010 (emerald)
-          #let h1k = ((0, 71.39), (1, 75.84), (2, 83.66), (3, 90.00), (4, 90.59), (5, 92.28), (6, 94.36))
-          // Blind Holdout-10K (violet, from v0.12 onward)
-          #let h10k = ((1, 66.45), (2, 75.31), (3, 79.70), (4, 80.93), (5, 81.55), (6, holdout10k_t2))
+          // Dev-1258 (blue dashed)
+          #let dev = ((0, 85.85), (1, 89.51), (2, 91.49), (3, 93.16), (4, 95.31), (5, 95.63), (6, 95.31), (7, 96.26))
+          // Blind Holdout-1010 (emerald solid)
+          #let h1k = ((0, 71.39), (1, 75.84), (2, 83.66), (3, 90.00), (4, 92.28), (5, 94.36), (6, 93.76), (7, 94.36))
+          // Blind Holdout-10K (violet solid, solo v0.17 12L = 82.07%)
+          #let h10k = ((1, 66.45), (2, 75.31), (3, 79.70), (4, 81.55), (5, 84.58), (6, 82.07))
 
           #for i in range(0, dev.len() - 1) {
             let (x1i, v1) = dev.at(i)
             let (x2i, v2) = dev.at(i + 1)
             place(line(
-              start: (24pt + (x1i / 6.0) * w, h - ((v1 - ymin) / (ymax - ymin)) * h),
-              end: (24pt + (x2i / 6.0) * w, h - ((v2 - ymin) / (ymax - ymin)) * h),
-              stroke: (thickness: 1.15pt, paint: blue, dash: "densely-dashed"),
+              start: (24pt + (x1i / nsteps) * w, h - ((v1 - ymin) / (ymax - ymin)) * h),
+              end: (24pt + (x2i / nsteps) * w, h - ((v2 - ymin) / (ymax - ymin)) * h),
+              stroke: (thickness: 1.1pt, paint: blue, dash: "densely-dashed"),
             ))
           }
           #for (xi, v) in dev {
-            place(dx: 24pt + (xi / 6.0) * w - 1.9pt, dy: h - ((v - ymin) / (ymax - ymin)) * h - 1.9pt, rect(width: 3.8pt, height: 3.8pt, fill: blue))
+            place(dx: 24pt + (xi / nsteps) * w - 1.8pt, dy: h - ((v - ymin) / (ymax - ymin)) * h - 1.8pt, rect(width: 3.6pt, height: 3.6pt, fill: blue))
           }
 
           #for i in range(0, h1k.len() - 1) {
             let (x1i, v1) = h1k.at(i)
             let (x2i, v2) = h1k.at(i + 1)
             place(line(
-              start: (24pt + (x1i / 6.0) * w, h - ((v1 - ymin) / (ymax - ymin)) * h),
-              end: (24pt + (x2i / 6.0) * w, h - ((v2 - ymin) / (ymax - ymin)) * h),
-              stroke: 1.55pt + emerald,
+              start: (24pt + (x1i / nsteps) * w, h - ((v1 - ymin) / (ymax - ymin)) * h),
+              end: (24pt + (x2i / nsteps) * w, h - ((v2 - ymin) / (ymax - ymin)) * h),
+              stroke: 1.5pt + emerald,
             ))
           }
           #for (xi, v) in h1k {
-            place(dx: 24pt + (xi / 6.0) * w - 2.1pt, dy: h - ((v - ymin) / (ymax - ymin)) * h - 2.1pt, circle(radius: 2.1pt, fill: emerald))
+            place(dx: 24pt + (xi / nsteps) * w - 2.0pt, dy: h - ((v - ymin) / (ymax - ymin)) * h - 2.0pt, circle(radius: 2.0pt, fill: emerald))
           }
 
           #for i in range(0, h10k.len() - 1) {
             let (x1i, v1) = h10k.at(i)
             let (x2i, v2) = h10k.at(i + 1)
             place(line(
-              start: (24pt + (x1i / 6.0) * w, h - ((v1 - ymin) / (ymax - ymin)) * h),
-              end: (24pt + (x2i / 6.0) * w, h - ((v2 - ymin) / (ymax - ymin)) * h),
-              stroke: 1.45pt + violet,
+              start: (24pt + (x1i / nsteps) * w, h - ((v1 - ymin) / (ymax - ymin)) * h),
+              end: (24pt + (x2i / nsteps) * w, h - ((v2 - ymin) / (ymax - ymin)) * h),
+              stroke: 1.4pt + violet,
             ))
           }
           #for (xi, v) in h10k {
-            place(dx: 24pt + (xi / 6.0) * w - 2.0pt, dy: h - ((v - ymin) / (ymax - ymin)) * h - 2.0pt, circle(radius: 2.0pt, fill: violet))
+            place(dx: 24pt + (xi / nsteps) * w - 1.9pt, dy: h - ((v - ymin) / (ymax - ymin)) * h - 1.9pt, circle(radius: 1.9pt, fill: violet))
           }
 
-          // Clean labels
-          #place(dx: 148pt, dy: h - ((97.2 - ymin) / (ymax - ymin)) * h - 4pt, text(size: 6.0pt, weight: "bold", fill: blue)[Dev-1258 (95.63%)])
-          #place(dx: 122pt, dy: h - ((88.5 - ymin) / (ymax - ymin)) * h, text(size: 6.0pt, weight: "bold", fill: emerald)[Blind-1010 (94.36%, +23.0)])
-          #place(dx: 122pt, dy: h - ((76.5 - ymin) / (ymax - ymin)) * h, text(size: 6.0pt, weight: "bold", fill: violet)[Blind-10K (#str(holdout10k_t2)%)])
+          // Clean non-overlapping legend labels
+          #place(dx: 108pt, dy: h - ((98.0 - ymin) / (ymax - ymin)) * h - 1pt, text(size: 5.8pt, weight: "bold", fill: blue)[Dev-1258 (96.26%)])
+          #place(dx: 106pt, dy: h - ((88.6 - ymin) / (ymax - ymin)) * h, text(size: 5.8pt, weight: "bold", fill: emerald)[Blind-1010 (94.36%)])
+          #place(dx: 108pt, dy: h - ((75.0 - ymin) / (ymax - ymin)) * h, text(size: 5.8pt, weight: "bold", fill: violet)[Blind-10K (84.58% / 82.07% solo)])
         ]
       ]
     ],
 
-    // Panel (b): Two-Tier Domain Boosts on Blind Holdout-1010 & Synergy
+    // Panel (b): Accuracy–Latency–Size Pareto Leap on Blind Holdout-1010
     block(
       width: 100%,
       stroke: 0.6pt + border-col,
@@ -227,54 +233,104 @@
       fill: white,
     )[
       #align(center)[
-        #text(size: 7.6pt, weight: "bold", fill: ink)[(b) Two-Tier 4B Blind-1010 Category Gains (%)]
+        #text(size: 7.5pt, weight: "bold", fill: ink)[(b) Blind-1010 Pareto Frontier (Acc\@1 vs. p50 Latency)]
       ]
       #v(4pt)
-      #let rows = (
-        ("Tech & Eng.", 68.33, 80.00, "+11.67"),
-        ("Dialogue", 90.00, 95.00, "+5.00"),
-        ("Prose Essay", 86.67, 90.67, "+4.00"),
-        ("Everyday Chat", 89.90, 93.03, "+3.13"),
-        ("的/地/得 Guard", 94.00, 96.00, "+2.00"),
-        ("Code-Switch", 89.83, 91.53, "+1.70"),
-      )
-      #let barw = 104pt
-      #box(width: 100%, height: 144pt)[
-        #v(2pt)
-        #for (name, base, t2, delta) in rows {
-          grid(
-            columns: (58pt, barw + 4pt, 30pt),
-            align: (right + horizon, left + horizon, right + horizon),
-            column-gutter: 4pt,
-            text(size: 6.3pt, fill: ink)[#name],
-            box(width: barw, height: 11.5pt, fill: bg-soft, radius: 2pt)[
-              // Tier-2 full bar (violet-emerald)
-              #place(dx: 0pt, dy: 1.5pt, rect(width: (t2 / 100.0) * barw, height: 8.5pt, radius: 1.5pt, fill: violet))
-              // Tier-1 baseline bar overlay
-              #place(dx: 0pt, dy: 1.5pt, rect(width: (base / 100.0) * barw, height: 8.5pt, radius: 1.5pt, fill: rgb("#94a3b8")))
-            ],
-            text(size: 6.3pt, weight: "bold", fill: emerald)[#delta],
-          )
-          v(4.8pt)
-        }
-        #v(2pt)
-        #align(center)[
-          #box(fill: bg-soft, stroke: 0.4pt + border-col, radius: 3pt, inset: (x: 6pt, y: 3.5pt))[
-            #text(size: 6.0pt, fill: ink)[
-              #box(width: 6pt, height: 6pt, fill: rgb("#94a3b8"), radius: 1pt) #h(2pt) Tier-1 (`BI-18L`) #h(7pt)
-              #box(width: 6pt, height: 6pt, fill: violet, radius: 1pt) #h(2pt) +Two-Tier 4B (18.7% gate, *+8.3 ms* p50)
-            ]
-          ]
+      #let w = 196pt
+      #let h = 118pt
+      #let xmin = 80.0
+      #let xmax = 258.0
+      #let ymin = 89.0
+      #let ymax = 96.0
+      #align(center)[
+        #box(width: w + 28pt, height: h + 28pt)[
+          // Grid
+          #for (val, lbl) in ((90.0, "90"), (91.0, "91"), (92.0, "92"), (93.0, "93"), (94.0, "94"), (95.0, "95"), (96.0, "96")) {
+            let y = h - ((val - ymin) / (ymax - ymin)) * h
+            place(dx: 24pt, dy: y, line(length: w, stroke: 0.4pt + rgb("#e4e4e7")))
+            place(dx: 0pt, dy: y - 4pt, box(width: 20pt, align(right, text(size: 6.2pt, fill: muted)[#lbl])))
+          }
+          #for (xv, lbl) in ((90.0, "90"), (130.0, "130"), (170.0, "170"), (210.0, "210"), (250.0, "250")) {
+            let x = 24pt + ((xv - xmin) / (xmax - xmin)) * w
+            place(dx: x, dy: 0pt, line(end: (0pt, h), stroke: 0.35pt + rgb("#f1f5f9")))
+            place(dx: x - 10pt, dy: h + 3pt, box(width: 20pt, align(center, text(size: 6.0pt, fill: muted)[#lbl])))
+          }
+          #place(dx: 24pt, dy: h + 15pt, box(width: w, align(center, text(size: 6.2pt, fill: ink)[Blind Holdout-1010 Median Latency p50 (ms) — lower is faster])))
+
+          // Axes
+          #place(dx: 24pt, dy: 0pt, line(end: (0pt, h), stroke: 0.7pt + ink))
+          #place(dx: 24pt, dy: h, line(length: w, stroke: 0.7pt + ink))
+
+          // Subtle v0.17 fast-zone band
+          #place(dx: 24.5pt, dy: 0.5pt, rect(width: 26pt, height: h - 1pt, fill: emerald-soft))
+
+          // Helper coordinates: (x_ms, y_acc)
+          #let p_v14   = (240.0, 90.00)
+          #let p_v15   = (148.7, 92.28)
+          #let p_17b   = (155.3, 93.96)
+          #let p_4b    = (147.0, 94.36)
+          #let p_12l   = (91.9,  93.76)
+          #let p_16l   = (93.4,  94.36)
+          #let p_4bref = (104.6, 94.95)
+
+          // Connect v0.17 frontier line
+          #place(line(
+            start: (24pt + ((p_12l.at(0) - xmin) / (xmax - xmin)) * w, h - ((p_12l.at(1) - ymin) / (ymax - ymin)) * h),
+            end: (24pt + ((p_16l.at(0) - xmin) / (xmax - xmin)) * w, h - ((p_16l.at(1) - ymin) / (ymax - ymin)) * h),
+            stroke: 1.4pt + emerald,
+          ))
+          #place(line(
+            start: (24pt + ((p_16l.at(0) - xmin) / (xmax - xmin)) * w, h - ((p_16l.at(1) - ymin) / (ymax - ymin)) * h),
+            end: (24pt + ((p_4bref.at(0) - xmin) / (xmax - xmin)) * w, h - ((p_4bref.at(1) - ymin) / (ymax - ymin)) * h),
+            stroke: (thickness: 1.0pt, paint: muted, dash: "dotted"),
+          ))
+
+          // Horizontal tie arrow from v0.16 + 4B (2.27 GB) to v0.17 + 16L (481 MB)
+          #place(line(
+            start: (24pt + ((p_4b.at(0) - xmin) / (xmax - xmin)) * w - 4.5pt, h - ((p_4b.at(1) - ymin) / (ymax - ymin)) * h),
+            end: (24pt + ((p_16l.at(0) - xmin) / (xmax - xmin)) * w + 4.5pt, h - ((p_16l.at(1) - ymin) / (ymax - ymin)) * h),
+            stroke: (thickness: 0.9pt, paint: teal, dash: "densely-dashed"),
+          ))
+          // Leader line from top-left label down to v0.17 + 16L dot
+          #place(line(
+            start: (24pt + ((93.4 - xmin) / (xmax - xmin)) * w, h - ((95.42 - ymin) / (ymax - ymin)) * h),
+            end: (24pt + ((93.4 - xmin) / (xmax - xmin)) * w, h - ((94.62 - ymin) / (ymax - ymin)) * h),
+            stroke: 0.7pt + teal,
+          ))
+
+          // Plot points
+          #let plot-pt(pt, r, col) = {
+            let x = 24pt + ((pt.at(0) - xmin) / (xmax - xmin)) * w
+            let y = h - ((pt.at(1) - ymin) / (ymax - ymin)) * h
+            place(dx: x - r, dy: y - r, circle(radius: r, fill: col, stroke: 0.5pt + white))
+          }
+          #plot-pt(p_v14, 3.0pt, rgb("#94a3b8"))
+          #plot-pt(p_v15, 3.0pt, rgb("#64748b"))
+          #plot-pt(p_17b, 3.5pt, blue)
+          #plot-pt(p_4b,  4.2pt, crimson)
+          #plot-pt(p_4bref, 3.5pt, muted)
+          #plot-pt(p_12l, 3.4pt, emerald)
+          #plot-pt(p_16l, 3.9pt, teal)
+
+          // Clean non-overlapping labels
+          #place(dx: 24pt + ((83.0 - xmin) / (xmax - xmin)) * w, dy: h - ((95.92 - ymin) / (ymax - ymin)) * h, text(size: 5.6pt, weight: "bold", fill: teal)[v0.17 + 16L (481 MB T2 · 94.36%)])
+          #place(dx: 24pt + ((111.0 - xmin) / (xmax - xmin)) * w, dy: h - ((95.22 - ymin) / (ymax - ymin)) * h, text(size: 5.3pt, fill: muted)[Ref: 12L + 4B-44K (1.96 GB)])
+          #place(dx: 24pt + ((154.0 - xmin) / (xmax - xmin)) * w, dy: h - ((94.60 - ymin) / (ymax - ymin)) * h, text(size: 5.4pt, weight: "bold", fill: crimson)[v0.16 + 4B (2.27 GB T2)])
+          #place(dx: 24pt + ((161.0 - xmin) / (xmax - xmin)) * w, dy: h - ((93.96 - ymin) / (ymax - ymin)) * h - 1pt, text(size: 5.4pt, fill: blue)[v0.16 + 1.7B (984 MB T2)])
+          #place(dx: 24pt + ((99.0 - xmin) / (xmax - xmin)) * w, dy: h - ((94.12 - ymin) / (ymax - ymin)) * h, text(size: 5.1pt, weight: "bold", fill: teal)[-36% p50 · 4.7× T2])
+          #place(dx: 24pt + ((97.5 - xmin) / (xmax - xmin)) * w, dy: h - ((93.62 - ymin) / (ymax - ymin)) * h, text(size: 5.5pt, weight: "bold", fill: emerald)[v0.17 12L Solo (139.6 MB)])
+          #place(dx: 24pt + ((154.0 - xmin) / (xmax - xmin)) * w, dy: h - ((92.48 - ymin) / (ymax - ymin)) * h, text(size: 5.4pt, fill: ink)[v0.15.5 18L (190 MB)])
+          #place(dx: 24pt + ((172.0 - xmin) / (xmax - xmin)) * w, dy: h - ((90.22 - ymin) / (ymax - ymin)) * h, text(size: 5.4pt, fill: muted)[v0.14 28L (257 MB)])
         ]
       ]
     ],
   )
 }
 
-// Retained pure-vector Multi-LoRA Scaling + Q4-Manifold Transfer chart for Section 5.
+// Pure-vector Multi-LoRA Scaling + Q4-Manifold Transfer chart for Section 5.
 #let fig-scaling-and-transfer() = {
   set par(justify: false, leading: 0.42em)
-  show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.90em)
+  show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.89em)
   grid(
     columns: (1fr, 1fr),
     gutter: 12pt,
@@ -287,7 +343,7 @@
       fill: white,
     )[
       #align(center)[
-        #text(size: 7.6pt, weight: "bold", fill: ink)[(a) 6-Candidate Latency (ms) vs. Mounted LoRAs ($K$)]
+        #text(size: 7.5pt, weight: "bold", fill: ink)[(a) 6-Candidate Latency (ms) vs. Mounted LoRAs ($K$)]
       ]
       #v(4pt)
       #let w = 205pt
@@ -297,11 +353,11 @@
           #for (val, lbl) in ((0.0, "0"), (3.0, "3"), (6.0, "6"), (9.0, "9"), (12.0, "12")) {
             let y = h - (val / 12.0) * h
             place(dx: 24pt, dy: y, line(length: w, stroke: 0.4pt + rgb("#e4e4e7")))
-            place(dx: 0pt, dy: y - 4pt, box(width: 20pt, align(right, text(size: 6.3pt, fill: muted)[#lbl])))
+            place(dx: 0pt, dy: y - 4pt, box(width: 20pt, align(right, text(size: 6.2pt, fill: muted)[#lbl])))
           }
           #let y10 = h - (10.0 / 12.0) * h
           #place(dx: 24pt, dy: y10, line(length: w, stroke: (thickness: 0.7pt, paint: amber, dash: "dashed")))
-          #place(dx: 28pt, dy: y10 - 9pt, text(size: 6.0pt, fill: amber, weight: "bold")[10 ms perceptual budget])
+          #place(dx: 28pt, dy: y10 - 9pt, text(size: 5.9pt, fill: amber, weight: "bold")[10 ms perceptual budget])
 
           #place(dx: 24pt, dy: 0pt, line(end: (0pt, h), stroke: 0.7pt + ink))
           #place(dx: 24pt, dy: h, line(length: w, stroke: 0.7pt + ink))
@@ -312,9 +368,9 @@
 
           #for k in range(0, 7) {
             let x = 24pt + (k / 6.0) * w
-            place(dx: x - 3pt, dy: h + 4pt, text(size: 6.3pt, fill: muted)[#str(k)])
+            place(dx: x - 3pt, dy: h + 4pt, text(size: 6.2pt, fill: muted)[#str(k)])
           }
-          #place(dx: 24pt, dy: h + 13pt, box(width: w, align(center, text(size: 6.6pt, fill: ink)[Mounted Rank-8 Adapters ($K$)])))
+          #place(dx: 24pt, dy: h + 13pt, box(width: w, align(center, text(size: 6.5pt, fill: ink)[Mounted Rank-8 Adapters ($K$)])))
 
           #for i in range(0, 6) {
             let (k1, v1) = unfused.at(i)
@@ -343,9 +399,9 @@
             place(dx: 24pt + (k / 6.0) * w - 2.1pt, dy: h - (v / 12.0) * h - 2.1pt, circle(radius: 2.1pt, fill: emerald))
           }
 
-          #place(dx: 48pt, dy: 24pt, text(size: 6.0pt, weight: "bold", fill: crimson)[Unfused Sequential (10.74 ms)])
-          #place(dx: 88pt, dy: h - (3.11 / 12.0) * h - 10.5pt, text(size: 6.0pt, weight: "bold", fill: blue)[Rank-Stacked Only (3.11 ms)])
-          #place(dx: 56pt, dy: h - (1.41 / 12.0) * h + 4.5pt, text(size: 6.0pt, weight: "bold", fill: emerald)[Batched KV + Rank-Stacked (1.41 ms, 7.60×)])
+          #place(dx: 48pt, dy: 24pt, text(size: 5.9pt, weight: "bold", fill: crimson)[Unfused Sequential (10.74 ms)])
+          #place(dx: 88pt, dy: h - (3.11 / 12.0) * h - 10.5pt, text(size: 5.9pt, weight: "bold", fill: blue)[Rank-Stacked Only (3.11 ms)])
+          #place(dx: 56pt, dy: h - (1.41 / 12.0) * h + 4.5pt, text(size: 5.9pt, weight: "bold", fill: emerald)[Batched KV + Rank-Stacked (1.41 ms, 7.60×)])
         ]
       ]
     ],
@@ -359,7 +415,7 @@
       fill: white,
     )[
       #align(center)[
-        #text(size: 7.6pt, weight: "bold", fill: ink)[(b) Classical Validation NLL (nats) vs. LoRA Scale ($gamma$)]
+        #text(size: 7.5pt, weight: "bold", fill: ink)[(b) Classical Validation NLL (nats) vs. LoRA Scale ($gamma$)]
       ]
       #v(4pt)
       #let w = 205pt
@@ -371,26 +427,26 @@
           #let sx1 = 26pt + 0.40 * w
           #let sx2 = 26pt + 0.75 * w
           #place(dx: sx1, dy: 0pt, rect(width: sx2 - sx1, height: h, fill: emerald-soft))
-          #place(dx: sx1 + 4pt, dy: 4pt, text(size: 5.9pt, weight: "bold", fill: emerald)[Calibrated router zone])
+          #place(dx: sx1 + 4pt, dy: 4pt, text(size: 5.8pt, weight: "bold", fill: emerald)[Calibrated router zone])
 
           #for (val, lbl) in ((5.70, "5.70"), (5.80, "5.80"), (5.90, "5.90"), (6.00, "6.00"), (6.10, "6.10")) {
             let y = h - ((val - ymin) / (ymax - ymin)) * h
             place(dx: 26pt, dy: y, line(length: w, stroke: 0.4pt + rgb("#e4e4e7")))
-            place(dx: 0pt, dy: y - 4pt, box(width: 22pt, align(right, text(size: 6.2pt, fill: muted)[#lbl])))
+            place(dx: 0pt, dy: y - 4pt, box(width: 22pt, align(right, text(size: 6.1pt, fill: muted)[#lbl])))
           }
 
           #let ybase = h - ((6.041 - ymin) / (ymax - ymin)) * h
           #place(dx: 26pt, dy: ybase, line(length: w, stroke: (thickness: 0.6pt, paint: muted, dash: "dotted")))
-          #place(dx: 30pt, dy: ybase - 9pt, text(size: 5.9pt, fill: muted)[4-bit Base ($gamma = 0$: 6.041)])
+          #place(dx: 30pt, dy: ybase - 9pt, text(size: 5.8pt, fill: muted)[4-bit Base ($gamma = 0$: 6.041)])
 
           #place(dx: 26pt, dy: 0pt, line(end: (0pt, h), stroke: 0.7pt + ink))
           #place(dx: 26pt, dy: h, line(length: w, stroke: 0.7pt + ink))
 
           #for (g, lbl) in ((0.0, "0.0"), (0.2, "0.2"), (0.4, "0.4"), (0.6, "0.6"), (0.8, "0.8"), (1.0, "1.0")) {
             let x = 26pt + g * w
-            place(dx: x - 5pt, dy: h + 4pt, text(size: 6.3pt, fill: muted)[#lbl])
+            place(dx: x - 5pt, dy: h + 4pt, text(size: 6.2pt, fill: muted)[#lbl])
           }
-          #place(dx: 26pt, dy: h + 13pt, box(width: w, align(center, text(size: 6.6pt, fill: ink)[Effective Adapter Scale ($gamma$)])))
+          #place(dx: 26pt, dy: h + 13pt, box(width: w, align(center, text(size: 6.5pt, fill: ink)[Effective Adapter Scale ($gamma$)])))
 
           #let pts_fp16 = ((0.0, 6.0410), (0.2, 5.8973), (0.35, 5.8719), (0.5, 5.8694), (0.65, 5.8911), (0.8, 5.9523), (1.0, 6.1165))
           #let pts_q4   = ((0.0, 6.0410), (0.2, 5.8545), (0.35, 5.7972), (0.5, 5.7595), (0.65, 5.7399), (0.8, 5.7521), (1.0, 5.8427))
@@ -413,9 +469,156 @@
             place(dx: 26pt + g * w - 2.1pt, dy: h - ((n - ymin) / (ymax - ymin)) * h - 2.1pt, circle(radius: 2.1pt, fill: emerald))
           }
 
-          #place(dx: 26pt + 0.76 * w, dy: 9pt, text(size: 5.8pt, weight: "bold", fill: crimson)[FP16 overshoot\ (6.117 at $gamma=1$)])
-          #place(dx: 26pt + 0.27 * w, dy: h - ((5.8694 - ymin) / (ymax - ymin)) * h - 11pt, text(size: 5.9pt, weight: "bold", fill: blue)[FP16 Zero-Shot (5.869)])
-          #place(dx: 26pt + 0.34 * w, dy: h - ((5.7399 - ymin) / (ymax - ymin)) * h + 5.5pt, text(size: 6.0pt, weight: "bold", fill: emerald)[Q4-Aligned Min: 5.740 ($-0.301$)])
+          #place(dx: 26pt + 0.76 * w, dy: 9pt, text(size: 5.7pt, weight: "bold", fill: crimson)[FP16 overshoot\ (6.117 at $gamma=1$)])
+          #place(dx: 26pt + 0.27 * w, dy: h - ((5.8694 - ymin) / (ymax - ymin)) * h - 11pt, text(size: 5.8pt, weight: "bold", fill: blue)[FP16 Zero-Shot (5.869)])
+          #place(dx: 26pt + 0.34 * w, dy: h - ((5.7399 - ymin) / (ymax - ymin)) * h + 5.5pt, text(size: 5.9pt, weight: "bold", fill: emerald)[Q4-Aligned Min: 5.740 ($-0.301$)])
+        ]
+      ]
+    ],
+  )
+}
+
+// NEW Figure for v3: (a) 14B-BI-16L 4-bit QAT Collapse of Quantization Gap, (b) Shared-State Predictive Heads
+#let fig-qat-and-heads() = {
+  set par(justify: false, leading: 0.42em)
+  show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.89em)
+  grid(
+    columns: (1.02fr, 0.98fr),
+    gutter: 11pt,
+
+    // Panel (a): 14B -> BI-16L Two-Phase BF16 -> 4-bit QAT KL Curves
+    block(
+      width: 100%,
+      stroke: 0.6pt + border-col,
+      radius: 5pt,
+      inset: 8pt,
+      fill: white,
+    )[
+      #align(center)[
+        #text(size: 7.5pt, weight: "bold", fill: ink)[(a) `14B` $arrow.r$ `BI-16L` (481 MB): 4-bit QAT Gap Collapse (Val KL)]
+      ]
+      #v(4pt)
+      #let w = 206pt
+      #let h = 112pt
+      #let xmin = 1900.0
+      #let xmax = 4100.0
+      #let ymin = 0.86
+      #let ymax = 1.14
+      #align(center)[
+        #box(width: w + 30pt, height: h + 24pt)[
+          // Phase 2 QAT shaded zone
+          #let xqat = 26pt + ((3200.0 - xmin) / (xmax - xmin)) * w
+          #place(dx: xqat, dy: 0pt, rect(width: 26pt + w - xqat, height: h, fill: emerald-soft))
+          #place(dx: xqat, dy: 0pt, line(end: (0pt, h), stroke: (thickness: 0.75pt, paint: emerald, dash: "dashed")))
+          #place(dx: xqat + 3pt, dy: 3pt, text(size: 5.5pt, weight: "bold", fill: emerald)[Phase 2: Group-64\ 4-bit Affine QAT])
+
+          #for (val, lbl) in ((0.90, "0.90"), (0.95, "0.95"), (1.00, "1.00"), (1.05, "1.05"), (1.10, "1.10")) {
+            let y = h - ((val - ymin) / (ymax - ymin)) * h
+            place(dx: 26pt, dy: y, line(length: w, stroke: 0.4pt + rgb("#e4e4e7")))
+            place(dx: 0pt, dy: y - 4pt, box(width: 22pt, align(right, text(size: 6.1pt, fill: muted)[#lbl])))
+          }
+          #place(dx: 26pt, dy: 0pt, line(end: (0pt, h), stroke: 0.7pt + ink))
+          #place(dx: 26pt, dy: h, line(length: w, stroke: 0.7pt + ink))
+
+          #for (st, lbl) in ((2000.0, "2.0k"), (2500.0, "2.5k"), (3000.0, "3.0k"), (3500.0, "3.5k"), (4000.0, "4.0k")) {
+            let x = 26pt + ((st - xmin) / (xmax - xmin)) * w
+            place(dx: x - 10pt, dy: h + 3.5pt, box(width: 20pt, align(center, text(size: 6.1pt, fill: muted)[#lbl])))
+          }
+          #place(dx: 26pt, dy: h + 13.5pt, box(width: w, align(center, text(size: 6.4pt, fill: ink)[Distillation Step (Online `Qwen3-14B-Base` Teacher)])))
+
+          #let bf16 = ((2000.0, 1.0026), (2500.0, 0.9416), (3000.0, 0.9024), (3500.0, 0.9121), (4000.0, 0.9063))
+          #let q4   = ((2000.0, 1.1035), (2500.0, 1.0350), (3000.0, 1.0010), (3500.0, 0.9258), (4000.0, 0.9112))
+
+          // BF16 line (blue dashed)
+          #for i in range(0, bf16.len() - 1) {
+            let (s1, v1) = bf16.at(i)
+            let (s2, v2) = bf16.at(i + 1)
+            place(line(
+              start: (26pt + ((s1 - xmin) / (xmax - xmin)) * w, h - ((v1 - ymin) / (ymax - ymin)) * h),
+              end: (26pt + ((s2 - xmin) / (xmax - xmin)) * w, h - ((v2 - ymin) / (ymax - ymin)) * h),
+              stroke: (thickness: 1.2pt, paint: blue, dash: "densely-dashed"),
+            ))
+          }
+          #for (s, v) in bf16 {
+            place(dx: 26pt + ((s - xmin) / (xmax - xmin)) * w - 1.9pt, dy: h - ((v - ymin) / (ymax - ymin)) * h - 1.9pt, rect(width: 3.8pt, height: 3.8pt, fill: blue))
+          }
+
+          // 4-bit QAT line (crimson -> emerald)
+          #for i in range(0, q4.len() - 1) {
+            let (s1, v1) = q4.at(i)
+            let (s2, v2) = q4.at(i + 1)
+            let col = if i >= 2 { emerald } else { crimson }
+            place(line(
+              start: (26pt + ((s1 - xmin) / (xmax - xmin)) * w, h - ((v1 - ymin) / (ymax - ymin)) * h),
+              end: (26pt + ((s2 - xmin) / (xmax - xmin)) * w, h - ((v2 - ymin) / (ymax - ymin)) * h),
+              stroke: 1.5pt + col,
+            ))
+          }
+          #for i in range(0, q4.len()) {
+            let (s, v) = q4.at(i)
+            let col = if i >= 3 { emerald } else { crimson }
+            place(dx: 26pt + ((s - xmin) / (xmax - xmin)) * w - 2.1pt, dy: h - ((v - ymin) / (ymax - ymin)) * h - 2.1pt, circle(radius: 2.1pt, fill: col))
+          }
+
+          // Gap callouts at 3000 and 4000
+          #let x3k = 26pt + ((3000.0 - xmin) / (xmax - xmin)) * w
+          #place(line(
+            start: (x3k, h - ((1.0010 - ymin) / (ymax - ymin)) * h + 2pt),
+            end: (x3k, h - ((0.9024 - ymin) / (ymax - ymin)) * h - 2pt),
+            stroke: 0.8pt + crimson,
+          ))
+          #place(dx: x3k - 52pt, dy: h - ((0.992 - ymin) / (ymax - ymin)) * h, text(size: 5.6pt, weight: "bold", fill: crimson)[Pre-QAT gap:\ +0.0986 nats])
+
+          #place(dx: 26pt + ((2030.0 - xmin) / (xmax - xmin)) * w, dy: h - ((1.124 - ymin) / (ymax - ymin)) * h, text(size: 5.7pt, weight: "bold", fill: crimson)[4-bit Eval (e4_l4)])
+          #place(dx: 26pt + ((2000.0 - xmin) / (xmax - xmin)) * w, dy: h - ((0.916 - ymin) / (ymax - ymin)) * h, text(size: 5.7pt, weight: "bold", fill: blue)[BF16 Teacher-KL])
+          #place(dx: xqat + 4pt, dy: h - ((0.892 - ymin) / (ymax - ymin)) * h, text(size: 5.7pt, weight: "bold", fill: emerald)[Final gap: 0.0049 nats (20×)])
+        ]
+      ]
+    ],
+
+    // Panel (b): Shared-State Predictive Heads (EAGLE-1L vs Medusa + SmartPunct F1)
+    block(
+      width: 100%,
+      stroke: 0.6pt + border-col,
+      radius: 5pt,
+      inset: 8pt,
+      fill: white,
+    )[
+      #align(center)[
+        #text(size: 7.5pt, weight: "bold", fill: ink)[(b) Shared-State Heads: `EAGLE-1L` & `SmartPunctHead` (%)]
+      ]
+      #v(3.5pt)
+      #let rows = (
+        ("EAGLE-1L Top-5", 80.36, emerald, "8.3 MB · +28.5%"),
+        ("Medusa-4H Top-5", 51.89, rgb("#94a3b8"), "4.0 MB baseline"),
+        ("EAGLE-1L Top-1", 53.51, teal, "+21.3% vs 32.2%"),
+        ("Punct: NONE F1", 96.45, blue, "1.1 MB · <0.2 ms"),
+        ("Punct: ？ F1", 73.95, violet, "Question"),
+        ("Punct: ， / 。 F1", 64.59, violet, "64.6 / 63.1%"),
+        ("Punct: 、 F1", 53.43, violet, "Enumeration"),
+      )
+      #let barw = 88pt
+      #box(width: 100%)[
+        #for (name, val, col, note) in rows {
+          grid(
+            columns: (58pt, barw + 2pt, 54pt),
+            align: (right + horizon, left + horizon, left + horizon),
+            column-gutter: 4pt,
+            text(size: 5.9pt, fill: ink)[#name],
+            box(width: barw, height: 9.2pt, fill: bg-soft, radius: 2pt)[
+              #place(dx: 0pt, dy: 1.0pt, rect(width: (val / 100.0) * barw, height: 7.2pt, radius: 1.5pt, fill: col))
+            ],
+            text(size: 5.6pt, weight: "semibold", fill: muted)[#note],
+          )
+          v(2.4pt)
+        }
+        #v(2pt)
+        #align(center)[
+          #box(fill: bg-soft, stroke: 0.4pt + border-col, radius: 3pt, inset: (x: 5pt, y: 2.5pt))[
+            #text(size: 5.6pt, fill: ink)[
+              Both heads reuse Tier-1's 12L hidden state $h_t$ asynchronously (0 ms typing cost)
+            ]
+          ]
         ]
       ]
     ],
