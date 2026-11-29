@@ -79,4 +79,35 @@ final class ClientInputTests: XCTestCase {
         XCTAssertEqual(decoupled.effectivePacksReleaseTag, "v0.17.1")
         XCTAssertFalse(ChimeUpdateManager.isVersionNewer(decoupled.effectivePacksVersion, than: "0.17.1"))
     }
+
+    func testUpgradeSelfHealSkipsImkKillWhenHealthy() {
+        // Healthy existing upgrade must never trigger destructive imklaunchagent kill.
+        XCTAssertFalse(ChimeInputSourceRegistrar.shouldRunDestructiveSelfHeal(
+            previousBuild: "30",
+            currentBuild: "31",
+            isExistingInstall: true,
+            isHealthy: true
+        ))
+        // Broken/blank legacy existing upgrade still self-heals once.
+        XCTAssertTrue(ChimeInputSourceRegistrar.shouldRunDestructiveSelfHeal(
+            previousBuild: nil,
+            currentBuild: "31",
+            isExistingInstall: true,
+            isHealthy: false
+        ))
+        // Same build never re-runs.
+        XCTAssertFalse(ChimeInputSourceRegistrar.shouldRunDestructiveSelfHeal(
+            previousBuild: "31",
+            currentBuild: "31",
+            isExistingInstall: true,
+            isHealthy: false
+        ))
+        // Fresh first-time install never runs destructive self-heal.
+        XCTAssertFalse(ChimeInputSourceRegistrar.shouldRunDestructiveSelfHeal(
+            previousBuild: nil,
+            currentBuild: "31",
+            isExistingInstall: false,
+            isHealthy: false
+        ))
+    }
 }

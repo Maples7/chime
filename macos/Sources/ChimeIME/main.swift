@@ -89,6 +89,54 @@ enum ChimeInputSourceRegistrar {
         return isSourceEnabled(parent) && isSourceEnabled(mode)
     }
 
+    /// Returns `true` only when BOTH parent and mode are enabled in TIS, the mode has a non-empty
+    /// localized display name (not a blank blue "Installed Input Source" row), and its registered
+    /// bundle icon resolves inside `bundleURL`.
+    static func isHealthyRegisteredAndEnabled(bundleURL: URL) -> Bool {
+        let parentFilter = [kTISPropertyInputSourceID as String: bundleId] as CFDictionary
+        let modeFilter = [kTISPropertyInputSourceID as String: canonicalModeId] as CFDictionary
+        guard let parents = TISCreateInputSourceList(parentFilter, true)?.takeRetainedValue() as? [TISInputSource],
+              let parent = parents.first,
+              let modes = TISCreateInputSourceList(modeFilter, true)?.takeRetainedValue() as? [TISInputSource],
+              let mode = modes.first,
+              isSourceEnabled(parent),
+              isSourceEnabled(mode)
+        else {
+            return false
+        }
+        guard let namePtr = TISGetInputSourceProperty(mode, kTISPropertyLocalizedName) else {
+            return false
+        }
+        let name = Unmanaged<CFString>.fromOpaque(namePtr).takeUnretainedValue() as String
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        if let iconPtr = TISGetInputSourceProperty(mode, kTISPropertyIconImageURL) {
+            let iconURL = Unmanaged<CFURL>.fromOpaque(iconPtr).takeUnretainedValue() as URL
+            let expectedPrefix = bundleURL.standardizedFileURL.path + "/"
+            if !iconURL.standardizedFileURL.path.hasPrefix(expectedPrefix) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Pure policy helper: never kill `imklaunchagent` during a healthy upgrade (killing
+    /// `imklaunchagent` severs every already-open app's `IMKClient_Modern` broker until that app
+    /// restarts). Reserve destructive cache clearing + agent restart strictly for broken/blank
+    /// legacy installations.
+    static func shouldRunDestructiveSelfHeal(
+        previousBuild: String?,
+        currentBuild: String,
+        isExistingInstall: Bool,
+        isHealthy: Bool
+    ) -> Bool {
+        guard !currentBuild.isEmpty, previousBuild != currentBuild, isExistingInstall else {
+            return false
+        }
+        return !isHealthy
+    }
+
     @discardableResult
     static func registerBlockingCLI(bundleURL: URL, selectMode: Bool) -> Bool {
         for _ in 0..<15 {
@@ -122,10 +170,12 @@ enum ChimeInputSourceRegistrar {
         return domain.description.contains(bundleId)
     }
 
-    /// One-shot boot-time self-healing migration for upgrades delivered by older in-app updaters
-    /// (v0.14–v0.17.0) that swapped `Chime.app` without clearing `com.apple.IntlDataCache.le*` or
-    /// restarting `imklaunchagent`. Runs at most once per `CFBundleVersion` and only when an
-    /// existing installation is detected (never interrupts a fresh first-time install).
+    /// One-shot boot-time self-healing migration for broken upgrades (e.g., blank blue Input
+    /// Sources row after upgrading from legacy v0.14–v0.17.0 updaters).
+    ///
+    /// Crucially, when TIS registration is already healthy and points to the current bundle, we
+    /// NEVER kill `imklaunchagent`—killing `imklaunchagent` disconnects every already-open app's
+    /// `IMKClient_Modern` XPC broker and blocks typing in existing windows.
     @MainActor
     static func performOneShotUpgradeSelfHealIfNeeded() {
         let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
@@ -138,20 +188,29 @@ enum ChimeInputSourceRegistrar {
             return
         }
 
+        let bundleURL = Bundle.main.bundleURL
         let userStorePath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Chime/user_store.db").path
+        let isHealthy = isHealthyRegisteredAndEnabled(bundleURL: bundleURL)
         let isExistingInstall = (previousBuild != nil)
             || FileManager.default.fileExists(atPath: userStorePath)
+            || isHealthy
             || isAlreadyRegisteredAndEnabled()
             || isPresentInHIToolboxPreferences()
 
-        // Persist BEFORE spawning restart so self-heal is strictly one-shot and can never loop.
+        // Persist BEFORE any optional restart so self-heal is strictly one-shot and can never loop.
         defaults.set(currentBuild, forKey: defaultsKey)
         defaults.synchronize()
 
-        guard isExistingInstall else { return }
+        guard shouldRunDestructiveSelfHeal(
+            previousBuild: previousBuild,
+            currentBuild: currentBuild,
+            isExistingInstall: isExistingInstall,
+            isHealthy: isHealthy
+        ) else {
+            return
+        }
 
-        let bundleURL = Bundle.main.bundleURL
         let escaped = bundleURL.path.replacingOccurrences(of: "'", with: "'\\''")
         let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 

@@ -7,7 +7,7 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 LOG_FILE="/tmp/chime-install.log"
 
 {
-    echo "=== Chime postinstall v0.18.0 started at $(date) ==="
+    echo "=== Chime postinstall v0.18.1 started at $(date) ==="
 
     CONSOLE_USER="$(/usr/bin/stat -f "%Su" /dev/console 2>/dev/null || true)"
     CONSOLE_UID=""
@@ -61,10 +61,12 @@ LOG_FILE="/tmp/chime-install.log"
         xattr -dr com.apple.quarantine "$TARGET_APP" 2>&1 || true
 
         # Remove legacy root-owned system copy so macOS never sees duplicate Chime bundles
+        MIGRATED_FROM_LEGACY=0
         if [ -d "$LEGACY_SYS_APP" ]; then
             echo "Migrated to user-writable ~/Library/Input Methods/Chime.app; removing legacy $LEGACY_SYS_APP"
             rm -rf "$LEGACY_SYS_APP" 2>&1 || true
             /usr/bin/touch "/Library/Input Methods" 2>&1 || true
+            MIGRATED_FROM_LEGACY=1
         fi
         /usr/bin/touch "$USER_HOME/Library/Input Methods" 2>&1 || true
     else
@@ -91,23 +93,33 @@ LOG_FILE="/tmp/chime-install.log"
     "$LSREGISTER" -f -R -trusted "$TARGET_APP" 2>&1 || true
 
     if [ "$ALREADY_ENABLED" -eq 1 ]; then
-        echo "Smooth upgrade path: refreshing IntlDataCache + silent TIS reregister without disturbing enabled state"
-        rm -f /System/Library/Caches/com.apple.IntlDataCache.le* \
-              /Library/Caches/com.apple.IntlDataCache.le* \
-              /private/var/folders/*/*/C/com.apple.IntlDataCache.le* \
-              /private/var/folders/*/*/C/*/com.apple.IntlDataCache.le* 2>&1 || true
+        if [ "${MIGRATED_FROM_LEGACY:-0}" -eq 1 ]; then
+            echo "Legacy migration upgrade path: refreshing IntlDataCache + restarting input agents after path change"
+            rm -f /System/Library/Caches/com.apple.IntlDataCache.le* \
+                  /Library/Caches/com.apple.IntlDataCache.le* \
+                  /private/var/folders/*/*/C/com.apple.IntlDataCache.le* \
+                  /private/var/folders/*/*/C/*/com.apple.IntlDataCache.le* 2>&1 || true
 
-        if [ -n "$CONSOLE_UID" ] && [ -x "$APP_BIN" ]; then
-            USER_CACHE_DIR="$(/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
-            if [ -n "$USER_CACHE_DIR" ] && [ -d "$USER_CACHE_DIR" ]; then
-                rm -f "$USER_CACHE_DIR"/com.apple.IntlDataCache.le* \
-                      "$USER_CACHE_DIR"/com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le* 2>&1 || true
+            if [ -n "$CONSOLE_UID" ] && [ -x "$APP_BIN" ]; then
+                USER_CACHE_DIR="$(/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+                if [ -n "$USER_CACHE_DIR" ] && [ -d "$USER_CACHE_DIR" ]; then
+                    rm -f "$USER_CACHE_DIR"/com.apple.IntlDataCache.le* \
+                          "$USER_CACHE_DIR"/com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le* 2>&1 || true
+                fi
+                /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$LSREGISTER" -f -R -trusted "$TARGET_APP" 2>&1 || true
+                /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$APP_BIN" --reregister "$TARGET_APP" 2>&1 || true
+                killall imklaunchagent TextInputMenuAgent TextInputSwitcher Keyboard-Settings.extension 2>&1 || true
+                sleep 0.6
+                /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -g -a "$TARGET_APP" 2>&1 || true
             fi
-            /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$LSREGISTER" -f -R -trusted "$TARGET_APP" 2>&1 || true
-            /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$APP_BIN" --reregister "$TARGET_APP" 2>&1 || true
-            killall imklaunchagent TextInputMenuAgent TextInputSwitcher Keyboard-Settings.extension 2>&1 || true
-            sleep 0.6
-            /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -g -a "$TARGET_APP" 2>&1 || true
+        else
+            echo "Smooth upgrade path: gentle TIS reregister and Chime restart without killing imklaunchagent"
+            if [ -n "$CONSOLE_UID" ] && [ -x "$APP_BIN" ]; then
+                /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$LSREGISTER" -f -R -trusted "$TARGET_APP" 2>&1 || true
+                /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$APP_BIN" --reregister "$TARGET_APP" 2>&1 || true
+                sleep 0.3
+                /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -g -a "$TARGET_APP" 2>&1 || true
+            fi
         fi
     else
         echo "Fresh install path: registering Chime with HIToolbox and opening Input Sources"
@@ -159,7 +171,7 @@ LOG_FILE="/tmp/chime-install.log"
         fi
     fi
 
-    echo "=== Chime postinstall v0.18.0 finished at $(date) ==="
+    echo "=== Chime postinstall v0.18.1 finished at $(date) ==="
 } >> "$LOG_FILE" 2>&1 || true
 
 chmod 644 "$LOG_FILE" 2>/dev/null || true

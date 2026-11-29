@@ -314,17 +314,17 @@ public final class ChimeUpdateManager: ObservableObject {
                 _ = Self.runProcess(newBinPath, ["--reregister", targetBundleURL.path])
             }
 
-            // Refresh user IntlDataCache + input agents after exiting so macOS HIToolbox never
-            // displays a blank blue row for the newly replaced bundle inode/CFBundleVersion.
+            // Restart ONLY Chime.app while keeping `imklaunchagent` alive so the living broker
+            // immediately broadcasts Chime's new XPC endpoint to all already-open client apps
+            // (killing `imklaunchagent` severs existing windows' IMK sessions until app restart).
+            // If an older install ever boots into a blank/unhealthy TIS state, the new binary's
+            // `performOneShotUpgradeSelfHealIfNeeded()` will heal it automatically on launch.
             let relaunch = Process()
             relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
             let escaped = targetBundleURL.path.replacingOccurrences(of: "'", with: "'\\''")
             relaunch.arguments = [
                 "-c",
-                "sleep 0.35; CDIR=$(/usr/bin/getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true); " +
-                "[ -n \"$CDIR\" ] && rm -f \"$CDIR\"/com.apple.IntlDataCache.le* \"$CDIR\"/com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le* 2>/dev/null; " +
-                "killall imklaunchagent TextInputMenuAgent TextInputSwitcher Keyboard-Settings.extension 2>/dev/null || true; " +
-                "sleep 0.4; /usr/bin/open -g -a '\(escaped)' 2>/dev/null || true"
+                "sleep 0.35; /usr/bin/open -g -a '\(escaped)' 2>/dev/null || true"
             ]
             try? relaunch.run()
             exit(0)
