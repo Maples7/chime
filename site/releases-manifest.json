@@ -1,9 +1,9 @@
 {
-  "version": "0.18.1",
+  "version": "0.18.2",
   "packs_version": "0.17.1",
   "packs_release_tag": "v0.17.1",
-  "pkg_sha256": "9eb43ab9091960af1dd4bf1bb214011348064761eb69a2417438244b36f04f14",
-  "zip_sha256": "8fea73983bdab548b8df7fff305092a86aa261686fa7197fb2433b201c3398aa",
+  "pkg_sha256": "47ca5a3397ccb5bed3ca21ae349727219806543d24565b9a2fbfad64e0e1e10b",
+  "zip_sha256": "612e818d74affd6046d5c26d6b264facffd22df3886c7d17b8e71b626af079ed",
   "classics_sha256": "4f33b2f59ee06f719f9e52e18d8fce7ad90acd2c351bffb9153601e8d5d61441",
   "tech_sha256": "2a468e87f38930c90bcea4be0635e0e4beea26e94528dc4995f52582b6b3f5c1"
 }
