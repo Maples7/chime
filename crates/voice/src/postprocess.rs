@@ -52,11 +52,13 @@ pub fn clean_transcript(raw: &str) -> String {
     }
 
     let cleaned = tidy_punctuation(&out);
-    if has_meaningful_content(&cleaned) {
-        normalize_spoken_dotted_numbers(&cleaned)
+    let base = if has_meaningful_content(&cleaned) {
+        cleaned
     } else {
-        normalize_spoken_dotted_numbers(trimmed)
-    }
+        trimmed.to_string()
+    };
+    let with_dotted = normalize_spoken_dotted_numbers(&base);
+    normalize_alphanumeric_codes(&with_dotted)
 }
 
 fn is_sentence_boundary(c: char) -> bool {
@@ -118,7 +120,67 @@ fn consume_trailing_clause_sep(chars: &[char], mut j: usize) -> usize {
     j
 }
 
+fn try_match_zh_discourse_na(chars: &[char], i: usize, out: &[char]) -> Option<(usize, bool)> {
+    const DISCOURSE_TRIGGERS: &[&str] = &[
+        "你",
+        "我",
+        "咱",
+        "大家",
+        "这个",
+        "这里",
+        "这边",
+        "这样",
+        "这些",
+        "这种",
+        "接下来",
+        "现在",
+        "其实",
+        "注意",
+        "比如",
+        "首先",
+        "另外",
+        "最后",
+        "下面",
+        "刚才",
+        "刚刚",
+    ];
+    if chars[i] != '那' {
+        return None;
+    }
+    let prev = prev_non_ws(out);
+    if !prev.is_none_or(is_any_punct) {
+        return None;
+    }
+    // Never strip `那` inside quotes or immediately after an opening quote/bracket.
+    if prev.is_some_and(|c| matches!(c, '“' | '「' | '『' | '"' | '\'' | '（' | '(')) {
+        return None;
+    }
+    let rest_start = i + 1;
+    let next_ch = chars.get(rest_start).copied()?;
+    let at_sentence_start = prev.is_none_or(is_sentence_boundary);
+
+    // 1. Standalone `那，` / `那、` at start or after punctuation (but NOT conditional `如果…，那，`).
+    if is_clause_punct(next_ch) {
+        let after_sep = consume_trailing_clause_sep(chars, rest_start);
+        return Some((after_sep, at_sentence_start));
+    }
+
+    // 2. Spoken filler `那` directly before non-demonstrative discourse starters (`那你看一下`,
+    //    `那这个零和二`, `那注意每一版`), strictly excluding demonstrative compounds (`那个`,
+    //    `那么`, `那里`, `那样`, `那些`, `那种`, `那时`…) and conditional apodosis (`那就`).
+    let rest: String = chars[rest_start..(rest_start + 3).min(chars.len())]
+        .iter()
+        .collect();
+    if DISCOURSE_TRIGGERS.iter().any(|t| rest.starts_with(t)) {
+        return Some((rest_start, at_sentence_start));
+    }
+    None
+}
+
 fn try_match_zh_filler(chars: &[char], i: usize, out: &[char]) -> Option<(usize, bool)> {
+    if let Some(m) = try_match_zh_discourse_na(chars, i, out) {
+        return Some(m);
+    }
     let first = chars[i];
     if !is_zh_filler_char(first) {
         return None;
@@ -143,6 +205,18 @@ fn try_match_zh_filler(chars: &[char], i: usize, out: &[char]) -> Option<(usize,
         }
         let after_sep = consume_trailing_clause_sep(chars, end);
         return Some((after_sep, at_sentence_start));
+    }
+
+    // `嗯` is also a pure spoken hesitation filler even mid-clause (`如果使用嗯H100`), except
+    // inside quotes (`“嗯”`), verbalized onomatopoeia (`嗯了一声`), or standalone replies (`嗯。`,
+    // which are preserved by `has_meaningful_content`).
+    if first == '嗯' {
+        let in_quote = prev.is_some_and(|c| matches!(c, '“' | '「' | '『' | '"' | '\''));
+        if !in_quote && next_ch != Some('了') {
+            let after_sep = consume_trailing_clause_sep(chars, end);
+            return Some((after_sep, at_sentence_start));
+        }
+        return None;
     }
 
     // Mid-clause `嗯`/`诶`/`欸` immediately followed by clause punctuation (`想办法去嗯，通过`) is
@@ -560,6 +634,60 @@ fn normalize_spoken_dotted_numbers(input: &str) -> String {
     out
 }
 
+/// Converts spoken ASCII-letter + Chinese-numeral technical codes (`P零` -> `P0`, `P二` -> `P2`,
+/// `G四` -> `G4`, `A一百` -> `A100`, `H一百` -> `H100`, `M五` -> `M5`) into Arabic numerals while
+/// strictly preserving natural Chinese collocations (`AI一般`, `UI一个`, `GPU一直`, `API一下`).
+fn normalize_alphanumeric_codes(input: &str) -> String {
+    const SINGLE_YI_COLLOCATIONS: &[char] = &[
+        '个', '下', '点', '般', '直', '起', '样', '种', '次', '些', '遍', '段', '句', '条', '张',
+        '步', '层', '边', '会', '定', '套', '版', '轮', '波', '批', '堆', '群', '排', '串', '组',
+        '块', '片', '份', '页', '行', '列', '位', '名', '人', '年', '月', '日', '天', '周', '秒',
+        '分', '时', '倍', '半', '成', '共', '统', '齐', '并', '再', '度', '致', '贯', '律', '体',
+        '览', '键', '站', '刀', '手', '旁', '侧', '头', '端', '角',
+    ];
+
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        // Match a single uppercase ASCII code prefix (not preceded by another ASCII letter/digit,
+        // e.g. `P`, `G`, `A`, `H`, `L`, `T`, `M`, `V`, `Q`, `B`, `K`, `S`, `R`, `C`, `D`, `E`,
+        // `F`, `N`, `X`) followed directly by a Chinese numeral run.
+        let is_single_code_letter = ch.is_ascii_uppercase()
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+            && chars
+                .get(i + 1)
+                .is_some_and(|&n| zh_digit_value(n).is_some() || n == '十' || n == '百');
+
+        if is_single_code_letter
+            && let Some((num_str, end_idx)) = parse_number_segment(&chars, i + 1, false)
+        {
+            let raw_num_len = end_idx - (i + 1);
+            let is_single_yi = raw_num_len == 1 && chars[i + 1] == '一';
+            let followed_by_yi_collocation = is_single_yi
+                && chars
+                    .get(end_idx)
+                    .is_some_and(|c| SINGLE_YI_COLLOCATIONS.contains(c));
+            // Also avoid converting `X一点`/`X二点` when followed by `点` (leave to time/decimal).
+            let followed_by_dot = chars.get(end_idx) == Some(&'点');
+
+            if !followed_by_yi_collocation && !followed_by_dot {
+                out.push(ch);
+                out.push_str(&num_str);
+                i = end_idx;
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::clean_transcript;
@@ -618,9 +746,28 @@ mod tests {
                      其他一些周边的辅助的模型。";
         assert_eq!(
             clean_transcript(input),
-            "就是尽量不要让GPU空转。那注意每一版的这个训练，都要质量要比前一版要好。\
+            "就是尽量不要让GPU空转。注意每一版的这个训练，都要质量要比前一版要好。\
              你要有一个很好的对比的标准。你要去想办法去通过这个Judge去看。\
              还有其他一些周边的辅助的模型。"
+        );
+    }
+
+    #[test]
+    fn removes_discourse_na_and_normalizes_alphanumeric_codes_from_live_dictation() {
+        let input = "可以把P零到P二都先做了，然后，你看一看申请GPU，如果能申请到G四，最好是G四或者是A一百的话，那就并行的去做P三。那你看一下刚才的这一段语音，对吧？P零到P二，那这个零和二应该用阿拉伯数字，而不是用中文。这里的这个“那”，也需要把它，作为filter word，移除掉，是吧？";
+        assert_eq!(
+            clean_transcript(input),
+            "可以把P0到P2都先做了，然后，你看一看申请GPU，如果能申请到G4，最好是G4或者是A100的话，那就并行的去做P3。你看一下刚才的这一段语音，对吧？P0到P2，这个零和二应该用阿拉伯数字，而不是用中文。这里的这个“那”，也需要把它，作为filter word，移除掉，是吧？"
+        );
+        // Guard against false positives on demonstratives and natural `一` collocations.
+        assert_eq!(
+            clean_transcript("那么我们多说几句话。那个方案不错，那里也很快。AI一般不会错，UI一个按钮，GPU一直跑。"),
+            "那么我们多说几句话。那个方案不错，那里也很快。AI一般不会错，UI一个按钮，GPU一直跑。"
+        );
+        // Mid-clause `嗯` without surrounding comma (`如果使用嗯H100`), preserving `嗯了一声` / `“嗯”`.
+        assert_eq!(
+            clean_transcript("如果使用嗯H100或者说G5，还是G4，是不是会更效率更快？他嗯了一声。"),
+            "如果使用H100或者说G5，还是G4，是不是会更效率更快？他嗯了一声。"
         );
     }
 

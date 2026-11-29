@@ -26,7 +26,8 @@ pub use crate::{
         has_speech_energy,
     },
     model::{
-        AudioTowerConfig, Qwen3AsrEngine, TextDecoderConfig, VoiceModelConfig, VoiceQuantConfig,
+        AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, VoiceModelConfig,
+        VoiceQuantConfig,
     },
     postprocess::clean_transcript,
     protocol::{HostMsg, WorkerMsg},

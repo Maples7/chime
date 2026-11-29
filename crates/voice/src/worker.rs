@@ -16,17 +16,18 @@ use std::{
 use crate::{
     VoiceError,
     mel::{SAMPLE_RATE, find_low_energy_split, has_speech_energy},
-    model::Qwen3AsrEngine,
+    model::{Qwen3AsrEngine, StreamCache},
     postprocess::clean_transcript,
     protocol::{HostMsg, InboundHostFrame, WorkerMsg, read_host_frame, write_json_frame},
 };
 
 /// Default idle warm-residency timeout (`120` seconds) before the worker exits to reclaim RAM.
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 120;
-/// Minimum interval between incremental streaming preview decodes (`220 ms` for snappy live words).
-const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(220);
-/// Minimum newly captured audio (`0.25 s`) before triggering another live preview decode.
-const STREAM_MIN_NEW_SAMPLES: usize = SAMPLE_RATE / 4;
+/// Minimum interval between incremental streaming preview decodes (`140 ms`, enabled by
+/// `LocalAgreement-2` stable-prefix parallel prefill + fused QKV/MLP).
+const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(140);
+/// Minimum newly captured audio (`0.14 s`) before triggering another live preview decode.
+const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 14) / 100;
 /// Maximum active audio window (`16 s`) before committing a low-energy prefix chunk.
 const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 16;
 /// Minimum prefix chunk length when rolling a long utterance (`10 s`).
@@ -44,6 +45,7 @@ struct ActiveUtterance {
     last_preview_samples: usize,
     last_preview_at: Instant,
     last_emitted: String,
+    stream_cache: StreamCache,
 }
 
 impl ActiveUtterance {
@@ -62,6 +64,7 @@ impl ActiveUtterance {
                 .checked_sub(STREAM_PREVIEW_INTERVAL)
                 .unwrap_or_else(Instant::now),
             last_emitted: String::new(),
+            stream_cache: StreamCache::default(),
         }
     }
 
@@ -229,6 +232,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         }
                         utt.active_pcm.drain(..split);
                         utt.last_preview_samples = 0;
+                        utt.stream_cache.reset();
                     }
 
                     // Emit incremental streaming preview when live_preview is enabled and no
@@ -243,7 +247,13 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         utt.last_preview_at = Instant::now();
                         let approx_secs = utt.active_pcm.len().div_ceil(SAMPLE_RATE);
                         let preview_budget = (approx_secs * 14).clamp(32, 160);
-                        match eng.transcribe(&utt.active_pcm, &utt.system_prompt, preview_budget) {
+                        match eng.transcribe_streaming(
+                            &utt.active_pcm,
+                            &utt.system_prompt,
+                            preview_budget,
+                            &mut utt.stream_cache,
+                            false,
+                        ) {
                             Ok(tail) => {
                                 let combined = clean_transcript(&utt.join_with_prefix(&tail));
                                 if combined != utt.last_emitted {
@@ -293,7 +303,7 @@ fn finish_utterance<W: io::Write>(
     utt: Option<ActiveUtterance>,
     stdout: &mut W,
 ) -> Result<(), VoiceError> {
-    let Some(utt) = utt else {
+    let Some(mut utt) = utt else {
         write_json_frame(
             stdout,
             &WorkerMsg::Final {
@@ -326,7 +336,13 @@ fn finish_utterance<W: io::Write>(
     let mut final_pcm = utt.active_pcm.clone();
     final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
 
-    match eng.transcribe(&final_pcm, &utt.system_prompt, 384) {
+    match eng.transcribe_streaming(
+        &final_pcm,
+        &utt.system_prompt,
+        384,
+        &mut utt.stream_cache,
+        true,
+    ) {
         Ok(tail) => {
             let combined = clean_transcript(&utt.join_with_prefix(&tail));
             write_json_frame(stdout, &WorkerMsg::Final { text: combined })?;

@@ -207,12 +207,19 @@ public enum VoiceAudioResampler {
     }
 }
 
-/// Resamples realtime microphone buffers to `16 kHz` mono `f32` and pushes them to Rust without blocking.
+/// Resamples realtime microphone buffers to `16 kHz` mono `f32` and either buffers pre-roll audio
+/// during hold-to-talk arming (`t = 0 ms`) or streams directly to Rust without blocking.
 private final class VoicePCMSink: @unchecked Sendable {
-    private let handle: OpaquePointer
+    private static let maxPreRollSamples = 16_000 // 1.0 s safety cap
+    private let lock = NSLock()
+    private var targetHandle: OpaquePointer?
+    private var preRoll: [Float] = []
 
-    init(handle: OpaquePointer) {
-        self.handle = handle
+    init(handle: OpaquePointer?) {
+        self.targetHandle = handle
+        if handle == nil {
+            self.preRoll.reserveCapacity(4_096)
+        }
     }
 
     func consume(_ buffer: AVAudioPCMBuffer) {
@@ -225,7 +232,40 @@ private final class VoicePCMSink: @unchecked Sendable {
             targetRate: ChimeVoiceController.sampleRate
         )
         guard !resampled.isEmpty else { return }
-        resampled.withUnsafeBufferPointer { ptr in
+
+        lock.lock()
+        defer { lock.unlock() }
+        if let handle = targetHandle {
+            Self.push(resampled, to: handle)
+        } else {
+            preRoll.append(contentsOf: resampled)
+            if preRoll.count > Self.maxPreRollSamples {
+                preRoll.removeFirst(preRoll.count - Self.maxPreRollSamples)
+            }
+        }
+    }
+
+    /// Promotes a pre-rolling sink into live streaming, flushing every sample captured since key-down
+    /// in strict FIFO order so the first spoken syllable is never clipped.
+    func promote(to handle: OpaquePointer) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !preRoll.isEmpty {
+            Self.push(preRoll, to: handle)
+            preRoll.removeAll(keepingCapacity: false)
+        }
+        targetHandle = handle
+    }
+
+    func invalidate() {
+        lock.lock()
+        defer { lock.unlock() }
+        targetHandle = nil
+        preRoll.removeAll(keepingCapacity: false)
+    }
+
+    private static func push(_ samples: [Float], to handle: OpaquePointer) {
+        samples.withUnsafeBufferPointer { ptr in
             guard let base = ptr.baseAddress else { return }
             chime_voice_push_pcm(handle, base, ptr.count)
         }
@@ -253,8 +293,25 @@ private enum VoiceCaptureError: LocalizedError {
 @MainActor
 private final class VoiceAudioCapture {
     private var engine: AVAudioEngine?
+    private var activeSink: VoicePCMSink?
 
-    func start(handle: OpaquePointer) throws {
+    /// Starts microphone capture immediately on hotkey-down into an in-memory pre-roll buffer so
+    /// CoreAudio spin-up overlaps with the hold threshold and the first syllable is never clipped.
+    func startPreRoll() throws {
+        try startEngine(handle: nil)
+    }
+
+    /// Promotes an active pre-roll capture seamlessly into live streaming (flushing buffered audio),
+    /// or starts a fresh capture when pre-roll was not active.
+    func promoteOrStart(handle: OpaquePointer) throws {
+        if engine != nil, let sink = activeSink {
+            sink.promote(to: handle)
+            return
+        }
+        try startEngine(handle: handle)
+    }
+
+    private func startEngine(handle: OpaquePointer?) throws {
         stop()
         guard AVCaptureDevice.default(for: .audio) != nil else {
             throw VoiceCaptureError.noInputDevice
@@ -296,9 +353,12 @@ private final class VoiceAudioCapture {
             throw startError
         }
         self.engine = engine
+        self.activeSink = sink
     }
 
     func stop() {
+        activeSink?.invalidate()
+        activeSink = nil
         guard let engine else { return }
         _ = chime_objc_try({
             engine.stop()
@@ -329,7 +389,8 @@ public final class ChimeVoiceController {
         case finishing
     }
 
-    private static let holdThreshold: Duration = .milliseconds(220)
+    private static let fnHoldThreshold: Duration = .milliseconds(120)
+    private static let modifierHoldThreshold: Duration = .milliseconds(160)
     private static let escKeyCode: UInt16 = 0x35
 
     private let handle: OpaquePointer?
@@ -483,8 +544,20 @@ public final class ChimeVoiceController {
         }
         phase = .arming
         voiceLog.notice("arming hold-to-talk for \(spec.label, privacy: .public)")
+
+        // Pre-roll microphone capture at t=0 ms (when already authorized & model installed) so
+        // CoreAudio spin-up overlaps with the hold threshold and the first spoken syllable is
+        // never clipped.
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            VoiceModelManager.shared.refresh()
+            if VoiceModelManager.shared.installed {
+                try? capture.startPreRoll()
+            }
+        }
+
+        let threshold = spec.flag == .function ? Self.fnHoldThreshold : Self.modifierHoldThreshold
         armTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.holdThreshold)
+            try? await Task.sleep(for: threshold)
             guard let self, !Task.isCancelled, self.phase == .arming else { return }
             self.armTask = nil
             let cgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
@@ -498,6 +571,7 @@ public final class ChimeVoiceController {
             let clean = !spec.hasOtherChordModifiers(held)
             guard stillDown, clean, NSEvent.pressedMouseButtons == 0 else {
                 voiceLog.notice("arm aborted at threshold: cgRaw=\(cgRaw, privacy: .public) stillDown=\(stillDown, privacy: .public) clean=\(clean, privacy: .public)")
+                self.capture.stop()
                 self.phase = .idle
                 if !stillDown {
                     self.hotkeyDown = false
@@ -513,6 +587,7 @@ public final class ChimeVoiceController {
         armTask?.cancel()
         armTask = nil
         if phase == .arming {
+            capture.stop()
             phase = .idle
         }
     }
@@ -524,6 +599,7 @@ public final class ChimeVoiceController {
               let active = ChimeEngineBridge.shared.activeTextClient()
         else {
             voiceLog.debug("startRecording skipped: guard failed")
+            capture.stop()
             phase = .idle
             return
         }
@@ -532,6 +608,7 @@ public final class ChimeVoiceController {
         let caret = ChimeEngineBridge.shared.caretRect(for: active.key)
         VoiceModelManager.shared.refresh()
         guard VoiceModelManager.shared.installed else {
+            capture.stop()
             phase = .idle
             VoiceInputPanel.shared.flash(
                 message: "请先在「偏好设置 → 语音输入」下载离线语音模型",
@@ -545,6 +622,7 @@ public final class ChimeVoiceController {
         case .authorized:
             break
         case .notDetermined:
+            capture.stop()
             phase = .idle
             VoiceInputPanel.shared.flash(
                 message: "首次语音输入需要麦克风权限，授权后再次按住 \(spec.label) 说话",
@@ -554,6 +632,7 @@ public final class ChimeVoiceController {
             Task { _ = await AVCaptureDevice.requestAccess(for: .audio) }
             return
         default:
+            capture.stop()
             phase = .idle
             VoiceInputPanel.shared.flash(
                 message: "麦克风权限已关闭：请在「系统设置 › 隐私与安全性 › 麦克风」中允许 Chime",
@@ -564,6 +643,7 @@ public final class ChimeVoiceController {
         }
 
         guard let exePath = Bundle.main.executableURL?.path else {
+            capture.stop()
             phase = .idle
             return
         }
@@ -591,6 +671,7 @@ public final class ChimeVoiceController {
             let msg = String(cString: errPtr)
             chime_string_free(errPtr)
             voiceLog.error("chime_voice_start failed: \(msg, privacy: .public)")
+            capture.stop()
             phase = .idle
             VoiceInputPanel.shared.flash(message: "语音启动失败：\(msg)", anchor: caret, isError: true)
             return
@@ -601,10 +682,11 @@ public final class ChimeVoiceController {
         StatusToastPanel.shared.hide()
 
         do {
-            try capture.start(handle: handle)
+            try capture.promoteOrStart(handle: handle)
         } catch {
             chime_voice_cancel(handle)
             voiceLog.error("AVAudioEngine start failed: \(error.localizedDescription, privacy: .public)")
+            capture.stop()
             phase = .idle
             VoiceInputPanel.shared.flash(
                 message: "无法打开麦克风：\(error.localizedDescription)",

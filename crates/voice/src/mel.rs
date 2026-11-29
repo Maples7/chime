@@ -57,9 +57,22 @@ impl WhisperMelExtractor {
     ///
     /// Returns [`VoiceError::Mlx`] on tensor operation failure.
     pub fn extract(&self, pcm: &[f32]) -> Result<Array, VoiceError> {
+        self.extract_with_max(pcm).map(|(mel, _)| mel)
+    }
+
+    /// Computes `([128, T] log-mel, global_log10_max)` so streaming caches can detect if peak
+    /// utterance loudness shifted enough to invalidate cached 8.0-second `AuT` windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Mlx`] on tensor operation failure.
+    pub fn extract_with_max(&self, pcm: &[f32]) -> Result<(Array, f32), VoiceError> {
         if pcm.is_empty() {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            return Ok(Array::from_slice::<f32>(&[], &[NUM_MEL_BINS as i32, 0]));
+            return Ok((
+                Array::from_slice::<f32>(&[], &[NUM_MEL_BINS as i32, 0]),
+                -10.0,
+            ));
         }
 
         // Reflect-pad by N_FFT / 2 on both sides (matching PyTorch/HF `stft(..., center=True)`).
@@ -122,10 +135,12 @@ impl WhisperMelExtractor {
         let log_spec = maximum(&log10_spec, &dyn_floor)
             .map_err(|e| VoiceError::Mlx(format!("mel dyn clamp failed: {e}")))?;
 
-        log_spec
+        let normed = log_spec
             .add(Array::from_f32(4.0_f32))
             .and_then(|v| v.divide(Array::from_f32(4.0_f32)))
-            .map_err(|e| VoiceError::Mlx(format!("mel norm failed: {e}")))
+            .map_err(|e| VoiceError::Mlx(format!("mel norm failed: {e}")))?;
+        let max_scalar = max_val.item_cast::<f32>();
+        Ok((normed, max_scalar))
     }
 }
 

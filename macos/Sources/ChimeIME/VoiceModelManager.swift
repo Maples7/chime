@@ -5,7 +5,7 @@ import Foundation
 public struct VoiceModelPack: Sendable {
     public static let defaultPackId = "qwen3-asr-0.6b-a4e8d4-g64"
     public static let defaultDisplayName = "Qwen3-ASR-0.6B (MLX a4e8d4 离线中英双语)"
-    public static let approxDownloadSizeText = "约 505 MB"
+    public static let approxDownloadSizeText = "约 410 MB"
     public static let requiredFiles = [
         "model.safetensors",
         "voice_config.json",

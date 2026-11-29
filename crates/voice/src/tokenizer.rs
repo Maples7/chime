@@ -85,7 +85,8 @@ impl Qwen3Tokenizer {
             special_ids.insert(id, tok.to_owned());
         }
 
-        // Also ingest any special tokens declared in tokenizer_config.json if present.
+        // Ingest any special tokens declared in tokenizer_config.json if present (overriding
+        // default 151K IDs when using a pruned vocabulary pack).
         let tok_cfg_path = dir.join("tokenizer_config.json");
         if let Ok(raw) = fs::read_to_string(&tok_cfg_path)
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
@@ -98,9 +99,32 @@ impl Qwen3Tokenizer {
                     id_str.parse::<i32>(),
                     entry.get("content").and_then(serde_json::Value::as_str),
                 ) {
-                    special_tokens.insert(content.to_owned(), id);
+                    if let Some(old_id) = special_tokens.insert(content.to_owned(), id)
+                        && old_id != id
+                    {
+                        special_ids.remove(&old_id);
+                    }
                     special_ids.insert(id, content.to_owned());
                 }
+            }
+        }
+        // Also honor remapped special tokens stored directly in vocab.json.
+        for tok in [
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|audio_start|>",
+            "<|audio_end|>",
+            "<|audio_pad|>",
+            ASR_TEXT_TAG,
+        ] {
+            if let Some(&id) = token_to_id.get(tok) {
+                if let Some(old_id) = special_tokens.insert(tok.to_owned(), id)
+                    && old_id != id
+                {
+                    special_ids.remove(&old_id);
+                }
+                special_ids.insert(id, tok.to_owned());
             }
         }
 
@@ -124,23 +148,28 @@ impl Qwen3Tokenizer {
     /// `<|audio_end|><|im_end|>\n<|im_start|>assistant\n`
     #[must_use]
     pub fn build_asr_prompt_parts(&self, system_prompt: &str) -> (Vec<i32>, Vec<i32>) {
+        let im_start = self.special_id("<|im_start|>").unwrap_or(IM_START_ID);
+        let im_end = self.special_id("<|im_end|>").unwrap_or(IM_END_ID);
+        let audio_start = self.special_id("<|audio_start|>").unwrap_or(AUDIO_START_ID);
+        let audio_end = self.special_id("<|audio_end|>").unwrap_or(AUDIO_END_ID);
+
         let mut prefix = Vec::with_capacity(64);
-        prefix.push(IM_START_ID);
+        prefix.push(im_start);
         prefix.extend(self.encode_plain("system\n"));
         if !system_prompt.trim().is_empty() {
             prefix.extend(self.encode_plain(system_prompt.trim()));
         }
-        prefix.push(IM_END_ID);
+        prefix.push(im_end);
         prefix.extend(self.encode_plain("\n"));
-        prefix.push(IM_START_ID);
+        prefix.push(im_start);
         prefix.extend(self.encode_plain("user\n"));
-        prefix.push(AUDIO_START_ID);
+        prefix.push(audio_start);
 
         let mut suffix = Vec::with_capacity(16);
-        suffix.push(AUDIO_END_ID);
-        suffix.push(IM_END_ID);
+        suffix.push(audio_end);
+        suffix.push(im_end);
         suffix.extend(self.encode_plain("\n"));
-        suffix.push(IM_START_ID);
+        suffix.push(im_start);
         suffix.extend(self.encode_plain("assistant\n"));
 
         (prefix, suffix)

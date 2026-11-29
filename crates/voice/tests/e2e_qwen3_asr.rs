@@ -2,7 +2,7 @@
 
 use std::{path::Path, time::Instant};
 
-use chime_voice::{Qwen3AsrEngine, SAMPLE_RATE, VoiceCoordinator, VoiceState};
+use chime_voice::{Qwen3AsrEngine, SAMPLE_RATE, StreamCache, VoiceCoordinator, VoiceState};
 
 fn read_pcm16_wav(path: &Path) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap_or_default();
@@ -96,4 +96,55 @@ fn e2e_qwen3_asr_matches_python_reference() {
             "expected `{must_contain}` in `{text}`"
         );
     }
+
+    // Simulated live streaming benchmark on 15.5 s of `zh_long.wav` (fed every 0.5 s) + final flush.
+    let long_pcm = read_pcm16_wav(&Path::new(&wav_dir).join("zh_long.wav"));
+    let slice_end = long_pcm.len().min(SAMPLE_RATE * 15);
+    let mut cache = StreamCache::default();
+    let mut cached_ticks_ms = Vec::new();
+    let mut step_samples = SAMPLE_RATE * 2;
+    while step_samples <= slice_end {
+        let t_tick = Instant::now();
+        let tick_res =
+            engine.transcribe_streaming(&long_pcm[..step_samples], "", 160, &mut cache, false);
+        assert!(tick_res.is_ok(), "streaming tick failed: {tick_res:?}");
+        cached_ticks_ms.push(t_tick.elapsed().as_secs_f64() * 1000.0);
+        step_samples += SAMPLE_RATE / 2;
+    }
+    let mut final_pcm = long_pcm[..slice_end].to_vec();
+    final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
+
+    let t_flush = Instant::now();
+    let streamed_res = engine.transcribe_streaming(&final_pcm, "", 384, &mut cache, true);
+    assert!(
+        streamed_res.is_ok(),
+        "streaming final flush failed: {streamed_res:?}"
+    );
+    let Ok(streamed_final) = streamed_res else {
+        return;
+    };
+    let flush_ms = t_flush.elapsed().as_secs_f64() * 1000.0;
+
+    let t_cold = Instant::now();
+    let cold_res = engine.transcribe(&final_pcm, "", 384);
+    assert!(cold_res.is_ok(), "cold final failed: {cold_res:?}");
+    let Ok(cold_final) = cold_res else {
+        return;
+    };
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let tail_ticks: Vec<f64> = cached_ticks_ms.iter().copied().skip(12).collect();
+    #[allow(clippy::cast_precision_loss)]
+    let tail_mean_ms = if tail_ticks.is_empty() {
+        0.0
+    } else {
+        tail_ticks.iter().sum::<f64>() / tail_ticks.len() as f64
+    };
+    println!(
+        "[STREAM 15s] tail_preview_mean={tail_mean_ms:.1}ms cached_flush={flush_ms:.1}ms cold_flush={cold_ms:.1}ms (speedup={:.2}x)",
+        cold_ms / flush_ms.max(0.1)
+    );
+    println!("  streamed: {streamed_final}");
+    println!("  cold:     {cold_final}");
+    assert_eq!(streamed_final, cold_final, "streaming final must match cold");
 }
