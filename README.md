@@ -15,19 +15,19 @@
 在 **`v0.17.0`** 中，Chime 实现了端侧模型**「更小、更快、更准」**的全面代差跃迁：敲击任意按键时由 `< 0.8 ms` 的无损瘦身 `mmap` 双轨词图（`CHIMED02`，`19.7 MB`）瞬间出字；后台异步线程在 Apple Silicon 统一内存上运行全新 **BI-12L `SOUP-50 + SNLM` 混合精度 MLX `Qwen3`（`139.6 MB`，比 v0.16 18L 缩小 `-26.6%`、提速 `~30%`）**——结合 `Qwen3-14B-Base` Born-Again 蒸馏、原生 **Self-Normalizing LM Head (`SNLM`) 稀疏候选行收集**、**`EAGLE-1L` 神经灰字 `Tab` 续写（`8.3 MB` 4-bit，Top-5 一致率 `80.36%`）**与 **`SmartPunctHead` 智能标点提示（`1.1 MB` FP16，`< 0.2 ms`）**，全功能安装包反而从 `192 MB` 瘦身至 **`154 MB`**！纯单模型即可达到 **`95.31%` Dev / `93.76%` 盲测（`+1.48%`）/ `82.07%` 万条盲测（`Hit@5 91.25%`，逐键 `p50 = 13.1 ms`）**；按需挂载全新严格 `< 500 MB` 的 **`14B-BI-16L` 4-bit QAT 可选 Tier-2（`481 MB`，体积仅为 4B 的 `1/4.7`）**后，仅对 `14.8%` 纠结句触发，即可在严格盲测追平 `2.27 GB 4B` 的 **`94.36%`**（`MRR 0.9543` 反超，`dev_suite 96.26%`，`p50 = 93.4 ms` 零额外延迟）。
 
 - **在线交互体验与下载中心**：[https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
-- **学术论文预印本（v2 PDF）**：[*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Pinyin-Constrained Beam Search, Block-Influence Compression, and Confidence-Gated Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf)（Typst 源码位于 [`paper/`](paper/)）
-- **最新发布版本（`v0.17.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **学术论文预印本（v3 PDF）**：[*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf)（Typst 源码位于 [`paper/`](paper/)）
+- **最新发布版本（`v0.17.1`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## 下载与安装（`v0.17.0`）
+## 下载与安装（`v0.17.1`）
 
-系统要求：**macOS 15.0（Sequoia）及以上**，搭载 **Apple Silicon（`M1` / `M2` / `M3` / `M4` / `M5`）** 的 Mac。
+系统要求：**macOS 14.0（Sonoma）/ macOS 15（Sequoia）/ macOS 26（Tahoe）及以上**，搭载 **Apple Silicon（`M1` / `M2` / `M3` / `M4` / `M5`）** 的 Mac。
 
 | 发布产物 | 下载直链 | 体积 | 说明 |
 | :--- | :--- | ---: | :--- |
-| **macOS 安装包（`.pkg`）** | [**`Chime-v0.17.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | 内置 `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` 智能标点头；自动安装至用户态 `~/Library/Input Methods/Chime.app`，此后升级**无需密码/指纹、静默完成** |
-| **便携版应用包（`.zip`）** | [**`Chime-v0.17.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
+| **macOS 安装包（`.pkg`）** | [**`Chime-v0.17.1-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | 内置 `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` 智能标点头（`macOS 14.0+` 全兼容 Metal 库）；自动安装至用户态 `~/Library/Input Methods/Chime.app` 并静默刷新 TIS 缓存，此后升级**无需密码/指纹、静默完成** |
+| **便携版应用包（`.zip`）** | [**`Chime-v0.17.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
 | **古诗词曲赋与古文卡带** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/classics-poetry.imepack.zip) | `15 MB` | `266,816` 古典词条 + `231,593` 条全篇 `Tab` 续写链 + 12L SNLM 锚定 Rank-8 古文 LoRA（`4.14 MB`） |
 | **开发者中英双语卡带** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/tech-developer.imepack.zip) | `3.8 MB` | 系统/AI/云原生中英术语 + 精确驼峰大小写 + 12L SNLM 锚定 Rank-8 技术 LoRA（`4.14 MB`） |
 | **可选 `<500 MB` 超级 Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/latest/download/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` 蒸馏 BI-16L 4-bit QAT（量化损仅 `0.0049 nats`），解压后在偏好设置指向该目录即可盲测冲上 **`94.36%`**（5 分钟空闲自动卸载） |

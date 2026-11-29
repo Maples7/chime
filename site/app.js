@@ -94,7 +94,7 @@ const I18N_EN = {
   "nav.bench": "Benchmarks",
   "nav.packs": "LoRA & Tier-2",
   "nav.diy": "Private LoRA",
-  "hero.eyebrow": "macOS 15+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0",
+  "hero.eyebrow": "macOS 14+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0",
   "hero.title": "139.6 MB 12-Layer SNLM + EAGLE Ghost Tab — 154 MB installer, up to 94.36% blind holdout.",
   "hero.lead": "Chime is a 100% offline neural Chinese Pinyin IME for Apple Silicon written in Rust and Swift 6. Chime v0.17.0 upgrades to our BI-12L SOUP-50 + SNLM backbone (139.6 MB, 13.1 ms/keystroke p50) with native async EAGLE-1L Ghost Tab (8.3 MB) and SmartPunctHead (1.1 MB) — reaching 93.76% solo blind holdout and 94.36% (dev_suite 96.26%) with our compact 481 MB 14B-BI-16L optional Tier-2.",
   "hero.dlPkg": "Download macOS Installer (.pkg)",

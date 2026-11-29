@@ -15,19 +15,19 @@
 In **`v0.17.0`**, Chime delivers a generational **"smaller, faster, smarter"** leap on Apple Silicon: every keystroke gets `< 0.8 ms` instant feedback from the lossless-slimmed `mmap` lattice (`CHIMED02`, `19.7 MB`), while the async Metal actor runs our new **BI-12L `SOUP-50 + SNLM` mixed-precision MLX `Qwen3` (`139.6 MB`, `-26.6%` smaller and `~30%` faster than `v0.16`'s 18L)** — combining `Qwen3-14B-Base` Born-Again distillation, native **Self-Normalizing LM Head (`SNLM`) sparse candidate gathering**, **`EAGLE-1L` neural ghost-Tab continuation (`8.3 MB` 4-bit, `80.36%` Top-5 agreement)**, and **`SmartPunctHead` post-commit punctuation hints (`1.1 MB` FP16, `< 0.2 ms`)** — shrinking the full installer from `192 MB` down to **`154 MB`**! Solo Tier-1 achieves **`95.31%` Dev / `93.76%` blind holdout (`+1.48%`, `p50 = 13.1 ms/keystroke`) / `82.07%` on 10k blind holdout (`Hit@5 91.25%`)**. Mounting our optional **`< 500 MB` `14B-BI-16L` 4-bit QAT Tier-2 (`481 MB`, `4.7×` smaller than `2.27 GB 4B`)** escalates only `14.8%` of uncertain sentences to match `2.27 GB 4B` at **`94.36%`** blind holdout (**higher `MRR 0.9543`**, **`96.26%` Dev**, `p50 = 93.4 ms`, auto-unloads after 5 min idle).
 
 - **Website & Interactive Live Demo**: [https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
-- **Research Paper (PDF)**: [*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Pinyin-Constrained Beam Search, Block-Influence Compression, and Confidence-Gated Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf) ([Typst & arXiv LaTeX sources in `paper/`](paper/))
-- **Latest macOS Installer & Cartridges (`v0.17.0`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **Research Paper (v3 PDF)**: [*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf) ([Typst sources in `paper/`](paper/))
+- **Latest macOS Installer & Cartridges (`v0.17.1`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## Download & Installation (`v0.17.0`)
+## Download & Installation (`v0.17.1`)
 
-Requires **macOS 15.0 (Sequoia) or newer** on **Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`)**.
+Requires **macOS 14.0 (Sonoma) / macOS 15 (Sequoia) / macOS 26 (Tahoe) or newer** on **Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`)**.
 
 | Artifact | Direct Download | Size | Notes |
 | :--- | :--- | ---: | :--- |
-| **macOS Installer (`.pkg`)** | [**`Chime-v0.17.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | Bundles `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` SmartPunct; installs to `~/Library/Input Methods/Chime.app` for **passwordless silent future updates** |
-| **Portable App Bundle (`.zip`)** | [**`Chime-v0.17.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
+| **macOS Installer (`.pkg`)** | [**`Chime-v0.17.1-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | Bundles `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` SmartPunct (`macOS 14.0+` compatible Metal library); installs to `~/Library/Input Methods/Chime.app` and refreshes HIToolbox/TIS cache cleanly for **passwordless silent future updates** |
+| **Portable App Bundle (`.zip`)** | [**`Chime-v0.17.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
 | **Classical Poetry & Guwen Pack** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/classics-poetry.imepack.zip) | `15 MB` | `266,816` classical entries + `231,593` `Tab` chains + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
 | **Developer Bilingual Pack** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/tech-developer.imepack.zip) | `3.8 MB` | Systems/AI/Cloud bilingual lexicon + exact casing + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
 | **Optional `< 500 MB` Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/latest/download/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` distilled BI-16L 4-bit QAT (`0.0049 nats` quant gap) — **`94.36%`** blind holdout, auto-unloads after 5 min idle |

@@ -24,15 +24,15 @@ public struct OfficialPackCatalogItem: Identifiable, Sendable {
             id: "classics-poetry",
             title: "古典诗词曲赋与成语全库",
             routingBadge: "古汉语语境自动激活",
-            summary: "26.6 万古典词条 + 23.1 万条全篇逐句 Tab 续写链 + 18L Rank-8 古文 LoRA",
-            approxSize: "~24 MB"
+            summary: "26.6 万古典词条 + 23.1 万条全篇逐句 Tab 续写链 + 12L SNLM Rank-8 古文 LoRA",
+            approxSize: "~15 MB"
         ),
         OfficialPackCatalogItem(
             id: "tech-developer",
             title: "开发者中英技术双语包",
             routingBadge: "终端 / IDE 自动激活",
-            summary: "Rust / Swift / AI / 云原生双语术语与精确驼峰大小写 + 18L Rank-8 技术 LoRA",
-            approxSize: "~8.9 MB"
+            summary: "Rust / Swift / AI / 云原生双语术语与精确驼峰大小写 + 12L SNLM Rank-8 技术 LoRA",
+            approxSize: "~3.8 MB"
         )
     ]
 }
@@ -288,15 +288,29 @@ public final class ChimeUpdateManager: ObservableObject {
             try? FileManager.default.removeItem(at: backupURL)
             try? FileManager.default.removeItem(at: workDir)
 
+            _ = Self.runProcess("/usr/bin/xattr", ["-dr", "com.apple.quarantine", targetBundleURL.path])
+            _ = Self.runProcess("/usr/bin/touch", [targetBundleURL.deletingLastPathComponent().path])
+
             let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
             _ = Self.runProcess(lsregister, ["-f", "-R", "-trusted", targetBundleURL.path])
 
-            // Spawn a detached relauncher after 0.35s and exit cleanly so IMKServer reconnects
-            // WITHOUT passing `--activate-on-install` (prevents macOS 15+ redundant enable sheets!).
+            let newBinPath = targetBundleURL.appendingPathComponent("Contents/MacOS/Chime").path
+            if FileManager.default.isExecutableFile(atPath: newBinPath) {
+                _ = Self.runProcess(newBinPath, ["--reregister", targetBundleURL.path])
+            }
+
+            // Refresh user IntlDataCache + input agents after exiting so macOS HIToolbox never
+            // displays a blank blue row for the newly replaced bundle inode/CFBundleVersion.
             let relaunch = Process()
             relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
             let escaped = targetBundleURL.path.replacingOccurrences(of: "'", with: "'\\''")
-            relaunch.arguments = ["-c", "sleep 0.35 && /usr/bin/open -n -g -a '\(escaped)'"]
+            relaunch.arguments = [
+                "-c",
+                "sleep 0.35; CDIR=$(/usr/bin/getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true); " +
+                "[ -n \"$CDIR\" ] && rm -f \"$CDIR\"/com.apple.IntlDataCache.le* \"$CDIR\"/com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le* 2>/dev/null; " +
+                "killall imklaunchagent TextInputMenuAgent TextInputSwitcher Keyboard-Settings.extension 2>/dev/null || true; " +
+                "sleep 0.4; /usr/bin/open -g -a '\(escaped)' 2>/dev/null || true"
+            ]
             try? relaunch.run()
             exit(0)
         } catch {

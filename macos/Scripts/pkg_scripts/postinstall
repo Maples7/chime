@@ -7,7 +7,7 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 LOG_FILE="/tmp/chime-install.log"
 
 {
-    echo "=== Chime postinstall v0.17.0 started at $(date) ==="
+    echo "=== Chime postinstall v0.17.1 started at $(date) ==="
 
     CONSOLE_USER="$(/usr/bin/stat -f "%Su" /dev/console 2>/dev/null || true)"
     CONSOLE_UID=""
@@ -91,11 +91,23 @@ LOG_FILE="/tmp/chime-install.log"
     "$LSREGISTER" -f -R -trusted "$TARGET_APP" 2>&1 || true
 
     if [ "$ALREADY_ENABLED" -eq 1 ]; then
-        echo "Smooth upgrade path: gently restarting Chime without disturbing TIS registration"
+        echo "Smooth upgrade path: refreshing IntlDataCache + silent TIS reregister without disturbing enabled state"
+        rm -f /System/Library/Caches/com.apple.IntlDataCache.le* \
+              /Library/Caches/com.apple.IntlDataCache.le* \
+              /private/var/folders/*/*/C/com.apple.IntlDataCache.le* \
+              /private/var/folders/*/*/C/*/com.apple.IntlDataCache.le* 2>&1 || true
+
         if [ -n "$CONSOLE_UID" ] && [ -x "$APP_BIN" ]; then
+            USER_CACHE_DIR="$(/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+            if [ -n "$USER_CACHE_DIR" ] && [ -d "$USER_CACHE_DIR" ]; then
+                rm -f "$USER_CACHE_DIR"/com.apple.IntlDataCache.le* \
+                      "$USER_CACHE_DIR"/com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le* 2>&1 || true
+            fi
             /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$LSREGISTER" -f -R -trusted "$TARGET_APP" 2>&1 || true
-            sleep 0.3
-            /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -n -g -a "$TARGET_APP" 2>&1 || true
+            /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$APP_BIN" --reregister "$TARGET_APP" 2>&1 || true
+            killall imklaunchagent TextInputMenuAgent TextInputSwitcher Keyboard-Settings.extension 2>&1 || true
+            sleep 0.6
+            /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -g -a "$TARGET_APP" 2>&1 || true
         fi
     else
         echo "Fresh install path: registering Chime with HIToolbox and opening Input Sources"
@@ -147,7 +159,7 @@ LOG_FILE="/tmp/chime-install.log"
         fi
     fi
 
-    echo "=== Chime postinstall v0.17.0 finished at $(date) ==="
+    echo "=== Chime postinstall v0.17.1 finished at $(date) ==="
 } >> "$LOG_FILE" 2>&1 || true
 
 chmod 644 "$LOG_FILE" 2>/dev/null || true

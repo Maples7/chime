@@ -108,8 +108,14 @@ bench: bench-dev bench-test
 
 swift-build:
 	@mkdir -p "$(MLX_METAL_OUT_DIR)"
+	@if [ ! -f "$(MLX_METAL_OUT_DIR)/mlx.metallib" ] || strings "$(MLX_METAL_OUT_DIR)/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])'; then \
+		echo "Rebuilding mlx-sys + mlx.metallib strictly for macOS $(MACOSX_DEPLOYMENT_TARGET)..."; \
+		rm -f "$(MLX_METAL_OUT_DIR)/mlx.metallib"; \
+		cargo clean --release -p mlx-sys; \
+	fi
 	@MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_OSX_DEPLOYMENT_TARGET=14.0 MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" RUSTFLAGS="--remap-path-prefix=$(HOME)=~" cargo build --release -p chime-ffi
 	@test -f "$(MLX_METAL_OUT_DIR)/mlx.metallib" || { echo "Missing $(MLX_METAL_OUT_DIR)/mlx.metallib after chime-ffi build"; exit 1; }
+	@! strings "$(MLX_METAL_OUT_DIR)/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])' || { echo "FATAL: mlx.metallib targets macOS > 14.0; refusing to ship incompatible Metal AIR"; exit 1; }
 	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift build -c release -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w
 
 macos-bundle: build-core-dict build-icons swift-build
@@ -126,9 +132,13 @@ macos-bundle: build-core-dict build-icons swift-build
 	@cp "$(CORE_DICT)" "$(APP_BUNDLE)/Contents/Resources/core.imedict"
 	@cp -R "$(BASE_NEURAL_DIR)" "$(APP_BUNDLE)/Contents/Resources/neural"
 	@cp NOTICE "$(APP_BUNDLE)/Contents/Resources/NOTICE"
+	@find "$(APP_BUNDLE)" -name '._*' -delete
 	@chmod -R u+rwX,go+rX "$(APP_BUNDLE)"
 	@xattr -cr "$(APP_BUNDLE)"
+	@PLIST_VER=$$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$(APP_BUNDLE)/Contents/Info.plist"); \
+		[ "$$PLIST_VER" = "$(VERSION)" ] || { echo "FATAL: Info.plist version $$PLIST_VER != Cargo version $(VERSION)"; exit 1; }
 	@! otool -L "$(APP_BUNDLE)/Contents/MacOS/Chime" | grep -q "libswift_stdio" || { echo "FATAL: Chime still links macOS 26+/15.4+ only libswift_stdio.dylib"; exit 1; }
+	@! strings "$(APP_BUNDLE)/Contents/Resources/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])' || { echo "FATAL: bundled mlx.metallib targets macOS > 14.0!"; exit 1; }
 	@if [ -n "$(APP_SIGN_IDENTITY)" ]; then \
 		echo "Signing $(APP_BUNDLE) with $(APP_SIGN_IDENTITY) (Hardened Runtime + Timestamp)..."; \
 		codesign --force --options runtime --timestamp --sign "$(APP_SIGN_IDENTITY)" "$(APP_BUNDLE)/Contents/MacOS/Chime"; \
@@ -171,6 +181,8 @@ define build-installer-pkg
 @rm -rf "$(DIST_DIR)/pkg-root" "$(DIST_DIR)/component.plist" "$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg"
 @mkdir -p "$(DIST_DIR)/pkg-root/Library/Application Support/ChimeInstaller" "$(RELEASE_DIR)"
 @COPYFILE_DISABLE=1 /usr/bin/ditto --norsrc --noextattr "$(APP_BUNDLE)" "$(DIST_DIR)/pkg-root/Library/Application Support/ChimeInstaller/Chime.app"
+@find "$(DIST_DIR)/pkg-root" macos/Scripts/pkg_scripts -name '._*' -delete
+@xattr -cr "$(DIST_DIR)/pkg-root" macos/Scripts/pkg_scripts
 @chmod +x macos/Scripts/pkg_scripts/postinstall
 @COPYFILE_DISABLE=1 /usr/bin/pkgbuild --analyze --root "$(DIST_DIR)/pkg-root" "$(DIST_DIR)/component.plist"
 @/usr/bin/plutil -replace 0.BundleIsRelocatable -bool NO "$(DIST_DIR)/component.plist"

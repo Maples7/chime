@@ -100,12 +100,29 @@ enum ChimeInputSourceRegistrar {
         return false
     }
 
+    /// Refreshes the bundle's TIS registration (`Info.plist`, `.lproj` names, icon, path/inode)
+    /// without calling `TISEnableInputSource` so macOS 15+ never displays an intrusive re-enable
+    /// prompt during upgrades.
+    static func reregisterMetadataOnly(bundleURL: URL) {
+        let regStatus = TISRegisterInputSource(bundleURL as CFURL)
+        if regStatus != noErr {
+            NSLog("Chime: TISRegisterInputSource (reregister) returned %d for %@", regStatus, bundleURL.path)
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String),
+            object: nil,
+            deliverImmediately: true
+        )
+    }
+
     @MainActor
     static func scheduleDaemonRegistration(tryAutoEnable: Bool) {
+        let bundleURL = Bundle.main.bundleURL
         if isAlreadyRegisteredAndEnabled() {
+            // Self-heal stale TIS bundle metadata (path/inode/CFBundleVersion) silently after upgrades.
+            reregisterMetadataOnly(bundleURL: bundleURL)
             return
         }
-        let bundleURL = Bundle.main.bundleURL
         _ = registerStep(bundleURL: bundleURL, tryAutoEnable: tryAutoEnable)
 
         let delays: [TimeInterval] = [0.3, 1.0, 2.2]
@@ -125,6 +142,12 @@ enum ChimeBootstrap {
 
     static func run() {
         let args = CommandLine.arguments
+        if let regIdx = args.firstIndex(of: "--reregister") {
+            let targetPath = (regIdx + 1 < args.count) ? args[regIdx + 1] : Bundle.main.bundleURL.path
+            let url = URL(fileURLWithPath: targetPath, isDirectory: true)
+            ChimeInputSourceRegistrar.reregisterMetadataOnly(bundleURL: url)
+            exit(0)
+        }
         if let regIdx = args.firstIndex(of: "--register") {
             let targetPath = (regIdx + 1 < args.count) ? args[regIdx + 1] : Bundle.main.bundleURL.path
             let url = URL(fileURLWithPath: targetPath, isDirectory: true)

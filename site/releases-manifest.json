@@ -1,7 +1,7 @@
 {
-  "version": "0.17.0",
-  "pkg_sha256": "af82dae0411c9b9efc898c94ae7974f20bb542e4f5fc954ef28c166d77ae05cb",
-  "zip_sha256": "1b7ade5a2b0dcf5385babcde279cc7ce78e345b552bb23cd73d6d0fd91357763",
-  "classics_sha256": "db835c3950cd095cd884fca00db268b4688b3432bfb0fc94aaa3d493fcedcf3c",
-  "tech_sha256": "c35bb74ad1209650cbf9818d4d917c83676f96bbe2e659ae4e9c10a76ee9a9f1"
+  "version": "0.17.1",
+  "pkg_sha256": "e6c7ad923e57794c5236b26d2874d80b05f8540b9f9dbaca36a650999acecd28",
+  "zip_sha256": "adb4c3f27be1706c01abc7391c72ce9d9045cfd56a1aeedd7284867e0fbfeef5",
+  "classics_sha256": "4f33b2f59ee06f719f9e52e18d8fce7ad90acd2c351bffb9153601e8d5d61441",
+  "tech_sha256": "2a468e87f38930c90bcea4be0635e0e4beea26e94528dc4995f52582b6b3f5c1"
 }
