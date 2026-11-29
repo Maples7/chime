@@ -35,7 +35,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use crate::{
-    config::{CandidateLayout, ChimeConfig, ConfigError, EnglishToggleKey, ShiftCommitMode},
+    config::{
+        CandidateLayout, ChimeConfig, ConfigError, EnglishToggleKey, ShiftCommitMode, VoiceConfig,
+    },
     personalize::{
         ImePackManifest, InstalledImePack, PackBuildOptions, PersonalizeError, TrainingRecord,
         build_colab_training_jsonl, build_imepack_dir, build_imepack_v2, discover_installed_packs,
@@ -738,6 +740,37 @@ impl ChimeEngine {
             sess.left_context = chars[start..].iter().collect();
             sess.last_committed_char = sess.left_context.chars().last();
         }
+    }
+
+    /// Builds a compact, read-only system prompt for offline `Qwen3-ASR-0.6B` context biasing from
+    /// the user's top personal entities and the active session's recent rolling context.
+    #[must_use]
+    pub fn voice_bias_prompt(&self, session_id: u64, now_epoch_secs: u64) -> String {
+        if !self.config.voice.context_biasing {
+            return String::new();
+        }
+        let mut terms: Vec<String> = Vec::with_capacity(24);
+        for (_reading, surface, _boost) in
+            self.user_store.active_personal_entities(now_epoch_secs, 20)
+        {
+            if !terms.contains(&surface) {
+                terms.push(surface);
+            }
+        }
+        let mut parts = Vec::new();
+        if !terms.is_empty() {
+            parts.push(terms.join(", "));
+        }
+        if let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) {
+            let trimmed = sess.left_context.trim();
+            if !trimmed.is_empty() {
+                let chars: Vec<char> = trimmed.chars().collect();
+                let start = chars.len().saturating_sub(64);
+                let tail: String = chars[start..].iter().collect();
+                parts.push(tail);
+            }
+        }
+        parts.join("\n")
     }
 
     /// Toggles Chinese full-width (`。，`) vs ASCII (`.,`) punctuation, persisting to

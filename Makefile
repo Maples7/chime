@@ -42,7 +42,7 @@ else \
 fi
 endef
 
-.PHONY: build test lint fmt build-models build-classics-corpus build-core-dict build-icons eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle build-public-packs release-artifacts release-notarize install-macos paper paper-arxiv clean
+.PHONY: build test lint fmt build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle build-public-packs release-artifacts release-notarize install-macos paper paper-arxiv clean
 
 build:
 	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --workspace --all-targets
@@ -90,6 +90,25 @@ build-icons:
 	@mkdir -p "$(DIST_DIR)"
 	@swift macos/Scripts/generate_icons.swift "$(MENU_ICON_PDF)" "$(ICONSET_DIR)"
 	@iconutil -c icns "$(ICONSET_DIR)" -o "$(APP_ICON_ICNS)"
+
+VOICE_SRC_DIR ?= /tmp/chime-voice-p0/qwen3-asr-0.6b
+VOICE_PACK_ID := qwen3-asr-0.6b-a4e8d4-g64
+VOICE_PACK_DIR := $(DIST_DIR)/voice-packs/$(VOICE_PACK_ID)
+
+build-voice-pack:
+	@mkdir -p "$(RELEASE_DIR)" "$(DIST_DIR)/voice-packs"
+	@if [ ! -f "$(VOICE_SRC_DIR)/model.safetensors" ]; then \
+		uv run --python 3.12 --no-project --with huggingface_hub python -c \
+			'from huggingface_hub import snapshot_download; snapshot_download("Qwen/Qwen3-ASR-0.6B", local_dir="$(VOICE_SRC_DIR)")'; \
+	fi
+	@uv run --python 3.12 --no-project --with mlx --with numpy \
+		python -I tools/quantize_qwen3_asr.py \
+		--src "$(VOICE_SRC_DIR)" \
+		--out "$(VOICE_PACK_DIR)" \
+		--audio-bits 4 --embed-bits 8 --decoder-bits 4 --group-size 64
+	@rm -f "$(RELEASE_DIR)/chime-voice-$(VOICE_PACK_ID).zip"
+	@COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$(VOICE_PACK_DIR)" "$(RELEASE_DIR)/chime-voice-$(VOICE_PACK_ID).zip"
+	@shasum -a 256 "$(RELEASE_DIR)/chime-voice-$(VOICE_PACK_ID).zip"
 
 eval: build-core-dict
 	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- eval --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)"
@@ -143,12 +162,12 @@ macos-bundle: build-core-dict build-icons swift-build
 	@! strings "$(APP_BUNDLE)/Contents/Resources/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])' || { echo "FATAL: bundled mlx.metallib targets macOS > 14.0!"; exit 1; }
 	@if [ -n "$(APP_SIGN_IDENTITY)" ]; then \
 		echo "Signing $(APP_BUNDLE) with $(APP_SIGN_IDENTITY) (Hardened Runtime + Timestamp)..."; \
-		codesign --force --options runtime --timestamp --sign "$(APP_SIGN_IDENTITY)" "$(APP_BUNDLE)/Contents/MacOS/Chime"; \
-		codesign --force --options runtime --timestamp --sign "$(APP_SIGN_IDENTITY)" "$(APP_BUNDLE)"; \
+		codesign --force --options runtime --timestamp --entitlements macos/Resources/Chime.entitlements --sign "$(APP_SIGN_IDENTITY)" "$(APP_BUNDLE)/Contents/MacOS/Chime"; \
+		codesign --force --options runtime --timestamp --entitlements macos/Resources/Chime.entitlements --sign "$(APP_SIGN_IDENTITY)" "$(APP_BUNDLE)"; \
 		codesign --verify --deep --strict --verbose=2 "$(APP_BUNDLE)"; \
 		! codesign -d --entitlements - "$(APP_BUNDLE)" 2>/dev/null | grep -q get-task-allow || { echo "Refusing get-task-allow entitlement in Developer ID bundle"; exit 1; }; \
 	else \
-		codesign --force --deep --sign - "$(APP_BUNDLE)"; \
+		codesign --force --deep --entitlements macos/Resources/Chime.entitlements --sign - "$(APP_BUNDLE)"; \
 	fi
 	@echo "Built $(APP_BUNDLE) v$(VERSION) (macOS 14.0+ compatible, bundled mlx.metallib + Qwen3 BI-12L SOUP-50 SNLM + EAGLE-1L + SmartPunct MLX Metal)"
 

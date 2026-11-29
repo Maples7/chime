@@ -1,5 +1,7 @@
 //! Narrow C-ABI hourglass waist bridging `chime-core` to Swift 6 (`@MainActor` `AppKit`/IMK).
 
+mod voice;
+
 use std::{
     ffi::{CStr, CString, c_char},
     path::PathBuf,
@@ -7,6 +9,7 @@ use std::{
 };
 
 use chime_core::{ChimeConfig, ChimeEngine, EngineResponse, KeyEvent};
+pub use voice::*;
 
 /// Opaque handle owned by Swift's `@MainActor final class ChimeEngineBridge`.
 #[derive(Debug)]
@@ -462,6 +465,27 @@ pub unsafe extern "C" fn chime_get_status_json(engine: *mut ChimeEngineHandle) -
     // SAFETY: `engine` is valid and non-null.
     let eng = unsafe { &*engine };
     encode_json(&eng.inner.status())
+}
+
+/// Builds a read-only context & personal-entity biasing prompt for offline `Qwen3-ASR-0.6B`.
+///
+/// # Safety
+///
+/// `engine` must be valid. Returned string must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_bias_prompt(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `engine` is valid and non-null.
+    let eng = unsafe { &*engine };
+    let prompt = eng
+        .inner
+        .voice_bias_prompt(session_id, current_epoch_secs());
+    CString::new(prompt.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 /// Frees a C string returned by any `chime_*` FFI function.

@@ -218,6 +218,23 @@ public final class ChimeInputController: IMKInputController {
         let hasCmdOrCtrl = !flags.isDisjoint(with: [.command, .control, .option])
         let secure = IsSecureEventInputEnabled()
 
+        // Hold-to-talk offline voice dictation observes modifier changes and owns keyboard events
+        // while actively recording/finishing, while keeping idle Command shortcuts zero-IPC.
+        let voiceConsumed: Bool = MainActor.assumeIsolated {
+            if type == .flagsChanged {
+                ChimeEngineBridge.shared.ensureSlot(controllerKey: key, client: unsafeClientObj)
+                ChimeVoiceController.shared.handleFlagsChanged(keyCode: keyCode, flags: flags)
+                return false
+            }
+            if ChimeVoiceController.shared.isActive {
+                return ChimeVoiceController.shared.interceptKeyDown(keyCode: keyCode, flags: flags)
+            }
+            return false
+        }
+        if voiceConsumed {
+            return true
+        }
+
         // Fast-path Command shortcuts (`Cmd+W`, `Cmd+Q`, etc.) straight back to the host app
         // with zero client IPC when idle so Qt/Telegram and Electron never lose shortcuts.
         if input.isCommandShortcut {

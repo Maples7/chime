@@ -21,13 +21,13 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.18.2</string>
+    <string>0.19.0</string>
     <key>CFBundleSupportedPlatforms</key>
     <array>
         <string>MacOSX</string>
     </array>
     <key>CFBundleVersion</key>
-    <string>32</string>
+    <string>33</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
@@ -36,6 +36,8 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Chime 仅在你主动开启离线语音输入并按住语音快捷键时使用麦克风进行 100% 本地语音识别，音频绝不上传或落盘。</string>
     <key>TICapsLockLanguageSwitchCapable</key>
     <true/>
     <key>InputMethodConnectionName</key>

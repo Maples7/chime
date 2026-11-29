@@ -62,6 +62,39 @@ pub enum ShiftCommitMode {
     CommitKeepChinese,
 }
 
+/// Offline MLX hold-to-talk voice dictation settings (`[voice]` in `config.toml`).
+///
+/// Disabled by default (`enabled = false`) with zero bundled model weights; enabling guides the
+/// user to download the verified on-demand `Qwen3-ASR-0.6B` MLX pack, and disabling prompts to
+/// reclaim 100% of downloaded voice storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    /// Master switch for hold-to-talk offline voice dictation (default `false`).
+    pub enabled: bool,
+    /// Modifier held to dictate (`right_option`, `left_option`, `any_option`, `right_command`,
+    /// `right_control`, `fn`).
+    pub hotkey: String,
+    /// Stream incremental live previews while speaking (default `true`, toggleable).
+    pub live_preview: bool,
+    /// Inject read-only personal entities and recent rolling context as ASR system prompt biasing.
+    pub context_biasing: bool,
+    /// Maximum single-utterance recording duration in seconds (`10..=600`, default `180`).
+    pub max_record_secs: u64,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hotkey: "right_option".to_string(),
+            live_preview: true,
+            context_biasing: true,
+            max_record_secs: 180,
+        }
+    }
+}
+
 /// Root user configuration stored at `~/Library/Application Support/Chime/config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -156,6 +189,9 @@ pub struct ChimeConfig {
     /// Enable asynchronous `SmartPunctHead` post-commit punctuation hints (`？/！/。/，`).
     #[serde(default = "default_true")]
     pub smart_punct_ghost: bool,
+    /// 100% offline MLX hold-to-talk voice dictation settings (disabled by default).
+    #[serde(default)]
+    pub voice: VoiceConfig,
 }
 
 const fn default_true() -> bool {
@@ -213,6 +249,7 @@ impl Default for ChimeConfig {
             tier2_alpha: 0.45,
             neural_ghost_tab: true,
             smart_punct_ghost: true,
+            voice: VoiceConfig::default(),
         }
     }
 }
@@ -229,6 +266,7 @@ impl ChimeConfig {
         cfg.candidate_font_size = cfg.candidate_font_size.clamp(13, 20);
         cfg.tier2_margin_threshold = cfg.tier2_margin_threshold.clamp(0.5, 10.0);
         cfg.tier2_alpha = cfg.tier2_alpha.clamp(0.0, 1.0);
+        cfg.voice.max_record_secs = cfg.voice.max_record_secs.clamp(10, 600);
         Ok(cfg)
     }
 
@@ -262,6 +300,7 @@ impl ChimeConfig {
         clean.candidate_font_size = clean.candidate_font_size.clamp(13, 20);
         clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
         clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
+        clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 600);
         let encoded = toml::to_string_pretty(&clean)?;
         std::fs::write(path, encoded)?;
         Ok(())
@@ -294,6 +333,25 @@ tier2_alpha = -0.5
         assert_eq!(clamped.tier2_model_dir, "~/models/qwen3-4b");
         assert!((clamped.tier2_margin_threshold - 10.0).abs() < 1e-6);
         assert!((clamped.tier2_alpha - 0.0).abs() < 1e-6);
+        assert!(!defaults.voice.enabled);
+        assert!(defaults.voice.live_preview);
+        assert!(defaults.voice.context_biasing);
+        assert_eq!(defaults.voice.hotkey, "right_option");
+        assert_eq!(defaults.voice.max_record_secs, 180);
+
+        let voice_clamped = ChimeConfig::from_toml_str(
+            r#"
+[voice]
+enabled = true
+hotkey = "fn"
+live_preview = false
+max_record_secs = 9999
+"#,
+        )?;
+        assert!(voice_clamped.voice.enabled);
+        assert_eq!(voice_clamped.voice.hotkey, "fn");
+        assert!(!voice_clamped.voice.live_preview);
+        assert_eq!(voice_clamped.voice.max_record_secs, 600);
         Ok(())
     }
 }

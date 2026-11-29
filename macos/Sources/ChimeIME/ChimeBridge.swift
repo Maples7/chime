@@ -152,6 +152,47 @@ public struct ChimeFuzzyDTO: Codable, Sendable, Equatable {
     )
 }
 
+/// Offline MLX hold-to-talk voice dictation settings (`[voice]` in `config.toml`).
+public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var hotkey: String
+    public var live_preview: Bool
+    public var context_biasing: Bool
+    public var max_record_secs: UInt64
+
+    public static let `default` = ChimeVoiceConfigDTO(
+        enabled: false,
+        hotkey: "right_option",
+        live_preview: true,
+        context_biasing: true,
+        max_record_secs: 180
+    )
+
+    public init(
+        enabled: Bool = false,
+        hotkey: String = "right_option",
+        live_preview: Bool = true,
+        context_biasing: Bool = true,
+        max_record_secs: UInt64 = 180
+    ) {
+        self.enabled = enabled
+        self.hotkey = hotkey
+        self.live_preview = live_preview
+        self.context_biasing = context_biasing
+        self.max_record_secs = max_record_secs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = Self.default
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        self.hotkey = try c.decodeIfPresent(String.self, forKey: .hotkey) ?? d.hotkey
+        self.live_preview = try c.decodeIfPresent(Bool.self, forKey: .live_preview) ?? d.live_preview
+        self.context_biasing = try c.decodeIfPresent(Bool.self, forKey: .context_biasing) ?? d.context_biasing
+        self.max_record_secs = try c.decodeIfPresent(UInt64.self, forKey: .max_record_secs) ?? d.max_record_secs
+    }
+}
+
 /// Full engine configuration mirrored for SwiftUI Settings binding.
 public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var scheme: String
@@ -182,6 +223,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var tier2_alpha: Double
     public var neural_ghost_tab: Bool
     public var smart_punct_ghost: Bool
+    public var voice: ChimeVoiceConfigDTO
 
     public static let `default` = ChimeConfigDTO(
         scheme: "full",
@@ -211,7 +253,8 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         tier2_margin_threshold: 2.2,
         tier2_alpha: 0.45,
         neural_ghost_tab: true,
-        smart_punct_ghost: true
+        smart_punct_ghost: true,
+        voice: .default
     )
 
     public init(
@@ -242,7 +285,8 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         tier2_margin_threshold: Double = 2.2,
         tier2_alpha: Double = 0.45,
         neural_ghost_tab: Bool = true,
-        smart_punct_ghost: Bool = true
+        smart_punct_ghost: Bool = true,
+        voice: ChimeVoiceConfigDTO = .default
     ) {
         self.scheme = scheme
         self.fuzzy = fuzzy
@@ -272,6 +316,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.tier2_alpha = tier2_alpha
         self.neural_ghost_tab = neural_ghost_tab
         self.smart_punct_ghost = smart_punct_ghost
+        self.voice = voice
     }
 
     public init(from decoder: Decoder) throws {
@@ -304,6 +349,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.tier2_alpha = try c.decodeIfPresent(Double.self, forKey: .tier2_alpha) ?? 0.45
         self.neural_ghost_tab = try c.decodeIfPresent(Bool.self, forKey: .neural_ghost_tab) ?? true
         self.smart_punct_ghost = try c.decodeIfPresent(Bool.self, forKey: .smart_punct_ghost) ?? true
+        self.voice = try c.decodeIfPresent(ChimeVoiceConfigDTO.self, forKey: .voice) ?? .default
     }
 }
 
@@ -425,6 +471,7 @@ public final class ChimeEngineBridge {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if type == .leftMouseDown || type == .rightMouseDown {
+                    ChimeVoiceController.shared.noteMouseDown()
                     self.keyOrMouseDuringShift = true
                     if self.inlineEnglishModeGlobal, let key = self.activeControllerKey {
                         self.reset(controllerKey: key)
@@ -436,6 +483,7 @@ public final class ChimeEngineBridge {
                     self.syncMenuBarEnBadge()
                     return
                 }
+                ChimeVoiceController.shared.handleFlagsChanged(keyCode: input.keyCode, flags: input.flags)
                 if let resp = self.pollModifierToggle(
                     controllerKey: self.activeControllerKey,
                     keyCode: input.keyCode,
@@ -604,6 +652,46 @@ public final class ChimeEngineBridge {
         inlineEnglishModeGlobal
     }
 
+    /// Last config synchronized with the Rust engine.
+    public var currentConfig: ChimeConfigDTO {
+        cachedConfig
+    }
+
+    /// Currently focused text client targeted by hold-to-talk voice dictation.
+    public func activeTextClient() -> (key: ObjectIdentifier, client: IMKTextInput)? {
+        guard let key = activeControllerKey,
+              let client = slots[key]?.lastClientObject as? IMKTextInput
+        else {
+            return nil
+        }
+        return (key, client)
+    }
+
+    /// Discards any in-progress Pinyin preedit before voice dictation takes over marked text.
+    public func discardCompositionForVoice(controllerKey: ObjectIdentifier) {
+        pollTasks.removeValue(forKey: controllerKey)?.cancel()
+        reset(controllerKey: controllerKey)
+        if hadMarkedPreedit(for: controllerKey),
+           let client = slots[controllerKey]?.lastClientObject as? IMKTextInput
+        {
+            client.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+        }
+        setHadMarkedPreedit(for: controllerKey, value: false)
+    }
+
+    /// Read-only personal entity + recent rolling context bias prompt for offline `Qwen3-ASR-0.6B`.
+    public func voiceBiasPrompt(controllerKey: ObjectIdentifier) -> String {
+        guard let handle else { return "" }
+        let sid = slots[controllerKey]?.sessionId ?? 0
+        guard let ptr = chime_voice_bias_prompt(handle, sid) else { return "" }
+        defer { chime_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
     public func caretRect(for controllerKey: ObjectIdentifier) -> NSRect {
         liveCaretOrMouseRect(for: controllerKey)
     }
@@ -655,6 +743,7 @@ public final class ChimeEngineBridge {
     }
 
     public func deactivate(controllerKey: ObjectIdentifier) {
+        ChimeVoiceController.shared.controllerDeactivated(controllerKey)
         pollTasks.removeValue(forKey: controllerKey)?.cancel()
         if activeControllerKey == controllerKey {
             activeControllerKey = nil

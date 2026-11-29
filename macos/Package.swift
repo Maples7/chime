@@ -24,6 +24,7 @@ let package = Package(
                 .linkedLibrary("sqlite3"),
                 .linkedLibrary("c++"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("InputMethodKit"),
                 .linkedFramework("Carbon"),

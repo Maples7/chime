@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import CChimeFFI
 import InputMethodKit
 
 enum ChimeInputSourceRegistrar {
@@ -268,6 +269,11 @@ enum ChimeBootstrap {
 
     static func run() {
         let args = CommandLine.arguments
+        // Isolated offline MLX voice worker subprocess: never initialize NSApplication or IMKServer.
+        if args.contains("--voice-worker") {
+            let status = chime_voice_worker_main(120)
+            exit(status)
+        }
         if let regIdx = args.firstIndex(of: "--reregister") {
             let targetPath = (regIdx + 1 < args.count) ? args[regIdx + 1] : Bundle.main.bundleURL.path
             let url = URL(fileURLWithPath: targetPath, isDirectory: true)
@@ -279,6 +285,13 @@ enum ChimeBootstrap {
             let url = URL(fileURLWithPath: targetPath, isDirectory: true)
             _ = ChimeInputSourceRegistrar.registerBlockingCLI(bundleURL: url, selectMode: true)
             exit(0)
+        }
+        // Refuse unrecognized `--*` CLI flags so ad-hoc CLI invocations (e.g. `Chime --help`)
+        // never spawn a duplicate IMKServer and clobber the live XPC endpoint (`clade:PM-14`).
+        let knownFlags: Set<String> = ["--activate-on-install"]
+        if args.dropFirst().contains(where: { $0.hasPrefix("--") && !knownFlags.contains($0) }) {
+            fputs("Chime is a macOS InputMethodKit daemon. Supported flags: --register, --reregister, --activate-on-install, --voice-worker\n", stderr)
+            exit(2)
         }
 
         let tryAutoEnable = args.contains("--activate-on-install")

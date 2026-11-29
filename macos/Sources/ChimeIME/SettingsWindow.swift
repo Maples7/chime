@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -69,6 +70,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     case appearance = "排版与外观"
     case fuzzy = "模糊音"
     case lexicon = "词库与 AI"
+    case voice = "语音输入"
 
     var id: String { rawValue }
 }
@@ -78,7 +80,11 @@ struct ChimeSettingsView: View {
     @State private var config: ChimeConfigDTO = ChimeEngineBridge.shared.getConfig() ?? .default
     @State private var status: ChimeStatusDTO? = ChimeEngineBridge.shared.getStatus()
     @State private var confirmClearHabits = false
+    @State private var confirmCleanVoiceOnDisable = false
+    @State private var confirmRemoveVoiceModel = false
+    @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     @ObservedObject private var updater = ChimeUpdateManager.shared
+    @ObservedObject private var voiceModels = VoiceModelManager.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -89,7 +95,7 @@ struct ChimeSettingsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 420)
+            .frame(maxWidth: 520)
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
 
@@ -105,6 +111,8 @@ struct ChimeSettingsView: View {
                     fuzzyPinyinTab
                 case .lexicon:
                     lexiconAndModelTab
+                case .voice:
+                    voiceInputTab
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -112,6 +120,8 @@ struct ChimeSettingsView: View {
         .frame(minWidth: 660, idealWidth: 680, minHeight: 700, idealHeight: 740)
         .onAppear {
             status = ChimeEngineBridge.shared.getStatus()
+            micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+            voiceModels.refresh()
             updater.ensureManifestLoadedQuietly()
         }
         .onChange(of: config) { _, newValue in
@@ -471,5 +481,191 @@ struct ChimeSettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var voiceEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { config.voice.enabled },
+            set: { newValue in
+                config.voice.enabled = newValue
+                voiceModels.refresh()
+                if newValue {
+                    micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+                } else {
+                    ChimeVoiceController.shared.shutdownWorker()
+                    if voiceModels.diskUsageBytes > 0 {
+                        confirmCleanVoiceOnDisable = true
+                    }
+                }
+            }
+        )
+    }
+
+    private var micStatusText: String {
+        switch micStatus {
+        case .authorized: "已允许 Chime 使用麦克风"
+        case .notDetermined: "尚未授权（开启后首次按住快捷键时系统会询问）"
+        case .denied, .restricted: "已拒绝：请在系统设置中允许 Chime 使用麦克风"
+        @unknown default: "未知"
+        }
+    }
+
+    private var voiceInputTab: some View {
+        Form {
+            Section("按住说话（100% 本地 MLX 离线推理，默认关闭）") {
+                Toggle("启用离线语音输入", isOn: voiceEnabledBinding)
+
+                if config.voice.enabled && !voiceModels.installed && voiceModels.progressMessage == nil {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("尚未下载离线语音模型：下载 \(VoiceModelPack.defaultDisplayName)（\(VoiceModelPack.approxDownloadSizeText)）后即可离线按住说话。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        HStack(spacing: 10) {
+                            Button("立即下载离线模型（\(VoiceModelPack.approxDownloadSizeText)）") {
+                                voiceModels.downloadOfficialPack()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            Button("从本地目录导入…") {
+                                presentVoiceModelImportPanel()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Picker("按住快捷键", selection: $config.voice.hotkey) {
+                    Text("右 Option ⌥（推荐）").tag("right_option")
+                    Text("左 Option ⌥").tag("left_option")
+                    Text("任意 Option ⌥（左 / 右）").tag("any_option")
+                    Text("右 Command ⌘").tag("right_command")
+                    Text("右 Control ⌃").tag("right_control")
+                    Text("Fn / 🌐").tag("fn")
+                }
+
+                Toggle("边说边流式出字（录音时实时预览，松键输出完整标点稿）", isOn: $config.voice.live_preview)
+                Toggle("个人词库与语境偏置（注入本地常用实体与近期上下文，提升专名识别）", isOn: $config.voice.context_biasing)
+
+                Text("按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 约 0.3 秒开始录音，松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；空闲 2 分钟自动退出推理子进程，100% 释放统一内存。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if config.voice.hotkey == "fn" {
+                    Text("使用 Fn 前，请在「系统设置 › 键盘」中把「按下 🌐 键时」设为「不执行任何操作」，避免与系统听写冲突。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Section("本地语音模型（按需下载，关闭时可一键彻底清理）") {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(VoiceModelPack.defaultDisplayName)
+                            .font(.body)
+                        Text("独立复用 Chime 内置 MLX Metal 引擎 · 原生标点 / 数字 ITN / 中英混说 · 音频零上传、零落盘")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 10) {
+                    if let progress = voiceModels.progressMessage {
+                        ProgressView().controlSize(.small)
+                        Text(progress)
+                            .font(.caption)
+                        Spacer()
+                        Button("取消下载") {
+                            voiceModels.cancelDownload()
+                        }
+                        .controlSize(.small)
+                    } else if voiceModels.installed {
+                        Text("已安装（本地占用 \(voiceModels.formattedDiskUsage)）")
+                            .foregroundStyle(.green)
+                        Spacer()
+                        Button("清理模型…", role: .destructive) {
+                            confirmRemoveVoiceModel = true
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Text("未安装（本地占用 \(voiceModels.formattedDiskUsage)）")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("从本地目录导入…") {
+                            presentVoiceModelImportPanel()
+                        }
+                        .controlSize(.small)
+                        Button("下载模型（\(VoiceModelPack.approxDownloadSizeText)）") {
+                            voiceModels.downloadOfficialPack()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+
+                if let err = voiceModels.errorMessage {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            Section("麦克风权限与录音上限") {
+                HStack {
+                    Text(micStatusText)
+                    Spacer()
+                    if micStatus == .notDetermined {
+                        Button("请求权限") {
+                            Task {
+                                _ = await AVCaptureDevice.requestAccess(for: .audio)
+                                micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+                            }
+                        }
+                    } else if micStatus != .authorized {
+                        Button("打开系统设置") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                    }
+                }
+
+                Stepper(
+                    "单次最长录音：\(config.voice.max_record_secs) 秒",
+                    value: $config.voice.max_record_secs,
+                    in: 10...600,
+                    step: 10
+                )
+            }
+        }
+        .formStyle(.grouped)
+        .alert("已关闭语音输入，是否清理本地语音模型？", isPresented: $confirmCleanVoiceOnDisable) {
+            Button("清理模型（释放 \(voiceModels.formattedDiskUsage)）", role: .destructive) {
+                voiceModels.removeAllModels()
+            }
+            Button("保留模型（仅停用）", role: .cancel) {}
+        } message: {
+            Text("清理将删除 ~/Library/Application Support/Chime/voice-models 下的全部语音模型文件并回收全部空间，之后可随时重新下载。")
+        }
+        .confirmationDialog("清理本地离线语音模型？", isPresented: $confirmRemoveVoiceModel) {
+            Button("彻底清理（释放 \(voiceModels.formattedDiskUsage)）", role: .destructive) {
+                voiceModels.removeAllModels()
+            }
+        } message: {
+            Text("仅删除按需下载的语音权重，不影响拼音输入、词库或个人习惯。以后可随时重新下载。")
+        }
+    }
+
+    private func presentVoiceModelImportPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地离线语音模型目录（含 model.safetensors / voice_config.json / vocab.json / merges.txt）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            voiceModels.importFromLocalDirectory(url)
+        }
     }
 }

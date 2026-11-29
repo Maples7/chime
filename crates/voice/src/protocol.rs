@@ -1,0 +1,194 @@
+//! Binary length-prefixed framing protocol between the Chime IME host process and the isolated
+//! `Chime --voice-worker` subprocess over anonymous pipes/sockets (zero disk writes).
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+
+use crate::VoiceError;
+
+/// Maximum single protocol frame size (`16 MiB`, plenty for 1 s PCM chunks or text replies).
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Messages sent from the host IME to `--voice-worker`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostMsg {
+    /// Starts a new dictation utterance; loads `model_dir` lazily if not already resident.
+    Init {
+        /// Directory containing `model.safetensors`, `voice_config.json`, `vocab.json`,
+        /// `merges.txt`.
+        model_dir: String,
+        /// Optional read-only context / personal entity biasing text.
+        system_prompt: String,
+        /// Emit incremental streaming previews while recording.
+        live_preview: bool,
+        /// Maximum recording duration in seconds.
+        max_record_secs: u64,
+    },
+    /// Appends a chunk of `16 kHz` mono `f32` PCM samples (binary payload follows header).
+    AudioChunk,
+    /// Signals key release; worker runs final decode on the full utterance and emits `Final`.
+    Flush,
+    /// Aborts the active utterance without exiting the warm worker process.
+    Cancel,
+    /// Asks the worker process to exit cleanly so the OS reclaims 100% of unified memory.
+    Shutdown,
+}
+
+/// Messages sent from `--voice-worker` back to the host IME.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerMsg {
+    /// Worker loaded (or reused) the model and is ready for PCM frames.
+    Ready,
+    /// Incremental streaming transcript while user is still holding the hotkey.
+    Partial {
+        /// Cumulative transcript so far.
+        text: String,
+    },
+    /// Final transcript after `Flush`.
+    Final {
+        /// Final punctuated transcript.
+        text: String,
+    },
+    /// Non-fatal or fatal recognition error.
+    Error {
+        /// Human-readable error summary.
+        message: String,
+    },
+}
+
+const TAG_JSON: u8 = 1;
+const TAG_PCM: u8 = 2;
+
+/// Writes a JSON control message as `[tag=1][u32 len][utf8 json]`.
+///
+/// # Errors
+///
+/// Returns [`VoiceError`] on serialization or I/O failure.
+pub fn write_json_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<(), VoiceError> {
+    let payload = serde_json::to_vec(msg)
+        .map_err(|e| VoiceError::Protocol(format!("serialize failed: {e}")))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(VoiceError::Protocol("outbound JSON frame too large".into()));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let len = (payload.len() as u32).to_le_bytes();
+    w.write_all(&[TAG_JSON])?;
+    w.write_all(&len)?;
+    w.write_all(&payload)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Writes raw `f32` little-endian PCM samples as `[tag=2][u32 byte_len][pcm bytes]`.
+///
+/// # Errors
+///
+/// Returns [`VoiceError`] on oversized buffer or I/O failure.
+pub fn write_pcm_frame<W: Write>(w: &mut W, samples: &[f32]) -> Result<(), VoiceError> {
+    let byte_len = samples.len().saturating_mul(4);
+    if byte_len > MAX_FRAME_BYTES {
+        return Err(VoiceError::Protocol("outbound PCM frame too large".into()));
+    }
+    let mut buf = Vec::with_capacity(5 + byte_len);
+    buf.push(TAG_PCM);
+    #[allow(clippy::cast_possible_truncation)]
+    buf.extend_from_slice(&(byte_len as u32).to_le_bytes());
+    for &s in samples {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    w.write_all(&buf)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Decoded inbound frame from the host.
+#[derive(Debug)]
+pub enum InboundHostFrame {
+    /// Control message.
+    Control(HostMsg),
+    /// `16 kHz` mono `f32` PCM samples.
+    Pcm(Vec<f32>),
+    /// Clean end-of-stream (host closed pipe).
+    Eof,
+}
+
+/// Reads the next host frame from `r`.
+///
+/// # Errors
+///
+/// Returns [`VoiceError`] on framing corruption or unexpected I/O errors.
+pub fn read_host_frame<R: Read>(r: &mut R) -> Result<InboundHostFrame, VoiceError> {
+    let mut tag = [0u8; 1];
+    match r.read_exact(&mut tag) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(InboundHostFrame::Eof),
+        Err(e) => return Err(VoiceError::Io(e)),
+    }
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(VoiceError::Protocol(format!(
+            "inbound frame exceeds limit: {len}"
+        )));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+
+    match tag[0] {
+        TAG_JSON => {
+            let msg: HostMsg = serde_json::from_slice(&payload)
+                .map_err(|e| VoiceError::Protocol(format!("invalid host JSON: {e}")))?;
+            Ok(InboundHostFrame::Control(msg))
+        }
+        TAG_PCM => {
+            if !len.is_multiple_of(4) {
+                return Err(VoiceError::Protocol(
+                    "PCM payload length not multiple of 4".into(),
+                ));
+            }
+            let mut pcm = Vec::with_capacity(len / 4);
+            for chunk in payload.as_chunks::<4>().0 {
+                pcm.push(f32::from_le_bytes(*chunk));
+            }
+            Ok(InboundHostFrame::Pcm(pcm))
+        }
+        other => Err(VoiceError::Protocol(format!("unknown frame tag {other}"))),
+    }
+}
+
+/// Reads the next [`WorkerMsg`] from `r` (returns `Ok(None)` on clean EOF).
+///
+/// # Errors
+///
+/// Returns [`VoiceError`] on framing corruption or I/O failure.
+pub fn read_worker_msg<R: Read>(r: &mut R) -> Result<Option<WorkerMsg>, VoiceError> {
+    let mut tag = [0u8; 1];
+    match r.read_exact(&mut tag) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(VoiceError::Io(e)),
+    }
+    if tag[0] != TAG_JSON {
+        return Err(VoiceError::Protocol(format!(
+            "unexpected worker frame tag {}",
+            tag[0]
+        )));
+    }
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(VoiceError::Protocol(format!(
+            "worker frame exceeds limit: {len}"
+        )));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    let msg: WorkerMsg = serde_json::from_slice(&payload)
+        .map_err(|e| VoiceError::Protocol(format!("invalid worker JSON: {e}")))?;
+    Ok(Some(msg))
+}

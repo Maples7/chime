@@ -4,7 +4,7 @@ default-members = ["crates/*", "apps/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.18.2"
+version = "0.19.0"
 authors = ["Tian Chen <tyr.chen@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -43,8 +43,9 @@ rstest = "0.29"
 tempfile = "3.27"
 
 # Workspace crates
-chime-phonetics = { version = "0.18.2", path = "crates/phonetics" }
-chime-lexicon = { version = "0.18.2", path = "crates/lexicon" }
-chime-neural = { version = "0.18.2", path = "crates/neural" }
-chime-decoder = { version = "0.18.2", path = "crates/decoder" }
-chime-core = { version = "0.18.2", path = "crates/core" }
+chime-phonetics = { version = "0.19.0", path = "crates/phonetics" }
+chime-lexicon = { version = "0.19.0", path = "crates/lexicon" }
+chime-neural = { version = "0.19.0", path = "crates/neural" }
+chime-decoder = { version = "0.19.0", path = "crates/decoder" }
+chime-core = { version = "0.19.0", path = "crates/core" }
+chime-voice = { version = "0.19.0", path = "crates/voice" }

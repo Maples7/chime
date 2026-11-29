@@ -167,4 +167,73 @@ final class ClientInputTests: XCTestCase {
         XCTAssertFalse(layoutId.isEmpty)
         XCTAssertTrue(layoutId.contains("keylayout") || layoutId == "com.apple.keylayout.ABC")
     }
+
+    func testVoiceConfigDefaultsOffAndBackwardsCompatible() throws {
+        let legacy = try JSONDecoder().decode(ChimeConfigDTO.self, from: Data("{}".utf8))
+        XCTAssertFalse(legacy.voice.enabled)
+        XCTAssertTrue(legacy.voice.live_preview)
+        XCTAssertTrue(legacy.voice.context_biasing)
+        XCTAssertEqual(legacy.voice.hotkey, "right_option")
+        XCTAssertEqual(legacy.voice.max_record_secs, 180)
+
+        let customJSON = """
+        {"voice":{"enabled":true,"hotkey":"fn","live_preview":false,"context_biasing":false,"max_record_secs":90}}
+        """
+        let custom = try JSONDecoder().decode(ChimeConfigDTO.self, from: Data(customJSON.utf8))
+        XCTAssertTrue(custom.voice.enabled)
+        XCTAssertEqual(custom.voice.hotkey, "fn")
+        XCTAssertFalse(custom.voice.live_preview)
+        XCTAssertFalse(custom.voice.context_biasing)
+        XCTAssertEqual(custom.voice.max_record_secs, 90)
+    }
+
+    func testVoiceModelPackInstallAndFullCleanup() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chime-voice-pack-test-\(UUID().uuidString)", isDirectory: true)
+        let src = tmp.appendingPathComponent("source", isDirectory: true)
+        let root = tmp.appendingPathComponent("voice-models", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        try fm.createDirectory(at: src, withIntermediateDirectories: true)
+        let pack = VoiceModelPack(rootDirectory: root)
+        XCTAssertFalse(pack.isInstalled)
+        XCTAssertEqual(pack.totalDiskUsageBytes, 0)
+
+        for name in VoiceModelPack.requiredFiles {
+            try Data("dummy-\(name)".utf8).write(to: src.appendingPathComponent(name))
+        }
+        try pack.installFromLocalDirectory(src)
+        XCTAssertTrue(pack.isInstalled)
+        XCTAssertGreaterThan(pack.totalDiskUsageBytes, 0)
+
+        try pack.removeAll()
+        XCTAssertFalse(pack.isInstalled)
+        XCTAssertEqual(pack.totalDiskUsageBytes, 0)
+    }
+
+    func testVoiceHotkeySpecDistinguishesLeftRightAnyOptionAndStrippedImkFlags() {
+        let rightOpt = VoiceHotkeySpec.spec(for: "right_option")
+        let leftOpt = VoiceHotkeySpec.spec(for: "left_option")
+        let anyOpt = VoiceHotkeySpec.spec(for: "any_option")
+
+        let rightFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x40)
+        let leftFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x20)
+        let strippedFlags = NSEvent.ModifierFlags.option
+
+        XCTAssertTrue(rightOpt.isDown(keyCode: 0x3D, flags: rightFlags))
+        XCTAssertFalse(rightOpt.isDown(keyCode: 0x3A, flags: leftFlags))
+        XCTAssertTrue(leftOpt.isDown(keyCode: 0x3A, flags: leftFlags))
+        XCTAssertFalse(leftOpt.isDown(keyCode: 0x3D, flags: rightFlags))
+        XCTAssertTrue(anyOpt.isDown(keyCode: 0x3A, flags: leftFlags))
+        XCTAssertTrue(anyOpt.isDown(keyCode: 0x3D, flags: rightFlags))
+
+        // When IMK IPC strips low NX device bits and sends keyCode 0, hardware flags resolve side.
+        XCTAssertTrue(rightOpt.isDown(keyCode: 0, flags: strippedFlags, hardwareRawFlags: rightFlags.rawValue))
+        XCTAssertFalse(rightOpt.isDown(keyCode: 0, flags: strippedFlags, hardwareRawFlags: leftFlags.rawValue))
+        XCTAssertTrue(anyOpt.isDown(keyCode: 0, flags: strippedFlags, hardwareRawFlags: 0))
+
+        // Chord combinations must not trigger hold-to-talk.
+        XCTAssertTrue(rightOpt.hasOtherChordModifiers([.option, .command]))
+        XCTAssertFalse(rightOpt.hasOtherChordModifiers([.option]))
+    }
 }

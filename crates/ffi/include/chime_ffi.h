@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 typedef struct ChimeEngineHandle ChimeEngineHandle;
+typedef struct ChimeVoiceHandle ChimeVoiceHandle;
 
 ChimeEngineHandle *chime_engine_new(void);
 ChimeEngineHandle *chime_engine_new_with_dirs(
@@ -51,6 +52,25 @@ void chime_clear_user_habits(ChimeEngineHandle *engine);
 char *chime_get_config_json(ChimeEngineHandle *engine);
 bool chime_set_config_json(ChimeEngineHandle *engine, const char *config_json);
 char *chime_get_status_json(ChimeEngineHandle *engine);
+char *chime_voice_bias_prompt(ChimeEngineHandle *engine, uint64_t session_id);
+
+int32_t chime_voice_worker_main(uint64_t idle_timeout_secs);
+ChimeVoiceHandle *chime_voice_new(void);
+void chime_voice_free(ChimeVoiceHandle *voice);
+char *chime_voice_start(
+    ChimeVoiceHandle *voice,
+    const char *executable_path,
+    const char *model_dir,
+    const char *system_prompt,
+    bool live_preview,
+    uint64_t max_record_secs
+);
+void chime_voice_push_pcm(ChimeVoiceHandle *voice, const float *samples, size_t len);
+void chime_voice_stop(ChimeVoiceHandle *voice);
+void chime_voice_cancel(ChimeVoiceHandle *voice);
+void chime_voice_end(ChimeVoiceHandle *voice);
+void chime_voice_shutdown_worker(ChimeVoiceHandle *voice);
+char *chime_voice_snapshot(ChimeVoiceHandle *voice);
 
 void chime_string_free(char *ptr);
 

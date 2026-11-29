@@ -1,0 +1,36 @@
+//! 100% offline MLX Metal `Qwen3-ASR-0.6B` voice dictation engine and isolated worker protocol
+//! for Chime.
+//!
+//! Architecture (`clade:DES-358`):
+//! - Reuses Chime's existing `mlx-rs 0.34` Metal runtime with zero third-party `.dylib` bundles.
+//! - Runs inference inside the same binary invoked with `--voice-worker`, keeping `.app` bundle
+//!   growth near zero while reclaiming 100% of Metal unified memory after idle exit.
+//! - Supports native punctuation, ITN, bilingual ZH/EN code-switching, streaming live preview, and
+//!   read-only personal-entity system prompt biasing.
+
+#![forbid(unsafe_code)]
+
+mod error;
+mod mel;
+mod model;
+mod postprocess;
+mod protocol;
+mod session;
+mod tokenizer;
+mod worker;
+
+pub use crate::{
+    error::VoiceError,
+    mel::{
+        HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, WhisperMelExtractor, compute_level,
+        has_speech_energy,
+    },
+    model::{
+        AudioTowerConfig, Qwen3AsrEngine, TextDecoderConfig, VoiceModelConfig, VoiceQuantConfig,
+    },
+    postprocess::clean_transcript,
+    protocol::{HostMsg, WorkerMsg},
+    session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
+    tokenizer::{Qwen3Tokenizer, parse_asr_output},
+    worker::{DEFAULT_IDLE_EXIT_SECS, run_stdio_worker},
+};

@@ -1,0 +1,872 @@
+//! Pure-Rust Apple Silicon Metal GPU inference for `Qwen3-ASR-0.6B` powered by `mlx-rs 0.34`.
+//!
+//! Supports arbitrary per-component MLX affine quantization (`4`/`8`/`16`-bit, `group_size=64`)
+//! matching the packs produced by `tools/quantize_qwen3_asr.py`.
+
+use std::{collections::HashMap, fs, path::Path};
+
+use mlx_rs::{
+    Array, Dtype,
+    fast::{
+        ScaledDotProductAttentionMask, layer_norm, rms_norm, rope, scaled_dot_product_attention,
+    },
+    nn::{gelu, silu},
+    ops::{
+        DequantizeOptions, QuantizedMatmulOptions, concatenate, conv2d, dequantize,
+        indexing::{TryIndexOp, argmax_axis},
+        pad, quantized_matmul, stack,
+    },
+    transforms::eval,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    VoiceError,
+    mel::{WhisperMelExtractor, has_speech_energy},
+    tokenizer::{Qwen3Tokenizer, parse_asr_output},
+};
+
+/// Quantization specification stored in `voice_config.json`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VoiceQuantConfig {
+    /// Quantization mode (`"affine"`).
+    pub mode: String,
+    /// Group size for MLX affine quantization (default `64`).
+    pub group_size: i32,
+    /// Bit-width for `audio_tower` linear weights (`4`, `8`, or `16`).
+    pub audio_bits: i32,
+    /// Bit-width for tied `embed_tokens` / `lm_head` (`4`, `8`, or `16`).
+    pub embed_bits: i32,
+    /// Bit-width for Qwen3 decoder linear weights (`4`, `8`, or `16`).
+    pub decoder_bits: i32,
+}
+
+/// `AuT` audio encoder hyperparameters.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AudioTowerConfig {
+    /// Mel bins (`128`).
+    pub num_mel_bins: usize,
+    /// Transformer hidden dim (`896`).
+    pub d_model: usize,
+    /// Conv2d hidden channels (`480`).
+    pub downsample_hidden_size: usize,
+    /// Multi-head attention heads (`14`).
+    pub encoder_attention_heads: usize,
+    /// FFN intermediate size (`3584`).
+    pub encoder_ffn_dim: usize,
+    /// Number of encoder layers (`18`).
+    pub encoder_layers: usize,
+    /// Maximum positional embedding length (`1500`).
+    pub max_source_positions: usize,
+    /// Base chunk half-window (`50`, giving `chunk_size = 100` frames = 1 s).
+    pub n_window: usize,
+    /// Inference block-attention window (`800` frames = 8 s).
+    pub n_window_infer: usize,
+    /// Output projection dimension matching text decoder hidden size (`1024`).
+    pub output_dim: usize,
+}
+
+/// Qwen3 text decoder hyperparameters.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TextDecoderConfig {
+    /// Vocabulary size (`151936`).
+    pub vocab_size: usize,
+    /// Hidden dimension (`1024`).
+    pub hidden_size: usize,
+    /// `SwiGLU` intermediate dimension (`3072`).
+    pub intermediate_size: usize,
+    /// Number of transformer decoder layers (`28`).
+    pub num_hidden_layers: usize,
+    /// Query attention heads (`16`).
+    pub num_attention_heads: usize,
+    /// Key/value attention heads (`8`).
+    pub num_key_value_heads: usize,
+    /// Per-head dimension (`128`).
+    pub head_dim: usize,
+    /// `RMSNorm` epsilon (`1e-6`).
+    pub rms_norm_eps: f32,
+    /// `RoPE` base theta (`1_000_000.0`).
+    pub rope_theta: f32,
+}
+
+/// Top-level `voice_config.json` schema.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VoiceModelConfig {
+    /// Pack format identifier (`"chime-qwen3-asr-mlx-v1"`).
+    pub format: String,
+    /// Quantization config.
+    pub quantization: VoiceQuantConfig,
+    /// Stop token IDs (`[151645, 151643]`).
+    pub eos_token_ids: Vec<i32>,
+    /// Audio encoder config.
+    pub audio: AudioTowerConfig,
+    /// Text decoder config.
+    pub text: TextDecoderConfig,
+}
+
+#[derive(Debug)]
+enum LinearWeight {
+    Dense {
+        weight_t: Array,
+        bias: Option<Array>,
+    },
+    Quantized {
+        weight: Array,
+        scales: Array,
+        biases: Array,
+        bias: Option<Array>,
+        group_size: i32,
+        bits: i32,
+    },
+}
+
+impl LinearWeight {
+    fn load(
+        raw: &mut HashMap<String, Array>,
+        prefix: &str,
+        group_size: i32,
+        quant_bits: i32,
+    ) -> Result<Self, VoiceError> {
+        let w_key = format!("{prefix}.weight");
+        let weight = take_tensor(raw, &w_key)?;
+        let bias = raw.remove(&format!("{prefix}.bias"));
+        let scales_key = format!("{prefix}.scales");
+        if let Some(scales) = raw.remove(&scales_key) {
+            let biases = take_tensor(raw, &format!("{prefix}.biases"))?;
+            Ok(Self::Quantized {
+                weight,
+                scales,
+                biases,
+                bias,
+                group_size,
+                bits: quant_bits,
+            })
+        } else {
+            let weight_t = weight
+                .transpose_axes(&[1, 0])
+                .map_err(|e| VoiceError::Mlx(format!("transpose {w_key} failed: {e}")))?;
+            Ok(Self::Dense { weight_t, bias })
+        }
+    }
+
+    fn forward(&self, x: &Array) -> Result<Array, VoiceError> {
+        let out = match self {
+            Self::Dense { weight_t, .. } => x
+                .matmul(weight_t)
+                .map_err(|e| VoiceError::Mlx(format!("dense matmul failed: {e}")))?,
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                ..
+            } => {
+                let opts = QuantizedMatmulOptions {
+                    transpose: true,
+                    group_size: Some(*group_size),
+                    bits: Some(*bits),
+                    ..Default::default()
+                };
+                quantized_matmul(x, weight, scales, Some(biases), opts)
+                    .map_err(|e| VoiceError::Mlx(format!("quantized_matmul failed: {e}")))?
+            }
+        };
+        let bias = match self {
+            Self::Dense { bias, .. } | Self::Quantized { bias, .. } => bias.as_ref(),
+        };
+        if let Some(b) = bias {
+            out.add(b)
+                .map_err(|e| VoiceError::Mlx(format!("linear bias add failed: {e}")))
+        } else {
+            Ok(out)
+        }
+    }
+}
+
+#[derive(Debug)]
+enum TiedEmbedding {
+    Dense {
+        weight: Array,
+        weight_t: Array,
+    },
+    Quantized {
+        weight: Array,
+        scales: Array,
+        biases: Array,
+        group_size: i32,
+        bits: i32,
+    },
+}
+
+impl TiedEmbedding {
+    fn load(
+        raw: &mut HashMap<String, Array>,
+        group_size: i32,
+        bits: i32,
+    ) -> Result<Self, VoiceError> {
+        let weight = take_tensor(raw, "model.embed_tokens.weight")?;
+        if let Some(scales) = raw.remove("model.embed_tokens.scales") {
+            let biases = take_tensor(raw, "model.embed_tokens.biases")?;
+            Ok(Self::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+            })
+        } else {
+            let weight_t = weight
+                .transpose_axes(&[1, 0])
+                .map_err(|e| VoiceError::Mlx(format!("embed transpose failed: {e}")))?;
+            Ok(Self::Dense { weight, weight_t })
+        }
+    }
+
+    fn lookup(&self, ids: &Array) -> Result<Array, VoiceError> {
+        match self {
+            Self::Dense { weight, .. } => weight
+                .take_axis(ids, 0)
+                .map_err(|e| VoiceError::Mlx(format!("embed take_axis failed: {e}"))),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+            } => {
+                let rows = weight
+                    .take_axis(ids, 0)
+                    .map_err(|e| VoiceError::Mlx(format!("embed rows take_axis failed: {e}")))?;
+                let sc = scales
+                    .take_axis(ids, 0)
+                    .map_err(|e| VoiceError::Mlx(format!("embed scales take_axis failed: {e}")))?;
+                let bi = biases
+                    .take_axis(ids, 0)
+                    .map_err(|e| VoiceError::Mlx(format!("embed biases take_axis failed: {e}")))?;
+                let opts = DequantizeOptions {
+                    group_size: Some(*group_size),
+                    bits: Some(*bits),
+                    ..Default::default()
+                };
+                dequantize(&rows, &sc, Some(&bi), opts)
+                    .map_err(|e| VoiceError::Mlx(format!("embed dequantize failed: {e}")))
+            }
+        }
+    }
+
+    fn project_logits(&self, hidden: &Array) -> Result<Array, VoiceError> {
+        match self {
+            Self::Dense { weight_t, .. } => hidden
+                .matmul(weight_t)
+                .map_err(|e| VoiceError::Mlx(format!("lm_head matmul failed: {e}"))),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+            } => {
+                let opts = QuantizedMatmulOptions {
+                    transpose: true,
+                    group_size: Some(*group_size),
+                    bits: Some(*bits),
+                    ..Default::default()
+                };
+                quantized_matmul(hidden, weight, scales, Some(biases), opts)
+                    .map_err(|e| VoiceError::Mlx(format!("lm_head quantized_matmul failed: {e}")))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AudioLayer {
+    attn_ln_w: Array,
+    attn_ln_b: Array,
+    q_proj: LinearWeight,
+    k_proj: LinearWeight,
+    v_proj: LinearWeight,
+    out_proj: LinearWeight,
+    final_ln_w: Array,
+    final_ln_b: Array,
+    fc1: LinearWeight,
+    fc2: LinearWeight,
+}
+
+#[derive(Debug)]
+struct DecoderLayer {
+    input_ln: Array,
+    q_proj: LinearWeight,
+    k_proj: LinearWeight,
+    v_proj: LinearWeight,
+    o_proj: LinearWeight,
+    q_norm: Array,
+    k_norm: Array,
+    post_ln: Array,
+    gate_proj: LinearWeight,
+    up_proj: LinearWeight,
+    down_proj: LinearWeight,
+}
+
+/// Complete on-device MLX `Qwen3-ASR-0.6B` engine (Mel + `AuT` Encoder + Qwen3 Decoder +
+/// Tokenizer).
+#[derive(Debug)]
+pub struct Qwen3AsrEngine {
+    cfg: VoiceModelConfig,
+    mel: WhisperMelExtractor,
+    tokenizer: Qwen3Tokenizer,
+    conv_w: [Array; 3],
+    conv_b: [Array; 3],
+    conv_out: LinearWeight,
+    pos_emb: Array, // [max_source_positions, d_model] f16
+    audio_layers: Vec<AudioLayer>,
+    ln_post_w: Array,
+    ln_post_b: Array,
+    proj1: LinearWeight,
+    proj2: LinearWeight,
+    embed: TiedEmbedding,
+    decoder_layers: Vec<DecoderLayer>,
+    final_norm: Array,
+}
+
+impl Qwen3AsrEngine {
+    /// Loads a quantized Chime `Qwen3-ASR-0.6B` voice pack directory into Metal GPU memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError`] if required files are missing, corrupted, or fail to load on MLX.
+    #[allow(clippy::too_many_lines)]
+    pub fn load_from_dir(dir: &Path) -> Result<Self, VoiceError> {
+        let cfg_path = dir.join("voice_config.json");
+        let cfg_raw = fs::read_to_string(&cfg_path).map_err(|e| {
+            VoiceError::InvalidPack(format!("cannot read {}: {e}", cfg_path.display()))
+        })?;
+        let cfg: VoiceModelConfig = serde_json::from_str(&cfg_raw)
+            .map_err(|e| VoiceError::Parse(format!("invalid voice_config.json: {e}")))?;
+
+        let st_path = dir.join("model.safetensors");
+        if !st_path.is_file() {
+            return Err(VoiceError::InvalidPack(format!(
+                "missing {}",
+                st_path.display()
+            )));
+        }
+
+        let mel = WhisperMelExtractor::new()?;
+        let tokenizer = Qwen3Tokenizer::from_dir(dir)?;
+
+        let mut raw = Array::load_safetensors(&st_path)
+            .map_err(|e| VoiceError::Mlx(format!("MLX load_safetensors failed: {e}")))?;
+
+        let gs = cfg.quantization.group_size;
+        let abits = cfg.quantization.audio_bits;
+        let ebits = cfg.quantization.embed_bits;
+        let dbits = cfg.quantization.decoder_bits;
+
+        let conv_w = [
+            take_tensor(&mut raw, "audio_tower.conv2d1.weight")?,
+            take_tensor(&mut raw, "audio_tower.conv2d2.weight")?,
+            take_tensor(&mut raw, "audio_tower.conv2d3.weight")?,
+        ];
+        let conv_b = [
+            take_tensor(&mut raw, "audio_tower.conv2d1.bias")?,
+            take_tensor(&mut raw, "audio_tower.conv2d2.bias")?,
+            take_tensor(&mut raw, "audio_tower.conv2d3.bias")?,
+        ];
+        let conv_out = LinearWeight::load(&mut raw, "audio_tower.conv_out", gs, abits)?;
+
+        let mut audio_layers = Vec::with_capacity(cfg.audio.encoder_layers);
+        for i in 0..cfg.audio.encoder_layers {
+            let p = format!("audio_tower.layers.{i}");
+            audio_layers.push(AudioLayer {
+                attn_ln_w: take_tensor(&mut raw, &format!("{p}.self_attn_layer_norm.weight"))?,
+                attn_ln_b: take_tensor(&mut raw, &format!("{p}.self_attn_layer_norm.bias"))?,
+                q_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.q_proj"), gs, abits)?,
+                k_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.k_proj"), gs, abits)?,
+                v_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.v_proj"), gs, abits)?,
+                out_proj: LinearWeight::load(
+                    &mut raw,
+                    &format!("{p}.self_attn.out_proj"),
+                    gs,
+                    abits,
+                )?,
+                final_ln_w: take_tensor(&mut raw, &format!("{p}.final_layer_norm.weight"))?,
+                final_ln_b: take_tensor(&mut raw, &format!("{p}.final_layer_norm.bias"))?,
+                fc1: LinearWeight::load(&mut raw, &format!("{p}.fc1"), gs, abits)?,
+                fc2: LinearWeight::load(&mut raw, &format!("{p}.fc2"), gs, abits)?,
+            });
+        }
+
+        let ln_post_w = take_tensor(&mut raw, "audio_tower.ln_post.weight")?;
+        let ln_post_b = take_tensor(&mut raw, "audio_tower.ln_post.bias")?;
+        let proj1 = LinearWeight::load(&mut raw, "audio_tower.proj1", gs, 16)?;
+        let proj2 = LinearWeight::load(&mut raw, "audio_tower.proj2", gs, 16)?;
+
+        let embed = TiedEmbedding::load(&mut raw, gs, ebits)?;
+
+        let mut decoder_layers = Vec::with_capacity(cfg.text.num_hidden_layers);
+        for i in 0..cfg.text.num_hidden_layers {
+            let p = format!("model.layers.{i}");
+            decoder_layers.push(DecoderLayer {
+                input_ln: take_tensor(&mut raw, &format!("{p}.input_layernorm.weight"))?,
+                q_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.q_proj"), gs, dbits)?,
+                k_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.k_proj"), gs, dbits)?,
+                v_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.v_proj"), gs, dbits)?,
+                o_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.o_proj"), gs, dbits)?,
+                q_norm: take_tensor(&mut raw, &format!("{p}.self_attn.q_norm.weight"))?,
+                k_norm: take_tensor(&mut raw, &format!("{p}.self_attn.k_norm.weight"))?,
+                post_ln: take_tensor(&mut raw, &format!("{p}.post_attention_layernorm.weight"))?,
+                gate_proj: LinearWeight::load(&mut raw, &format!("{p}.mlp.gate_proj"), gs, dbits)?,
+                up_proj: LinearWeight::load(&mut raw, &format!("{p}.mlp.up_proj"), gs, dbits)?,
+                down_proj: LinearWeight::load(&mut raw, &format!("{p}.mlp.down_proj"), gs, dbits)?,
+            });
+        }
+        let final_norm = take_tensor(&mut raw, "model.norm.weight")?;
+
+        let pos_emb = build_sinusoidal_pos_emb(cfg.audio.max_source_positions, cfg.audio.d_model)?;
+
+        Ok(Self {
+            cfg,
+            mel,
+            tokenizer,
+            conv_w,
+            conv_b,
+            conv_out,
+            pos_emb,
+            audio_layers,
+            ln_post_w,
+            ln_post_b,
+            proj1,
+            proj2,
+            embed,
+            decoder_layers,
+            final_norm,
+        })
+    }
+
+    /// Transcribes `16 kHz` mono `f32` PCM into UTF-8 text (with native punctuation and ITN).
+    ///
+    /// Optional `system_prompt` injects personal entities / domain terms / recent context for
+    /// biasing without altering model weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Mlx`] if inference fails.
+    pub fn transcribe(
+        &self,
+        pcm_16k: &[f32],
+        system_prompt: &str,
+        max_tokens: usize,
+    ) -> Result<String, VoiceError> {
+        if !has_speech_energy(pcm_16k) {
+            return Ok(String::new());
+        }
+        let mel = self.mel.extract(pcm_16k)?;
+        let audio_feats = self.encode_audio(&mel)?;
+        let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
+        let out_ids = self.decode_greedy(&prefix_ids, &audio_feats, &suffix_ids, max_tokens)?;
+        let raw = self.tokenizer.decode_raw(&out_ids);
+        let (_lang, text) = parse_asr_output(&raw);
+        Ok(text)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+    fn encode_audio(&self, mel: &Array) -> Result<Array, VoiceError> {
+        // mel shape: [128, T]
+        let feat_len = usize::try_from(mel.shape()[1]).unwrap_or(0);
+        if feat_len == 0 {
+            return Err(VoiceError::Mlx("empty mel spectrogram".into()));
+        }
+        let chunk_size = self.cfg.audio.n_window * 2; // 100
+        let num_chunks = feat_len.div_ceil(chunk_size);
+        let max_chunk_len = if num_chunks > 1 { chunk_size } else { feat_len };
+
+        let mut chunk_lens = Vec::with_capacity(num_chunks);
+        let mut padded_chunks = Vec::with_capacity(num_chunks);
+        for j in 0..num_chunks {
+            let start = j * chunk_size;
+            let end = (start + chunk_size).min(feat_len);
+            let clen = end - start;
+            chunk_lens.push(clen);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let mut slice = mel
+                .try_index((.., (start as i32)..(end as i32)))
+                .map_err(|e| VoiceError::Mlx(format!("mel chunk slice failed: {e}")))?;
+            if clen < max_chunk_len {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let pad_right = (max_chunk_len - clen) as i32;
+                let widths: &[(i32, i32)] = &[(0, 0), (0, pad_right)];
+                slice = pad(&slice, widths, None, None)
+                    .map_err(|e| VoiceError::Mlx(format!("mel chunk pad failed: {e}")))?;
+            }
+            padded_chunks.push(slice);
+        }
+
+        let chunk_refs: Vec<&Array> = padded_chunks.iter().collect();
+        let stacked = stack(&chunk_refs, 0)
+            .map_err(|e| VoiceError::Mlx(format!("stack mel chunks failed: {e}")))?;
+        let s = stacked.shape();
+        let mut x = stacked
+            .reshape(&[s[0], s[1], s[2], 1])
+            .and_then(|a| a.as_dtype(Dtype::Float16))
+            .map_err(|e| VoiceError::Mlx(format!("mel reshape/cast failed: {e}")))?;
+
+        for ci in 0..3 {
+            x = conv2d(&x, &self.conv_w[ci], Some((2, 2)), Some((1, 1)), None, None)
+                .and_then(|a| a.add(&self.conv_b[ci]))
+                .and_then(|a| gelu(&a))
+                .map_err(|e| VoiceError::Mlx(format!("audio conv2d{} failed: {e}", ci + 1)))?;
+        }
+
+        let xs = x.shape();
+        let (b, f, t, c) = (xs[0], xs[1], xs[2], xs[3]);
+        x = x
+            .transpose_axes(&[0, 2, 3, 1])
+            .and_then(|a| a.reshape(&[b, t, c * f]))
+            .map_err(|e| VoiceError::Mlx(format!("audio conv reshape failed: {e}")))?;
+        x = self.conv_out.forward(&x)?;
+
+        let pe_slice = self
+            .pos_emb
+            .try_index((..t, ..))
+            .and_then(|a| a.reshape(&[1, t, a.shape()[1]]))
+            .map_err(|e| VoiceError::Mlx(format!("pos_emb slice failed: {e}")))?;
+        x = x
+            .add(&pe_slice)
+            .map_err(|e| VoiceError::Mlx(format!("pos_emb add failed: {e}")))?;
+
+        let valid_lens: Vec<usize> = chunk_lens.iter().map(|&cl| feat_out_len(cl)).collect();
+        let mut hidden_parts = Vec::with_capacity(valid_lens.len());
+        for (idx, &vlen) in valid_lens.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let part = x
+                .try_index((idx as i32, ..(vlen as i32), ..))
+                .map_err(|e| VoiceError::Mlx(format!("slice valid cnn frames failed: {e}")))?;
+            hidden_parts.push(part);
+        }
+        let part_refs: Vec<&Array> = hidden_parts.iter().collect();
+        let hidden = concatenate(&part_refs, 0)
+            .map_err(|e| VoiceError::Mlx(format!("concat valid cnn frames failed: {e}")))?;
+
+        let seq_len = usize::try_from(hidden.shape()[0]).unwrap_or(0);
+        let max_len_cnn = valid_lens.iter().copied().max().unwrap_or(1);
+        let win_cnn = max_len_cnn * (self.cfg.audio.n_window_infer / chunk_size).max(1);
+
+        let mut mask_data = vec![-1e4_f32; seq_len * seq_len];
+        let mut pos = 0usize;
+        while pos < seq_len {
+            let end = (pos + win_cnn).min(seq_len);
+            for r in pos..end {
+                let row_off = r * seq_len;
+                for col in pos..end {
+                    mask_data[row_off + col] = 0.0;
+                }
+            }
+            pos = end;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let seq_i32 = seq_len as i32;
+        let mask_arr = Array::from_slice(&mask_data, &[1, 1, seq_i32, seq_i32])
+            .as_dtype(Dtype::Float16)
+            .map_err(|e| VoiceError::Mlx(format!("audio mask cast failed: {e}")))?;
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let d_model_i32 = self.cfg.audio.d_model as i32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let n_heads_i32 = self.cfg.audio.encoder_attention_heads as i32;
+        let head_dim_i32 = d_model_i32 / n_heads_i32;
+        #[allow(clippy::cast_precision_loss)]
+        let attn_scale = (head_dim_i32 as f32).powf(-0.5);
+
+        let mut h = hidden
+            .reshape(&[1, seq_i32, d_model_i32])
+            .map_err(|e| VoiceError::Mlx(format!("audio hidden batch reshape failed: {e}")))?;
+
+        for layer in &self.audio_layers {
+            let res = h.clone();
+            let hn = layer_norm(&h, Some(&layer.attn_ln_w), Some(&layer.attn_ln_b), 1e-5)
+                .map_err(|e| VoiceError::Mlx(format!("audio attn layernorm failed: {e}")))?;
+            let q = layer
+                .q_proj
+                .forward(&hn)?
+                .reshape(&[1, seq_i32, n_heads_i32, head_dim_i32])
+                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+                .map_err(|e| VoiceError::Mlx(format!("audio q reshape failed: {e}")))?;
+            let k = layer
+                .k_proj
+                .forward(&hn)?
+                .reshape(&[1, seq_i32, n_heads_i32, head_dim_i32])
+                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+                .map_err(|e| VoiceError::Mlx(format!("audio k reshape failed: {e}")))?;
+            let v = layer
+                .v_proj
+                .forward(&hn)?
+                .reshape(&[1, seq_i32, n_heads_i32, head_dim_i32])
+                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+                .map_err(|e| VoiceError::Mlx(format!("audio v reshape failed: {e}")))?;
+
+            let attn = scaled_dot_product_attention(
+                &q,
+                &k,
+                &v,
+                attn_scale,
+                Some(ScaledDotProductAttentionMask::Array(&mask_arr)),
+                None,
+            )
+            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+            .and_then(|a| a.reshape(&[1, seq_i32, d_model_i32]))
+            .map_err(|e| VoiceError::Mlx(format!("audio sdpa failed: {e}")))?;
+            let attn_out = layer.out_proj.forward(&attn)?;
+            h = res
+                .add(&attn_out)
+                .map_err(|e| VoiceError::Mlx(format!("audio attn residual failed: {e}")))?;
+
+            let res = h.clone();
+            let hn = layer_norm(&h, Some(&layer.final_ln_w), Some(&layer.final_ln_b), 1e-5)
+                .map_err(|e| VoiceError::Mlx(format!("audio ffn layernorm failed: {e}")))?;
+            let ff1 = gelu(layer.fc1.forward(&hn)?)
+                .map_err(|e| VoiceError::Mlx(format!("audio ffn gelu failed: {e}")))?;
+            let ff2 = layer.fc2.forward(&ff1)?;
+            h = res
+                .add(&ff2)
+                .map_err(|e| VoiceError::Mlx(format!("audio ffn residual failed: {e}")))?;
+        }
+
+        let h2d = h
+            .reshape(&[seq_i32, d_model_i32])
+            .map_err(|e| VoiceError::Mlx(format!("audio unbatch failed: {e}")))?;
+        let post = layer_norm(&h2d, Some(&self.ln_post_w), Some(&self.ln_post_b), 1e-5)
+            .map_err(|e| VoiceError::Mlx(format!("audio ln_post failed: {e}")))?;
+        let p1 = gelu(self.proj1.forward(&post)?)
+            .map_err(|e| VoiceError::Mlx(format!("audio proj1 gelu failed: {e}")))?;
+        self.proj2.forward(&p1)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decode_greedy(
+        &self,
+        prefix_ids: &[i32],
+        audio_feats: &Array,
+        suffix_ids: &[i32],
+        max_tokens: usize,
+    ) -> Result<Vec<i32>, VoiceError> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let p_arr = Array::from_slice(prefix_ids, &[prefix_ids.len() as i32]);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let s_arr = Array::from_slice(suffix_ids, &[suffix_ids.len() as i32]);
+
+        let p_emb = self.embed.lookup(&p_arr)?;
+        let s_emb = self.embed.lookup(&s_arr)?;
+        let af = audio_feats
+            .as_dtype(p_emb.dtype())
+            .map_err(|e| VoiceError::Mlx(format!("audio_feats cast failed: {e}")))?;
+        let combined = concatenate(&[&p_emb, &af, &s_emb], 0)
+            .map_err(|e| VoiceError::Mlx(format!("concat prompt embeds failed: {e}")))?;
+        let cs = combined.shape();
+        let x = combined
+            .reshape(&[1, cs[0], cs[1]])
+            .map_err(|e| VoiceError::Mlx(format!("prompt batch reshape failed: {e}")))?;
+
+        let n_layers = self.decoder_layers.len();
+        let mut k_cache: Vec<Option<Array>> = vec![None; n_layers];
+        let mut v_cache: Vec<Option<Array>> = vec![None; n_layers];
+        let mut offset: i32 = 0;
+
+        let mut next_tok = self.decoder_step(&x, &mut k_cache, &mut v_cache, &mut offset)?;
+        eval([&next_tok]).map_err(|e| VoiceError::Mlx(format!("prefill eval failed: {e}")))?;
+
+        let mut out_ids = Vec::with_capacity(max_tokens.min(256));
+        let mut repeat_run = 0usize;
+        let mut last_tid = -1_i32;
+
+        for _ in 0..max_tokens {
+            let tid = next_tok.item_cast::<i32>();
+            if self.cfg.eos_token_ids.contains(&tid) {
+                break;
+            }
+            if tid == last_tid {
+                repeat_run += 1;
+                if repeat_run >= 16 {
+                    break;
+                }
+            } else {
+                last_tid = tid;
+                repeat_run = 0;
+            }
+            out_ids.push(tid);
+
+            let id_arr = Array::from_slice(&[tid], &[1]);
+            let emb = self.embed.lookup(&id_arr)?;
+            let step_in = emb
+                .reshape(&[1, 1, emb.shape()[1]])
+                .map_err(|e| VoiceError::Mlx(format!("decode embed reshape failed: {e}")))?;
+            next_tok = self.decoder_step(&step_in, &mut k_cache, &mut v_cache, &mut offset)?;
+            eval([&next_tok]).map_err(|e| VoiceError::Mlx(format!("decode eval failed: {e}")))?;
+        }
+        Ok(out_ids)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decoder_step(
+        &self,
+        inp: &Array,
+        k_cache: &mut [Option<Array>],
+        v_cache: &mut [Option<Array>],
+        offset: &mut i32,
+    ) -> Result<Array, VoiceError> {
+        let shape = inp.shape();
+        let (b, l) = (shape[0], shape[1]);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let n_heads = self.cfg.text.num_attention_heads as i32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let n_kv = self.cfg.text.num_key_value_heads as i32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let head_dim = self.cfg.text.head_dim as i32;
+        let eps = self.cfg.text.rms_norm_eps;
+        let theta = self.cfg.text.rope_theta;
+        #[allow(clippy::cast_precision_loss)]
+        let scale = (head_dim as f32).powf(-0.5);
+
+        let mut h = inp.clone();
+        for (li, layer) in self.decoder_layers.iter().enumerate() {
+            let res = h.clone();
+            let hn = rms_norm(&h, Some(&layer.input_ln), eps)
+                .map_err(|e| VoiceError::Mlx(format!("decoder input rms_norm failed: {e}")))?;
+
+            let q_raw = layer
+                .q_proj
+                .forward(&hn)?
+                .reshape(&[b, l, n_heads, head_dim])
+                .map_err(|e| VoiceError::Mlx(format!("decoder q reshape failed: {e}")))?;
+            let k_raw = layer
+                .k_proj
+                .forward(&hn)?
+                .reshape(&[b, l, n_kv, head_dim])
+                .map_err(|e| VoiceError::Mlx(format!("decoder k reshape failed: {e}")))?;
+            let v_new = layer
+                .v_proj
+                .forward(&hn)?
+                .reshape(&[b, l, n_kv, head_dim])
+                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+                .map_err(|e| VoiceError::Mlx(format!("decoder v reshape failed: {e}")))?;
+
+            let q_normed = rms_norm(&q_raw, Some(&layer.q_norm), eps)
+                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+                .map_err(|e| VoiceError::Mlx(format!("decoder q_norm failed: {e}")))?;
+            let k_normed = rms_norm(&k_raw, Some(&layer.k_norm), eps)
+                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+                .map_err(|e| VoiceError::Mlx(format!("decoder k_norm failed: {e}")))?;
+
+            let q_rope = rope(&q_normed, head_dim, false, Some(theta), 1.0, *offset, None)
+                .map_err(|e| VoiceError::Mlx(format!("decoder q rope failed: {e}")))?;
+            let k_rope = rope(&k_normed, head_dim, false, Some(theta), 1.0, *offset, None)
+                .map_err(|e| VoiceError::Mlx(format!("decoder k rope failed: {e}")))?;
+
+            let (k_full, v_full) =
+                if let (Some(prev_k), Some(prev_v)) = (&k_cache[li], &v_cache[li]) {
+                    let kf = concatenate(&[prev_k, &k_rope], 2)
+                        .map_err(|e| VoiceError::Mlx(format!("kv k concat failed: {e}")))?;
+                    let vf = concatenate(&[prev_v, &v_new], 2)
+                        .map_err(|e| VoiceError::Mlx(format!("kv v concat failed: {e}")))?;
+                    (kf, vf)
+                } else {
+                    (k_rope, v_new)
+                };
+            k_cache[li] = Some(k_full.clone());
+            v_cache[li] = Some(v_full.clone());
+
+            let step_mask = if l > 1 {
+                Some(ScaledDotProductAttentionMask::Causal)
+            } else {
+                None
+            };
+            let attn =
+                scaled_dot_product_attention(&q_rope, &k_full, &v_full, scale, step_mask, None)
+                    .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+                    .and_then(|a| a.reshape(&[b, l, n_heads * head_dim]))
+                    .map_err(|e| VoiceError::Mlx(format!("decoder sdpa failed: {e}")))?;
+
+            let o_out = layer.o_proj.forward(&attn)?;
+            h = res
+                .add(&o_out)
+                .map_err(|e| VoiceError::Mlx(format!("decoder attn residual failed: {e}")))?;
+
+            let res = h.clone();
+            let hn = rms_norm(&h, Some(&layer.post_ln), eps)
+                .map_err(|e| VoiceError::Mlx(format!("decoder post rms_norm failed: {e}")))?;
+            let gate = silu(layer.gate_proj.forward(&hn)?)
+                .map_err(|e| VoiceError::Mlx(format!("decoder silu failed: {e}")))?;
+            let up = layer.up_proj.forward(&hn)?;
+            let gated = gate
+                .multiply(&up)
+                .map_err(|e| VoiceError::Mlx(format!("decoder swiglu mul failed: {e}")))?;
+            let down = layer.down_proj.forward(&gated)?;
+            h = res
+                .add(&down)
+                .map_err(|e| VoiceError::Mlx(format!("decoder mlp residual failed: {e}")))?;
+        }
+
+        *offset += l;
+        let last_h = h
+            .try_index((.., (l - 1)..l, ..))
+            .map_err(|e| VoiceError::Mlx(format!("slice last hidden failed: {e}")))?;
+        let normed = rms_norm(&last_h, Some(&self.final_norm), eps)
+            .map_err(|e| VoiceError::Mlx(format!("decoder final norm failed: {e}")))?;
+        let logits = self.embed.project_logits(&normed)?;
+        let tok = argmax_axis(&logits, -1, false)
+            .and_then(|a| a.reshape(&[]))
+            .and_then(|a| a.as_dtype(Dtype::Int32))
+            .map_err(|e| VoiceError::Mlx(format!("argmax failed: {e}")))?;
+        Ok(tok)
+    }
+}
+
+fn take_tensor(raw: &mut HashMap<String, Array>, key: &str) -> Result<Array, VoiceError> {
+    raw.remove(key).ok_or_else(|| {
+        VoiceError::InvalidPack(format!("missing tensor `{key}` in model.safetensors"))
+    })
+}
+
+fn feat_out_len(input_len: usize) -> usize {
+    let leave = input_len % 100;
+    let extra = if leave == 0 {
+        0
+    } else {
+        let f1 = (leave - 1) / 2 + 1;
+        let f2 = (f1 - 1) / 2 + 1;
+        (f2 - 1) / 2 + 1
+    };
+    extra + (input_len / 100) * 13
+}
+
+fn build_sinusoidal_pos_emb(length: usize, channels: usize) -> Result<Array, VoiceError> {
+    let half = channels / 2;
+    #[allow(clippy::cast_precision_loss)]
+    let log_inc = (10_000.0_f64).ln() / ((half - 1) as f64);
+    let mut inv = Vec::with_capacity(half);
+    for i in 0..half {
+        #[allow(clippy::cast_precision_loss)]
+        inv.push((-log_inc * (i as f64)).exp());
+    }
+    let mut data = vec![0.0_f32; length * channels];
+    for pos in 0..length {
+        #[allow(clippy::cast_precision_loss)]
+        let p = pos as f64;
+        let row = pos * channels;
+        for (i, &w) in inv.iter().enumerate() {
+            let angle = p * w;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                data[row + i] = angle.sin() as f32;
+                data[row + half + i] = angle.cos() as f32;
+            }
+        }
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let arr = Array::from_slice(&data, &[length as i32, channels as i32])
+        .as_dtype(Dtype::Float16)
+        .map_err(|e| VoiceError::Mlx(format!("pos_emb cast failed: {e}")))?;
+    eval([&arr]).map_err(|e| VoiceError::Mlx(format!("pos_emb eval failed: {e}")))?;
+    Ok(arr)
+}
