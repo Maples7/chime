@@ -12,25 +12,26 @@
 
 **Chime** 是一款专为 **macOS 15+（Apple Silicon）** 打造的 **100% 本地离线、零遥测**中文神经拼音输入法，使用 **Rust** 编写核心解码与推理引擎、**Swift 6** 编写原生 `InputMethodKit` 界面。
 
-在 **`v0.16.0`** 中，Chime 采用**零延迟快路径 + 第一性原理双提案贝叶斯 Route A 神经束搜索 + 可选置信度门控 Two-Tier 本地重排**架构：敲击任意按键时由 `< 0.8 ms` 的无损瘦身 `mmap` 双轨词图（`CHIMED02`，`19.7 MB`）瞬间出字不卡手；后台异步线程在 Apple Silicon 统一内存上运行经 **`Qwen3-14B-Base` 精确尾桶 Soft-KL 蒸馏**的 **BI-18L 混合精度 MLX `Qwen3`（`e8_l4`：8-bit 词表嵌入 + 4-bit 18 层，`190.3 MB`，无损 `36,864` 全中文词表）**、无损跨边界 `RouteABeamCache` 与可热插拔 **18L Rank-8 Multi-LoRA `.imepack` 卡带**，默认单模型即可达到 **`95.31%` Dev / `92.28%` 盲测 / `81.55%` 万条盲测**；针对 16 GB+ 内存 Mac，还可在偏好设置中按需热挂载本地 4-bit `Qwen3-1.7B/4B-Base` 作为可选 Tier-2 重排器（默认关闭、不增加安装包体积，仅对 ~19% 纠结句触发单次 batched Metal 打分，带「的/地/得」语法护栏），将严格盲测整句首项准确率进一步推升至 **`94.36%`**（万条开放域严格盲测 **`84.58%`**，`Hit@3 90.32%`，`Hit@5 91.05%`）。
+在 **`v0.17.0`** 中，Chime 实现了端侧模型**「更小、更快、更准」**的全面代差跃迁：敲击任意按键时由 `< 0.8 ms` 的无损瘦身 `mmap` 双轨词图（`CHIMED02`，`19.7 MB`）瞬间出字；后台异步线程在 Apple Silicon 统一内存上运行全新 **BI-12L `SOUP-50 + SNLM` 混合精度 MLX `Qwen3`（`139.6 MB`，比 v0.16 18L 缩小 `-26.6%`、提速 `~30%`）**——结合 `Qwen3-14B-Base` Born-Again 蒸馏、原生 **Self-Normalizing LM Head (`SNLM`) 稀疏候选行收集**、**`EAGLE-1L` 神经灰字 `Tab` 续写（`8.3 MB` 4-bit，Top-5 一致率 `80.36%`）**与 **`SmartPunctHead` 智能标点提示（`1.1 MB` FP16，`< 0.2 ms`）**，全功能安装包反而从 `192 MB` 瘦身至 **`154 MB`**！纯单模型即可达到 **`95.31%` Dev / `93.76%` 盲测（`+1.48%`）/ `82.07%` 万条盲测（`Hit@5 91.25%`，逐键 `p50 = 13.1 ms`）**；按需挂载全新严格 `< 500 MB` 的 **`14B-BI-16L` 4-bit QAT 可选 Tier-2（`481 MB`，体积仅为 4B 的 `1/4.7`）**后，仅对 `14.8%` 纠结句触发，即可在严格盲测追平 `2.27 GB 4B` 的 **`94.36%`**（`MRR 0.9543` 反超，`dev_suite 96.26%`，`p50 = 93.4 ms` 零额外延迟）。
 
 - **在线交互体验与下载中心**：[https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **学术论文预印本（v2 PDF）**：[*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Pinyin-Constrained Beam Search, Block-Influence Compression, and Confidence-Gated Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf)（Typst 源码位于 [`paper/`](paper/)）
-- **最新发布版本（`v0.16.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **最新发布版本（`v0.17.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## 下载与安装（`v0.16.0`）
+## 下载与安装（`v0.17.0`）
 
 系统要求：**macOS 15.0（Sequoia）及以上**，搭载 **Apple Silicon（`M1` / `M2` / `M3` / `M4` / `M5`）** 的 Mac。
 
 | 发布产物 | 下载直链 | 体积 | 说明 |
 | :--- | :--- | ---: | :--- |
-| **macOS 安装包（`.pkg`）** | [**`Chime-v0.16.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `192 MB` | 自动安装并迁移至用户态 `~/Library/Input Methods/Chime.app`（清理旧系统目录副本），此后所有应用内升级**无需密码/指纹、静默完成** |
-| **便携版应用包（`.zip`）** | [**`Chime-v0.16.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `192 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
-| **古诗词曲赋与古文卡带** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/classics-poetry.imepack.zip) | `17 MB` | `266,816` 古典词条 + `231,593` 条全篇 `Tab` 续写链 + 18L Rank-8 古文 LoRA（`6.21 MB`） |
-| **开发者中英双语卡带** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/tech-developer.imepack.zip) | `5.8 MB` | 系统/AI/云原生中英术语 + 精确驼峰大小写 + 18L Rank-8 技术 LoRA（`6.21 MB`） |
-| **SHA-256 校验清单** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `555 B` | 安装包与卡带完整性哈希校验值 |
+| **macOS 安装包（`.pkg`）** | [**`Chime-v0.17.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | 内置 `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` 智能标点头；自动安装至用户态 `~/Library/Input Methods/Chime.app`，此后升级**无需密码/指纹、静默完成** |
+| **便携版应用包（`.zip`）** | [**`Chime-v0.17.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
+| **古诗词曲赋与古文卡带** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/classics-poetry.imepack.zip) | `15 MB` | `266,816` 古典词条 + `231,593` 条全篇 `Tab` 续写链 + 12L SNLM 锚定 Rank-8 古文 LoRA（`4.14 MB`） |
+| **开发者中英双语卡带** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/tech-developer.imepack.zip) | `3.8 MB` | 系统/AI/云原生中英术语 + 精确驼峰大小写 + 12L SNLM 锚定 Rank-8 技术 LoRA（`4.14 MB`） |
+| **可选 `<500 MB` 超级 Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/latest/download/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` 蒸馏 BI-16L 4-bit QAT（量化损仅 `0.0049 nats`），解压后在偏好设置指向该目录即可盲测冲上 **`94.36%`**（5 分钟空闲自动卸载） |
+| **SHA-256 校验清单** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `650 B` | 安装包、卡带与 Tier-2 完整性哈希校验值 |
 
 > **Apple 官方公证 + 零密码静默升级体验（v0.14.0 新增）**：
 > - `.pkg` 与 `.zip` 均已通过 **Apple Developer ID 正式签名与 Apple Notary Service 公证装订**；内置零遥测自动更新器（双重校验 `SHA-256` 与 `Developer ID` 证书链，支持随时关闭）。
@@ -38,7 +39,7 @@
 
 ### 挂载 `.imepack` 领域扩展卡带（免重启热加载）
 
-- **偏好设置一键在线安装（推荐）**：点击右上角菜单栏 `[中]` -> **偏好设置…** -> **词库与 AI**，直接点击 **「一键安装」** 或 **「更新」** 即可自动完成下载、`SHA-256` 校验与免重启热挂载（应用升级后已安装的官方卡带也会自动同步到对应 18L 版本）。
+- **偏好设置一键在线安装（推荐）**：点击右上角菜单栏 `[中]` -> **偏好设置…** -> **词库与 AI**，直接点击 **「一键安装」** 或 **「更新」** 即可自动完成下载、`SHA-256` 校验与免重启热挂载（应用升级后已安装的官方卡带也会自动同步到对应 12L SNLM 版本）。
 - **本地文件导入**：在偏好设置中点击 **导入词库或 `.imepack`…**，选择本地 `.imepack.zip` 或搜狗 `.scel` / Rime `.dict.yaml`。
 - **命令行导入**：
   ```bash
@@ -46,16 +47,16 @@
   chime pack install ~/Downloads/tech-developer.imepack.zip
   chime pack list
   ```
-  所有扩展包存放在 `~/Library/Application Support/Chime/packs/` 下，与常驻统一内存的同一份 `190.3 MB` BI-18L 基础模型共享权重，不重复占用内存。
+  所有扩展包存放在 `~/Library/Application Support/Chime/packs/` 下，与常驻统一内存的同一份 `139.6 MB` BI-12L 基础模型共享权重，不重复占用内存。
 
 ---
 
 ## 核心特性
 
-1. **BI-18L 混合精度 `Qwen3-14B` 蒸馏底座 + 第一性原理双提案贝叶斯 Route A 解码**：
-   - 基于 Block Influence 剪枝保留 18 层宽 MLP（`3072`）`Qwen3` 骨干，以 `Qwen/Qwen3-14B-Base` 作为教师在 8,000 万 Token 零污染语料上进行精确尾桶 Soft-KL 蒸馏（零 Weight-Decay 词表保护），采用 **`e8_l4` 混合精度 MLX 量化**（8-bit 词表嵌入/共享输出头 + 4-bit 隐藏层，仅 **`190.3 MB`**），几乎零成本挽回 4-bit 词表同音字量化噪声。
-   - 统一贝叶斯联合目标 $Y^* = \arg\max_Y [\log P_{\text{LM}}(Y \mid C) + \log P_{\text{channel}}(X \mid Y)]$ 融合 Stage-1 词图提案（精确 / 模糊音 / 纠错）与 Route A 神经束搜索（`RouteABeamCache`），并引入因果 LM 局部惊异度尖峰救援，精准捕获合法音节假切分与 QWERTY 邻键误触。
-   - **更小更快**：相比 v0.14 28L 底座模型减重 **-66.4 MB**、核心词典 `core.imedict` 无损减重 **-46.5%（`36.8 MB → 19.7 MB`）**，整包 `.app` 缩减 **-83 MB**；融合 `qkv_proj`/`gate_up_proj` + 单屏障紧凑 KV 使万条测试集 `p50` 提速 **3.01×**、`p99` 提速 **2.15×**，线上实时束宽同步升至 `beam=6`。
+1. **BI-12L `SOUP-50 + SNLM` 蒸馏底座 + 原生 `EAGLE-1L` 灰字联想 & 智能标点（`v0.17.0` 全新突破）**：
+   - 将 BI-18L 进一步剪枝为 **12 层**，结合 Born-Again 蒸馏 + `Qwen3-14B-Base` 在线蒸馏权重融合（`SOUP-50`）与 **Self-Normalizing LM Head (`SNLM`) 稀疏候选行收集**（跳过 36K 全词表投影与 `logsumexp`），体积从 `190.3 MB` 缩减至 **`139.6 MB`（`-26.6%`）**、Metal 推理提速 **`~30%`**（逐键 `p50 = 13.1 ms`），单模型盲测反涨 **`+1.48%` 达 `93.76%`**！
+   - **零阻塞异步 `EAGLE-1L` 神经灰字 `Tab` 续写（`8.3 MB` 4-bit MLX）+ `SmartPunctHead` 智能标点提示（`1.1 MB` FP16）**：共享同一次 12L 隐状态，以最低优先级在后台预测高置信度后续词组（如 `周末有空的话我们一起 -> ⇥ 出去玩`）或句末/句中标点（如 `你明天下午有空吗 -> ⇥ ？`），内置防复读与“宁缺毋滥”置信度门控，按 `Tab` 一键上屏、继续打字瞬间抢占取消，偏好设置支持独立开关。
+   - **`< 500 MB` 超级可选 Tier-2（`481 MB 14B-BI-16L` 4-bit QAT）**：直接从 `Qwen3-14B-Base` 蒸馏并完成 Group-64 4-bit QAT（量化差距仅 `0.0049 nats`），搭配校准默认参数（`margin = 2.2`, `alpha = 0.45`）仅触发 `14.8%` 即可在严格盲测达到 **`94.36%`**（`MRR 0.9543`、`dev_suite 96.26%`、`p50 = 93.4 ms`），且支持 **5 分钟空闲自动卸载**与跨窗口 RAM-only 实体记忆。
 2. **原生 Swift 6 极致顺滑交互（v0.14.0 全面打磨）**：
    - **候选栏零跳动**：引入会话级垂直锚点与上下方向锁、紧凑单行等高布局，并在异步神经候选刷新时锁定窗口位置、关闭隐式 `CATransaction` 动画，彻底解决长句输入时候选栏上下乱跳问题。
    - **中英切换零重复浮窗**：使用 `deviceIndependentFlagsMask` 精确去重与 150 ms 防抖冷却，配合 `setMarkedText` 后的光标矩形有效性校验，根治 `Shift` 切换时 `中 / En` 徽章在屏幕两个位置重复闪现的问题；支持鼠标悬停高亮与四边多屏安全夹紧。
@@ -68,7 +69,7 @@
 4. **零拷贝 `CHIMED02` 词库、全篇「一路 `Tab`」诗词续写与多 LoRA 卡带**：
    - `core.imedict` 内置 `400,000+` 无损瘦身核心中英词条（`19.7 MB`）与 16 字节有序 FNV-1a 续写哈希表，`< 0.8 ms` `mmap` 冷启动；支持唐诗宋词古文名篇逐句 `Tab` 续写、重首句消歧与防复读。
    - 原生纯 Rust 导入 **搜狗 `.scel`**、**百度 `.bdict`**、**Rime `.dict.yaml`**、**TSV** 与 **macOS 系统文本替换**，配合本地 `SQLite`（`WAL`）实时学习个人词频与退格负反馈。
-   - **秩堆叠 Multi-LoRA 旁路 + 律绝对仗单纯形路由**：多个 18L Rank-8 卡带预拼接为两次矩阵乘，按宿主应用 Bundle ID、文言虚词与五七言对仗韵律平滑调度。
+   - **秩堆叠 Multi-LoRA 旁路 + 律绝对仗单纯形路由**：多个 12L SNLM 锚定 Rank-8 卡带（`4.14 MB`）预拼接为两次矩阵乘，按宿主应用 Bundle ID、文言虚词与五七言对仗韵律平滑调度。
 
 ---
 
@@ -80,11 +81,11 @@
                        ├────────────────────────────────────────────────┐
                        ▼                                                ▼
 ┌─────────────────────────────────────────────┐  ┌─────────────────────────────────────────────┐
-│ 快路径 · 零拷贝双轨网格 (< 0.8 ms · 0 阻塞) │  │ 异步精排 · 双提案贝叶斯 Route A 神经束搜索   │
-│  • mmap CHIMED02 核心词图 (19.7 MB) + 卡带  │  │  • BI-18L 混合精度 e8_l4 (190.3 MB, 36K)    │
-│  • 模糊音代数 + 4 类错键容错 + SQLite 习惯  │  │  • 融合 QKV / Gate+Up + 局部惊异度尖峰救援   │
-│  • 按键瞬间即刻上屏候选，永不卡手           │  │  • 确定性 TokenPinyinIndex + 增量 Beam Cache │
-└──────────────────────┬──────────────────────┘  │  • 秩堆叠 18L Rank-8 Multi-LoRA 动态路由     │
+│ 快路径 · 零拷贝双轨网格 (< 0.8 ms · 0 阻塞) │  │ 异步精排 · BI-12L SNLM Route A + 副头       │
+│  • mmap CHIMED02 核心词图 (19.7 MB) + 卡带  │  │  • BI-12L SOUP-50 SNLM (139.6 MB, 36K 词表) │
+│  • 模糊音代数 + 4 类错键容错 + SQLite 习惯  │  │  • 稀疏候选行收集 + 可选 481 MB BI-16L T2   │
+│  • 按键瞬间即刻上屏候选，永不卡手           │  │  • EAGLE-1L 灰字 Tab (8.3 MB) + 智能标点    │
+└──────────────────────┬──────────────────────┘  │  • 秩堆叠 12L SNLM-LoRA 动态路由            │
                        │                         └──────────────────────┬──────────────────────┘
                        └───────────────────────┬────────────────────────┘
                                                ▼
@@ -103,18 +104,20 @@
 | `v0.14.0` · 28L `Qwen3-14B` 蒸馏 + 4× 融合 Route A | `256.7 MB` | `93.33%` (`Hit@3 98.3%`) | `93.16%` (`Hit@5 97.9%`) | `90.00%` (`+6.34%`) | `81.34%` (`+4.34%`) | `79.70%` (`+4.39%`) |
 | `v0.15.0` · BI-18L `e8_l4` 混合精度 + 贝叶斯双提案 Route A | `190.3 MB` (`-26%`) | `93.33%+` | `93.80%` (`Hit@5 98.4%`) | `90.59%` (`Hit@5 95.5%`) | `81.82%` (`Hit@5 91.5%`) | `80.93%` (`Hit@5 90.6%`) |
 | `v0.15.5` · 无损 `RouteABeamCache` + 解码器深挖 + 双拼省韵 | `190.3 MB` | `95.0%+` | `95.31%` (`Hit@5 98.9%`) | `92.28%` (`Hit@5 96.3%`) | — | `81.55%` (`Hit@5 91.1%`) |
-| **`v0.16.0` · + 可选本地 Two-Tier `Qwen3-4B 4-bit`（门控 18.7%）** | `190.3 MB` (+2.27 GB 可选) | **`96.7%+`** | **`95.63%`** (`Hit@5 98.9%`) | **`94.36%`** (**`+2.08%`**) | — | **`84.58%`** (**`+3.03%`**, `Hit@3 90.3%`) |
+| `v0.16.0` · + 可选本地 Two-Tier `Qwen3-4B 4-bit`（门控 18.7%） | `190.3 MB` (+2.27 GB) | `96.7%+` | `95.63%` (`Hit@5 98.9%`) | `94.36%` (`p50 147 ms`) | — | `84.58%` (`Hit@5 91.05%`) |
+| **`v0.17.0` · BI-12L `SOUP-50 + SNLM` 纯单模型** | **`139.6 MB` (`-26.6%`)** | **`95.0%+`** | **`95.31%`** (`Hit@5 99.1%`) | **`93.76%`** (**`+1.48%`**, `p50 91.9 ms`) | — | **`82.07%`** (**`Hit@5 91.25%`**, `p50 90.5 ms`) |
+| **`v0.17.0` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.8%）** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.26%`** (**`MRR 0.976`**) | **`94.36%`** (**`MRR 0.9543`**, `p50 93.4 ms`) | — | — |
 
-- **`v0.16.0` 细分维度亮点（Two-Tier 4B 纯 Rust 实测）**：
-  - `test_holdout.tsv`（1,010 盲测）：总体 **`94.36%`**（`+2.08%`，仅触发 `18.7%`，`p50` 仅增加 `+8.3 ms`），其中技术工程类 **`68.33% → 80.00%`（`+11.67%`）**、上下文对话 **`90.00% → 95.00%`**、散文随笔 **`86.67% → 90.67%`**、`的/地/得` 语法 **`94.00% → 96.00%`**，5 个子类满分 `100%`。
-  - `test_holdout_10k.tsv`（10,000 严格盲测）：首项准确率跃升 **`+3.03%` 至 `84.58%`**（`Hit@3` 首破 90% 达 **`90.32%`**，`Hit@5 91.05%`，`MRR 0.8762`，触发率 `33.5%`）。
-  - **零膨胀体积与双拼增强**：默认安装包保持 **`192 MB`**（`-25.3%` vs v0.14），核心词典 `core.imedict` `19.7 MB`；内置小鹤/自然码/微软双拼省略韵母混输、无损 `RouteABeamCache` 增量缓存及纯 Rust 可选 Two-Tier 热挂载。
+- **`v0.17.0` 实测亮点（Apple M5 Pro Metal 纯 Rust）**：
+  - **单模型代差**：仅 `139.6 MB` 的 `BI-12L SOUP-50 + SNLM` 盲测飙升至 **`93.76%`**（较 `v0.16` 18L 暴涨 `+1.48%`），逐键增量 `p50 = 13.1 ms`，万条盲测 `Hit@5 = 91.25%` 甚至反超 `v0.16 + 2.27 GB 4B`（`91.05%`），`p99` 快 **4.3 倍**！
+  - **`< 500 MB` 追平 `2.27 GB 4B`**：全新 `481 MB` `14B-BI-16L` 4-bit QAT 在盲测 `test_holdout.tsv` 上以 **`1/4.7` 的 Tier-2 体积**追平 `v0.16 + 2.27 GB 4B` 的 **`94.36%`**，且 `MRR` 反超（`0.9543` vs `0.9531`）、`p50` 快 **`36%`**（`93.4 ms` vs `147.0 ms`）、`p99` 快 **`41%`**，`dev_suite.tsv` 高达 **`96.26%`**！
+  - **整包减重 `-38 MB`**：内置 `139.6 MB` Tier-1 + `8.3 MB` `EAGLE-1L` 灰字联想 + `1.1 MB` 智能标点头后，最终 `.pkg` 安装包仍仅 **`154 MB`**（相比 v0.16 的 `192 MB` 再省 `38 MB`）。
 
 ---
 
 ## 训练只属于本机的私有文风 `.imepack` 卡带
 
-你可以用自己过去的 Markdown 博客或笔记，**100% 在本机 Apple Silicon GPU（`mps`）上断网微调**出专属的 18L Rank-8 私有文风卡带（`private_pack: true`），全程零数据出本机：
+你可以用自己过去的 Markdown 博客或笔记，**100% 在本机 Apple Silicon GPU（`mps`）上断网微调**出专属的 12L SNLM 锚定 Rank-8 私有文风卡带（`private_pack: true`），全程零数据出本机：
 
 ```bash
 # 1. 在本地扫描并清洗历史 Markdown 文章（自动剔除链接、邮箱、API Key、代码块与 Frontmatter）
@@ -123,7 +126,7 @@ uv run --python 3.12 --no-project --with jieba --with pypinyin \
   --personal-posts ~/Notes/essays \
   --private-out /tmp/chime_private_personal
 
-# 2. 直接在本机 Apple Silicon Metal 上基于 BI-18L e8_l4 流形训练 6.21 MB Rank-8 LoRA
+# 2. 直接在本机 Apple Silicon Metal 上基于 BI-12L SNLM 流形训练 4.14 MB Rank-8 LoRA
 uv run --python 3.12 --no-project --with torch --with safetensors --with transformers \
   --with datasets --with huggingface_hub --with mlx --with numpy \
   python tools/colab_train_loras.py \
@@ -157,12 +160,12 @@ rm -rf /tmp/chime_private_personal
 | `crates/phonetics` | 汉语拼音音节代数、小鹤/自然码/微软双拼、动态模糊音、四类错键算子与中英混输音系判定 |
 | `crates/lexicon` | 零拷贝 `mmap` `CHIMED02` 二进制词典、$O(\log C)$ FNV-1a 诗词续写表、第三方词库导入与 `SQLite`（`WAL`）个人习惯库 |
 | `crates/decoder` | 双轨束搜索网格解码器、概率空间分离、上下文诗词续写晋升与防抖冻结窗口 |
-| `crates/neural` | Apple Silicon Metal `mlx-rs 0.34` 混合精度 BI-18L `Qwen3` 引擎、融合 `QKV`/`Gate+Up`、双提案 Route A 神经束搜索、秩堆叠多 LoRA 与律绝单纯形路由器 |
-| `crates/core` | 32 槽位 LRU 会话状态机、异步 Route A 调度器、智能标点、PII/密钥脱敏清洗器与 `.imepack` v2 卡带管理 |
+| `crates/neural` | Apple Silicon Metal `mlx-rs 0.34` BI-12L `SNLM` `Qwen3` 引擎、`EAGLE-1L` 神经灰字续写头、`SmartPunctHead` 智能标点头、可选 `14B-BI-16L` Tier-2 与秩堆叠多 LoRA |
+| `crates/core` | 32 槽位 LRU 会话状态机、异步 Route A / 灰字联想调度器、跨窗口实体记忆、智能标点与 `.imepack` v2 卡带管理 |
 | `crates/ffi` | 无状态窄 C ABI 接口层，衔接 Rust 核心与 Swift 6 宿主 |
 | `apps/cli` | `chime` 命令行工具集（`decode`、`dict-build-base`、`dict-compile`、`pack`、`corpus-export`、`eval` 与全套 `bench` 评测） |
 | `macos/` | Swift 6 `@MainActor` 原生 `InputMethodKit` 应用包（`Chime.app`）、会话锚定候选栏、`5×5` 网格、零遥测自动更新器与偏好设置窗口 |
-| `tools/` | `Qwen3-14B` 精确尾桶 Soft-KL 蒸馏（`distill_v15_cached.py`）、18L 多 LoRA 训练（`colab_train_loras.py`）与混合精度 MLX 量化工具（`quantize_student_mlx.py`） |
+| `tools/` | `BI-12L` / `BI-16L` 蒸馏与 QAT（`train_tier1_bi12l.py`、`train_tier2_bi12l.py`）、`EAGLE-1L` & 智能标点训练、12L SNLM-LoRA 训练（`colab_train_loras.py`）与 MLX 量化工具 |
 | `paper/` | Typst 学术论文源码（`chime-paper.typ`、`figures.typ`）、可复现实验结果及 arXiv LaTeX 投稿包（`paper/arxiv/`） |
 | `site/` | GitHub Pages 静态落地页、交互式诗词 `Tab` 续写演示、官方基准面板与 `.imepack` 下载中心 |
 
@@ -177,7 +180,7 @@ make bench-test
 # 从源码编译、签名并安装至 ~/Library/Input Methods/Chime.app
 make install-macos
 
-# 构建 .pkg 安装器、.zip 归档、公开 18L .imepack.zip 卡带与 SHA256SUMS.txt
+# 构建 .pkg 安装器、.zip 归档、公开 12L .imepack.zip 卡带与 SHA256SUMS.txt
 make release-artifacts
 
 # 编译 Typst 学术论文 PDF 与 arXiv pdflatex 源码包

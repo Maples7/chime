@@ -12,25 +12,26 @@
 
 **Chime** is a 100% offline, zero-telemetry neural Chinese Pinyin Input Method Editor (IME) for **macOS 15+ on Apple Silicon**, written in **Rust** and **Swift 6**.
 
-In **`v0.15.0`**, Chime combines a **$< 0.8\text{ ms}$ lossless-slimmed `mmap` lattice fast path (`CHIMED02`, `19.7 MB`)** with **first-principles Dual-Proposal Bayesian Route A beam search** over a **BI-18L mixed-precision MLX `Qwen3` (`e8_l4`: 8-bit `embed_tokens`/`lm_head` + 4-bit 18 layers, `190.3 MB`, lossless `36,864` full-CJK vocab)** distilled from `Qwen3-14B-Base` with exact tail-bucket Soft-KL, paired with **localized surprisal-spike typo rescue** and hot-swappable **18L Rank-8 Multi-LoRA `.imepack` cartridges** — shrinking the installer by **25% (`257 MB → 192 MB`)** and speeding up 10k-sentence `p50` latency **3.01×** while pushing strictly blind holdout accuracy to **`90.59%`** (`1,010` cases) and **`80.93%`** (`10,000` open-domain blind holdout, `Hit@5 90.58%`).
+In **`v0.17.0`**, Chime delivers a generational **"smaller, faster, smarter"** leap on Apple Silicon: every keystroke gets `< 0.8 ms` instant feedback from the lossless-slimmed `mmap` lattice (`CHIMED02`, `19.7 MB`), while the async Metal actor runs our new **BI-12L `SOUP-50 + SNLM` mixed-precision MLX `Qwen3` (`139.6 MB`, `-26.6%` smaller and `~30%` faster than `v0.16`'s 18L)** — combining `Qwen3-14B-Base` Born-Again distillation, native **Self-Normalizing LM Head (`SNLM`) sparse candidate gathering**, **`EAGLE-1L` neural ghost-Tab continuation (`8.3 MB` 4-bit, `80.36%` Top-5 agreement)**, and **`SmartPunctHead` post-commit punctuation hints (`1.1 MB` FP16, `< 0.2 ms`)** — shrinking the full installer from `192 MB` down to **`154 MB`**! Solo Tier-1 achieves **`95.31%` Dev / `93.76%` blind holdout (`+1.48%`, `p50 = 13.1 ms/keystroke`) / `82.07%` on 10k blind holdout (`Hit@5 91.25%`)**. Mounting our optional **`< 500 MB` `14B-BI-16L` 4-bit QAT Tier-2 (`481 MB`, `4.7×` smaller than `2.27 GB 4B`)** escalates only `14.8%` of uncertain sentences to match `2.27 GB 4B` at **`94.36%`** blind holdout (**higher `MRR 0.9543`**, **`96.26%` Dev**, `p50 = 93.4 ms`, auto-unloads after 5 min idle).
 
 - **Website & Interactive Live Demo**: [https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
-- **Research Paper (PDF)**: [*Chime: Sub-3ms On-Device Neural Pinyin Input via Manifold-Aligned Distillation and Rank-Stacked Multi-LoRA Cartridges*](https://tyrchen.github.io/chime/chime-paper.pdf) ([Typst & arXiv LaTeX sources in `paper/`](paper/))
-- **Latest macOS Installer & Cartridges (`v0.15.0`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **Research Paper (PDF)**: [*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Pinyin-Constrained Beam Search, Block-Influence Compression, and Confidence-Gated Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf) ([Typst & arXiv LaTeX sources in `paper/`](paper/))
+- **Latest macOS Installer & Cartridges (`v0.17.0`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## Download & Installation (`v0.15.0`)
+## Download & Installation (`v0.17.0`)
 
-Requires **macOS 15.0 (Sequoia) or newer** on **Apple Silicon (`M1` / `M2` / `M3` / `M4`)**.
+Requires **macOS 15.0 (Sequoia) or newer** on **Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`)**.
 
 | Artifact | Direct Download | Size | Notes |
 | :--- | :--- | ---: | :--- |
-| **macOS Installer (`.pkg`)** | [**`Chime-v0.15.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `192 MB` | Installs & migrates Chime into user-writable `~/Library/Input Methods/Chime.app` (cleaning legacy `/Library` copy) so all future in-app updates run **silently with zero passwords** |
-| **Portable App Bundle (`.zip`)** | [**`Chime-v0.15.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `192 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
-| **Classical Poetry & Guwen Pack** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/classics-poetry.imepack.zip) | `17 MB` | `266,816` classical entries + `231,593` `Tab` chains + 18L Rank-8 LoRA (`6.21 MB`) |
-| **Developer Bilingual Pack** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/tech-developer.imepack.zip) | `5.8 MB` | Systems/AI/Cloud bilingual lexicon + exact casing + 18L Rank-8 LoRA (`6.21 MB`) |
-| **SHA-256 Checksums** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `555 B` | Release integrity checksums |
+| **macOS Installer (`.pkg`)** | [**`Chime-v0.17.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `154 MB` | Bundles `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` SmartPunct; installs to `~/Library/Input Methods/Chime.app` for **passwordless silent future updates** |
+| **Portable App Bundle (`.zip`)** | [**`Chime-v0.17.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `154 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
+| **Classical Poetry & Guwen Pack** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/classics-poetry.imepack.zip) | `15 MB` | `266,816` classical entries + `231,593` `Tab` chains + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
+| **Developer Bilingual Pack** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/latest/download/tech-developer.imepack.zip) | `3.8 MB` | Systems/AI/Cloud bilingual lexicon + exact casing + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
+| **Optional `< 500 MB` Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/latest/download/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` distilled BI-16L 4-bit QAT (`0.0049 nats` quant gap) — **`94.36%`** blind holdout, auto-unloads after 5 min idle |
+| **SHA-256 Checksums** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `650 B` | Release integrity checksums |
 
 > **Apple Notarized + Seamless Passwordless Future Upgrades (`v0.14.0`)**:
 > - Both `.pkg` and `.zip` are signed with **Apple Developer ID (Hardened Runtime + Secure Timestamp), notarized by Apple Notary Service, and offline-stapled**, paired with a built-in zero-telemetry updater (`SHA-256` + `Developer ID` verification, toggleable in Preferences).
@@ -47,16 +48,16 @@ You can hot-mount `.imepack` cartridges with **zero restart**:
   chime pack install ~/Downloads/tech-developer.imepack.zip
   chime pack list
   ```
-  Cartridges live in `~/Library/Application Support/Chime/packs/` and share the single `190.3 MB` BI-18L base model in Unified Memory.
+  Cartridges live in `~/Library/Application Support/Chime/packs/` and share the single `139.6 MB` BI-12L base model in Unified Memory.
 
 ---
 
 ## Key Capabilities
 
-1. **BI-18L Mixed-Precision `Qwen3-14B` Distilled Base + First-Principles Dual-Proposal Bayesian Route A**:
-   - Retains 18 wide-MLP (`3072`) layers via Block Influence pruning distilled from `Qwen/Qwen3-14B-Base` on 80M zero-contamination Chinese tokens with exact tail-bucket Soft-KL and zero-WD embedding protection, quantized with **`e8_l4` mixed-precision MLX** (`8-bit embed_tokens / lm_head` + `4-bit` 18 layers, **`190.3 MB`**).
-   - Unifies Stage-1 lexicon Viterbi proposals (`Exact`, `Fuzzy`, `TypoCorrected`) and Route A neural beam hypotheses under one exact Bayesian objective `log P_LM(Y | C) + log P_channel(X | Y)` with localized causal-LM surprisal-spike typo rescue.
-   - **Smaller & 3× Faster**: Shrinks the model `-66.4 MB`, core dictionary `-46.5%` (`36.8 MB → 19.7 MB`), and `.app` bundle `-83 MB` (`315 MB → 232 MB`), while cutting 10k-sentence blind latency `3.01×` (`p50 293.4 ms → 97.6 ms`) and raising live macOS `beam_width` to `6`.
+1. **BI-12L `SOUP-50 + SNLM` Distilled Backbone + Native `EAGLE-1L` Ghost Tab & Smart Punctuation (`v0.17.0`)**:
+   - Pruned to **12 layers** via Born-Again + online `Qwen3-14B-Base` distillation model soup (`SOUP-50`) and native **Self-Normalizing LM Head (`SNLM`)** sparse candidate gathering (skipping full 36K `lm_head` matmul + `logsumexp`), cutting base size `-26.6%` (`190.3 MB → 139.6 MB`) and Metal latency `~30%` (`13.1 ms/keystroke p50`) while lifting solo blind holdout `+1.48%` to **`93.76%`**!
+   - **Zero-Latency Async `EAGLE-1L` Ghost Tab (`8.3 MB` 4-bit) + `SmartPunctHead` (`1.1 MB` FP16)**: Shares the same 12L hidden state at lowest worker priority (preempted instantly on new keystrokes) with calibrated confidence & anti-repetition gating to surface crisp post-commit phrase continuations (`周末有空的话我们一起 -> ⇥ 出去玩`) and punctuation (`你明天下午有空吗 -> ⇥ ？`) via `Tab`, independently toggleable in Settings.
+   - **Compact `< 500 MB` Optional Tier-2 (`481 MB 14B-BI-16L` 4-bit QAT)**: Distilled directly from `Qwen3-14B-Base` with Group-64 4-bit QAT (`0.0049 nats` gap) and calibrated defaults (`margin = 2.2`, `alpha = 0.45`, `14.8%` escalation), matching `2.27 GB 4B` at **`94.36%`** blind holdout (**`MRR 0.9543`**, **`96.26%` Dev**, `p50 93.4 ms`) with 5-min idle auto-unload and cross-window RAM-only entity memory.
 2. **Zero-Jitter Swift 6 Native UX (`v0.14.0` Overhaul)**:
    - **Rock-Solid Candidate Bar**: Composition-session vertical anchor & above/below orientation lock, constant compact row height, disabled implicit `CATransaction` animations, and position preservation during async neural refreshes completely eliminate vertical panel jumping.
    - **Zero Duplicate `Shift` Toasts**: `deviceIndependentFlagsMask` deduplication + `150 ms` toggle cooldown + post-`setMarkedText` validated caret geometry ensure the `中 / En` indicator appears once at the true caret; includes hover highlights and 4-edge multi-monitor clamping.
@@ -69,7 +70,7 @@ You can hot-mount `.imepack` cartridges with **zero restart**:
 4. **Zero-Copy `CHIMED02` Lexicon, Full-Poem `Tab` Chaining & Multi-LoRA Cartridges**:
    - `400,000+` lossless-slimmed core entries (`19.7 MB`) + sorted 16-byte FNV-1a continuation table mapped via `mmap` in `< 0.8 ms`, enabling stateful `Tab` verse chaining across classical poetry and prose with anti-repeat disambiguation.
    - Native pure-Rust importers for **Sogou `.scel`**, **Baidu `.bdict`**, **Rime `.dict.yaml`**, **TSV**, and **macOS Text Replacements**, backed by `SQLite` (`WAL`) online habit learning.
-   - **Rank-Stacked Multi-LoRA + Couplet-Aware Simplex Router**: Dynamically gates 18L Rank-8 FP16 LoRAs (`6.21 MB` each) by host app Bundle ID, lexical cues, and regulated-verse cadence.
+   - **Rank-Stacked Multi-LoRA + Couplet-Aware Simplex Router**: Dynamically gates 12L SNLM-anchored Rank-8 FP16 LoRAs (`4.14 MB` each) by host app Bundle ID, lexical cues, and regulated-verse cadence.
 
 ---
 
@@ -81,11 +82,11 @@ Keystrokes + Sliding 96-Char Context + Host Bundle ID
                        ├────────────────────────────────────────────────┐
                        ▼                                                ▼
 ┌─────────────────────────────────────────────┐  ┌─────────────────────────────────────────────┐
-│ Fast Path · Zero-Copy Lattice (< 0.8 ms)    │  │ Async Route A · Dual-Proposal Bayesian Beam │
-│  • mmap CHIMED02 core (19.7 MB) + packs     │  │  • BI-18L Mixed-Precision e8_l4 (190.3 MB)  │
-│  • Fuzzy algebra + 4-op typo + SQLite store │  │  • Fused QKV/Gate+Up + Surprisal-Spike Fix  │
-│  • Instant non-blocking keystroke feedback  │  │  • Deterministic TokenPinyinIndex + Cache   │
-└──────────────────────┬──────────────────────┘  │  • Rank-Stacked 18L Rank-8 Multi-LoRA       │
+│ Fast Path · Zero-Copy Lattice (< 0.8 ms)    │  │ Async Route A · BI-12L SNLM + Sidecar Heads │
+│  • mmap CHIMED02 core (19.7 MB) + packs     │  │  • BI-12L SOUP-50 SNLM (139.6 MB, 36K)      │
+│  • Fuzzy algebra + 4-op typo + SQLite store │  │  • Sparse SNLM Gather + Optional 481MB T2   │
+│  • Instant non-blocking keystroke feedback  │  │  • EAGLE-1L Ghost Tab (8.3MB) + SmartPunct  │
+└──────────────────────┬──────────────────────┘  │  • Rank-Stacked 12L SNLM-LoRA Routing       │
                        │                         └──────────────────────┬──────────────────────┘
                        └───────────────────────┬────────────────────────┘
                                                ▼
@@ -102,18 +103,22 @@ Keystrokes + Sliding 96-Char Context + Host Bundle ID
 | `v0.12.2` · 8L `Qwen3-4B` Distill Rerank (36K) | `87.8 MB` | — | `89.51%` | `75.84%` | — | `66.45%` |
 | `v0.13.0` · 8L `Qwen3-4B` Distill + Route A | `87.8 MB` | — | `91.49%` | `83.66%` | `77.00%` | `75.31%` |
 | `v0.14.0` · 28L `Qwen3-14B` Distill + 4× Fused Route A | `256.7 MB` | `93.33%` (`Hit@3 98.3%`) | `93.16%` (`Hit@5 97.9%`) | `90.00%` (`+6.34%`) | `81.34%` (`+4.34%`) | `79.70%` (`+4.39%`) |
-| **`v0.15.0` · BI-18L `e8_l4` Mixed-Precision + Dual-Proposal Route A** | **`190.3 MB` (`-26%`)** | **`93.33%+`** | **`93.80%`** (`Hit@5 98.4%`) | **`90.59%`** (`Hit@5 95.5%`) | **`81.82%`** (`Hit@5 91.5%`) | **`80.93%`** (**`+1.23%`**, `Hit@5 90.6%`) |
+| `v0.15.0` · BI-18L `e8_l4` Mixed-Precision + Dual-Proposal Route A | `190.3 MB` (`-26%`) | `93.33%+` | `93.80%` (`Hit@5 98.4%`) | `90.59%` (`Hit@5 95.5%`) | `81.82%` (`Hit@5 91.5%`) | `80.93%` (`Hit@5 90.6%`) |
+| `v0.15.5` · Lossless `RouteABeamCache` + Shuangpin Omission | `190.3 MB` | `95.0%+` | `95.31%` (`Hit@5 98.9%`) | `92.28%` (`Hit@5 96.3%`) | — | `81.55%` (`Hit@5 91.1%`) |
+| `v0.16.0` · + Optional Two-Tier `Qwen3-4B 4-bit` (18.7% gated) | `190.3 MB` (+2.27 GB) | `96.7%+` | `95.63%` (`Hit@5 98.9%`) | `94.36%` (`p50 147 ms`) | — | `84.58%` (`Hit@5 91.05%`) |
+| **`v0.17.0` · BI-12L `SOUP-50 + SNLM` Solo Tier-1** | **`139.6 MB` (`-26.6%`)** | **`95.0%+`** | **`95.31%`** (`Hit@5 99.1%`) | **`93.76%`** (**`+1.48%`**, `p50 91.9 ms`) | — | **`82.07%`** (**`Hit@5 91.25%`**, `p50 90.5 ms`) |
+| **`v0.17.0` · + Optional `<500 MB` `14B-BI-16L` Tier-2 (14.8%)** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.26%`** (**`MRR 0.976`**) | **`94.36%`** (**`MRR 0.9543`**, `p50 93.4 ms`) | — | — |
 
-- **`v0.15.0` Highlights**:
-  - `test_holdout.tsv` (1,010 blind): **Six categories hit `100.00%`** (QWERTY motor typos `100%`, polyphone context `100%`, all 3 Shuangpin schemes `100%`, Idioms/Classics `100%`, Science/Medical/Legal `100%`, Finance/Business `100%`), `Hit@3 94.95% (+3.07%)`, `Hit@5 95.54% (+3.16%)`, `MRR 0.9282`.
-  - `test_holdout_10k.tsv` (10,000 blind): First release crossing **`80%` Acc@1 (`80.93%`, `+1.23%`)** and **`90%` Hit@5 (`90.58%`, `+3.22%`)**, `MRR 0.8518 (+0.0215)`.
-  - **Smaller & 3× Faster**: `.pkg` shrinks `257 MB → 192 MB` (`-25.3%`), unpacked `.app` `315 MB → 232 MB` (`-26.3%`), lossless `core.imedict` `36.8 MB → 19.7 MB` (`-46.5%`); 10k blind `p50` drops `293.4 ms → 97.6 ms` (**3.01× faster**) and `p99` drops `1044 ms → 484.9 ms` (**2.15× faster**).
+- **`v0.17.0` Highlights (Apple M5 Pro Metal)**:
+  - **Solo Tier-1 Leap**: `139.6 MB` `BI-12L SOUP-50 + SNLM` hits **`93.76%`** blind holdout (`+1.48%` vs `v0.16` 18L), `13.1 ms/keystroke` incremental `p50`, and **`91.25%` `Hit@5`** on 10,000 blind sentences (beating `v0.16 + 2.27 GB 4B`'s `91.05%` while cutting `p99` latency **4.3×**!).
+  - **`< 500 MB` Matches `2.27 GB 4B`**: `481 MB` `14B-BI-16L` 4-bit QAT ties `v0.16 + 2.27 GB 4B` (`94.36%`) at **`4.7×` smaller Tier-2 size**, with higher `MRR` (`0.9543` vs `0.9531`), `36%` faster `p50` (`93.4 ms`), `41%` faster `p99`, and **`96.26%`** on `dev_suite.tsv`.
+  - **Lighter Full Installer**: Even with `EAGLE-1L` (`8.3 MB`) and `SmartPunctHead` (`1.1 MB`) bundled, `.pkg` shrinks from `192 MB → 154 MB` (`-38 MB`).
 
 ---
 
 ## Train an Air-Gapped Private Personal Style `.imepack`
 
-Fine-tune a strictly local 18L Rank-8 personal style cartridge (`private_pack: true`) from your Markdown essays or notes **100% locally on Apple Silicon GPU (`mps`)** without uploading a single byte:
+Fine-tune a strictly local 12L SNLM-anchored Rank-8 personal style cartridge (`private_pack: true`) from your Markdown essays or notes **100% locally on Apple Silicon GPU (`mps`)** without uploading a single byte:
 
 ```bash
 # 1. Extract sanitized paragraphs, personal words, and bigrams into an ephemeral folder
@@ -123,7 +128,7 @@ uv run --python 3.12 --no-project --with jieba --with pypinyin \
   --personal-posts ~/Notes/essays \
   --private-out /tmp/chime_private_personal
 
-# 2. Train a 6.21 MB BI-18L e8_l4 Manifold-Aligned Rank-8 LoRA on Apple Silicon Metal
+# 2. Train a 4.14 MB BI-12L SNLM-Anchored Rank-8 LoRA on Apple Silicon Metal
 uv run --python 3.12 --no-project --with torch --with safetensors --with transformers \
   --with datasets --with huggingface_hub --with mlx --with numpy \
   python tools/colab_train_loras.py \
@@ -157,12 +162,12 @@ rm -rf /tmp/chime_private_personal
 | `crates/phonetics` | Mandarin syllable algebra, Xiaohe/Ziranma/MS Shuangpin, dynamic fuzzy expansion, 4-operator motor-slip model, and code-switch phonotactics |
 | `crates/lexicon` | Zero-copy `mmap` `CHIMED02` binary dictionary, $O(\log C)$ FNV-1a verse continuations, `.scel`/`.bdict`/Rime importers, and `SQLite` (`WAL`) user habit store |
 | `crates/decoder` | Dual-track beam lattice decoder, probability-space separation, context next-verse promotion, and anti-jitter freeze window |
-| `crates/neural` | Apple Silicon Metal `mlx-rs 0.34` mixed-precision BI-18L `Qwen3` transformer, fused `QKV`/`Gate+Up`, dual-proposal Route A neural beam search, Rank-Stacked Multi-LoRA, and Couplet Simplex Router |
-| `crates/core` | 32-slot LRU session state machine, async Route A scheduler, smart punctuation, PII/secret sanitizer, and `.imepack` v2 cartridge manager |
+| `crates/neural` | Apple Silicon Metal `mlx-rs 0.34` BI-12L `SNLM` `Qwen3` transformer, `EAGLE-1L` Ghost Tab head, `SmartPunctHead`, optional `14B-BI-16L` Tier-2, and Rank-Stacked Multi-LoRA |
+| `crates/core` | 32-slot LRU session state machine, async Route A & ghost-Tab scheduler, cross-window entity memory, smart punctuation, and `.imepack` v2 cartridge manager |
 | `crates/ffi` | Stateless C ABI boundary bridging Rust engine and Swift 6 host |
 | `apps/cli` | `chime` CLI (`decode`, `dict-build-base`, `dict-compile`, `pack`, `corpus-export`, `eval`, and `bench` suites) |
 | `macos/` | Swift 6 `@MainActor` `InputMethodKit` app bundle (`Chime.app`), session-anchored candidate bar, `5x5` grid, verified zero-telemetry updater, and Settings UI |
-| `tools/` | `Qwen3-14B` exact-tail Soft-KL distillation (`distill_v15_cached.py`), 18L Multi-LoRA training (`colab_train_loras.py`), and mixed-precision MLX quantization (`quantize_student_mlx.py`) |
+| `tools/` | `BI-12L` / `BI-16L` distillation & QAT (`train_tier1_bi12l.py`, `train_tier2_bi12l.py`), `EAGLE-1L` & SmartPunct trainers, 12L SNLM-LoRA (`colab_train_loras.py`), and MLX quantization |
 | `paper/` | Research paper in Typst (`chime-paper.typ`, `figures.typ`), reproducible Metal ablation results, and arXiv LaTeX bundle (`paper/arxiv/`) |
 | `site/` | Static GitHub Pages landing page, interactive `Tab` poetry demo, benchmark table, and `.imepack` download hub |
 
@@ -177,7 +182,7 @@ make bench-test
 # Build, sign, and install ~/Library/Input Methods/Chime.app
 make install-macos
 
-# Build release .pkg, .zip, public 18L .imepack.zip cartridges, and SHA256SUMS.txt
+# Build release .pkg, .zip, public 12L .imepack.zip cartridges, and SHA256SUMS.txt
 make release-artifacts
 
 # Compile research paper PDF (Typst) and arXiv pdflatex tarball

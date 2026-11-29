@@ -1,6 +1,23 @@
 const PRESETS = {
+  eagle: {
+    lora: "BI-12L SOUP-50 SNLM (139.6 MB) + EAGLE-1L (8.3 MB) + SmartPunct (1.1 MB)",
+    initialCommitted: "",
+    preedit: "zhou'mo'you'kong'de'hua'wo'men'yi'qi",
+    candidates: [
+      { text: "周末有空的话我们一起", tag: "SNLM 13.1ms" },
+      { text: "周末有空的画我们一起", tag: "" }
+    ],
+    chain: [
+      "出去玩",
+      "？"
+    ],
+    chainTagsZh: ["EAGLE-1L 灰字续写", "SmartPunct 智能标点"],
+    chainTagsEn: ["EAGLE-1L Ghost", "SmartPunct"],
+    chainHintZh: "按「⇥ Tab」一键接受灰字续写或智能标点",
+    chainHintEn: "Press Tab to accept the EAGLE ghost phrase or smart punctuation"
+  },
   shuidiao: {
-    lora: "LoRA: classics-poetry (18L Rank-8 · 1.0x)",
+    lora: "LoRA: classics-poetry (12L SNLM Rank-8 · 1.0x)",
     initialCommitted: "",
     preedit: "ming'yue'ji'shi'you",
     candidates: [
@@ -25,7 +42,7 @@ const PRESETS = {
     ]
   },
   jiangjinjiu: {
-    lora: "LoRA: classics-poetry (18L Rank-8 · 防重复消歧)",
+    lora: "LoRA: classics-poetry (12L SNLM Rank-8 · 防重复消歧)",
     initialCommitted: "君不见黄河之水天上来，奔流到海不复回。",
     preedit: "jun'bu'jian",
     candidates: [
@@ -44,7 +61,7 @@ const PRESETS = {
     ]
   },
   yulinling: {
-    lora: "LoRA: classics-poetry (18L Rank-8 · 乱序纠错 uq→qu)",
+    lora: "LoRA: classics-poetry (12L SNLM Rank-8 · 乱序纠错 uq→qu)",
     initialCommitted: "执手相看泪眼，竟无语凝噎。",
     preedit: "nian'qu'uq'qian'li'yan'bo",
     candidates: [
@@ -60,25 +77,12 @@ const PRESETS = {
     ]
   },
   codeswitch: {
-    lora: "LoRA: tech-developer (18L Rank-8 · 中/En 双模式英文纠错)",
+    lora: "LoRA: tech-developer (12L SNLM Rank-8 · 中/En 双模式英文纠错)",
     initialCommitted: "",
     preedit: "bang'wo'reivew'zhe'ge'pr",
     candidates: [
       { text: "帮我 review 这个 PR", tag: "自动纠错 reivew→review" },
       { text: "帮我 reivew 这个 PR", tag: "原词保留" }
-    ],
-    chain: []
-  },
-  singlegen: {
-    lora: "Route A · Qwen3 BI-18L e8_l4 MLX (190.3 MB · 36K Full-CJK)",
-    initialCommitted: "",
-    preedit: "gen",
-    candidates: [
-      { text: "跟", tag: "" },
-      { text: "根", tag: "" },
-      { text: "根据", tag: "高频双字" },
-      { text: "根本", tag: "高频双字" },
-      { text: "更", tag: "模糊音" }
     ],
     chain: []
   }
@@ -88,49 +92,52 @@ const I18N_EN = {
   "nav.demo": "Live Demo",
   "nav.arch": "Architecture",
   "nav.bench": "Benchmarks",
-  "nav.packs": "LoRA Packs",
+  "nav.packs": "LoRA & Tier-2",
   "nav.diy": "Private LoRA",
   "hero.eyebrow": "macOS 15+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0",
-  "hero.title": "BI-18L Mixed-Precision Qwen3 in Unified Memory — 25% smaller, 3× faster, 80.9% on 10k blind holdout.",
-  "hero.lead": "Chime is an offline-first neural Chinese Pinyin IME for macOS written in Rust and Swift 6. Chime v0.15.0 combines a lossless-slimmed 19.7 MB CHIMED02 lattice with first-principles Dual-Proposal Bayesian Route A beam search over a BI-18L mixed-precision MLX Qwen3 distilled from Qwen3-14B-Base (190.3 MB e8_l4, 36,864 full-CJK vocab), shrinking the installer from 257 MB to 192 MB while boosting blind holdout accuracy to 90.59% (80.93% on 10k).",
+  "hero.title": "139.6 MB 12-Layer SNLM + EAGLE Ghost Tab — 154 MB installer, up to 94.36% blind holdout.",
+  "hero.lead": "Chime is a 100% offline neural Chinese Pinyin IME for Apple Silicon written in Rust and Swift 6. Chime v0.17.0 upgrades to our BI-12L SOUP-50 + SNLM backbone (139.6 MB, 13.1 ms/keystroke p50) with native async EAGLE-1L Ghost Tab (8.3 MB) and SmartPunctHead (1.1 MB) — reaching 93.76% solo blind holdout and 94.36% (dev_suite 96.26%) with our compact 481 MB 14B-BI-16L optional Tier-2.",
   "hero.dlPkg": "Download macOS Installer (.pkg)",
   "hero.dlZip": "Portable Chime.app (.zip)",
   "hero.dlZipSub": "Unzip into ~/Library/Input Methods",
-  "m.base": "BI-18L Mixed-Precision MLX",
-  "m.holdout": "Blind Holdout Acc@1",
-  "m.speedup": "10k Blind Acc@1 (3× Faster)",
+  "m.base": "BI-12L SNLM Base (-26.6%)",
+  "m.holdout": "Solo / +481MB T2 Holdout",
+  "m.speedup": "Per-Keystroke p50 (~30% Faster)",
   "m.net": "Network & Telemetry",
-  "demo.winTitle": "Interactive Candidate Bar & Full-Poem Tab Chaining",
+  "demo.winTitle": "Interactive Candidate Bar, EAGLE Ghost Tab & Smart Punctuation",
   "demo.reset": "Reset Demo",
-  "arch.eyebrow": "Route A Autoregressive Neural Beam Search + Multi-LoRA",
-  "arch.title": "BI-18L Mixed-Precision (e8_l4), Dual-Proposal Bayesian Decoding & Zero-Jitter UX",
-  "arch.desc": "Chime v0.15.0 pairs Block-Influence 18-layer wide-MLP Qwen3 distilled from Qwen3-14B-Base with mixed-precision MLX quantization (8-bit embed_tokens / lm_head + 4-bit layers) and exact Bayesian dual-proposal decoding — smaller, 3× faster, and more accurate than v0.14.",
-  "arch.c1Title": "0 ms Fast Path + Async Dual-Proposal Route A Beam Search",
-  "arch.c1Body": "Stage-1 lossless-slimmed CHIMED02 lattice (19.7 MB) renders instant candidates in < 0.8 ms on every keystroke, while background Route A beam search fuses lexicon proposals and neural hypotheses under one exact Bayesian objective.",
-  "arch.c2Title": "BI-18L Qwen3-14B Exact-Tail Distill + e8_l4 Mixed Precision",
-  "arch.c2Body": "Keeping embed_tokens / lm_head at 8-bit while quantizing the 18 wide-MLP layers to 4-bit recovers homophone ranking precision at just +18 MB and zero latency overhead — delivering 190.3 MB total model size and 3.01× faster 10k blind decoding.",
-  "arch.c3Title": "Multi-LoRA Cartridges, Zero-Jitter UI & Silent Updates",
-  "arch.c3Body": "Session-anchored candidate bar eliminates vertical jumping; localized surprisal-spike rescue recovers QWERTY slips in canonical sentences; and the Apple-notarized .pkg installs into ~/Library/Input Methods/Chime.app for silent passwordless updates.",
+  "arch.eyebrow": "BI-12L SNLM Sparse Gather + EAGLE-1L Ghost Tab + <500 MB Tier-2",
+  "arch.title": "Smaller, 30% Faster & Smarter On-Device Neural IME Architecture",
+  "arch.desc": "Chime v0.17.0 combines Born-Again + online Qwen3-14B-Base model soup (SOUP-50) with a native Self-Normalizing LM Head (SNLM) in 12 layers (139.6 MB), shares hidden states with EAGLE-1L + SmartPunctHead, and replaces 2 GB Tier-2 models with a 481 MB 4-bit QAT 14B-BI-16L reranker.",
+  "arch.c1Title": "12-Layer SNLM Sparse Gather: -26.6% Size, ~30% Faster",
+  "arch.c1Body": "Native Rust Metal SNLM gathers only the M legal Pinyin-trie candidate rows from embed_tokens, skipping the full 36,864 lm_head matmul and logsumexp — delivering 13.1 ms/keystroke p50 and 93.76% solo blind holdout (91.25% Hit@5 on 10k).",
+  "arch.c2Title": "Zero-Blocking EAGLE-1L Ghost Tab (8.3 MB) & SmartPunct (1.1 MB)",
+  "arch.c2Body": "Runs asynchronously at lowest priority off the shared 12L hidden state (instantly preempted on new keystrokes), surfacing calibrated phrase continuations and post-commit punctuation (? / ! / 。 / ，) via Tab with independent Settings toggles.",
+  "arch.c3Title": "481 MB 14B-BI-16L 4-bit QAT Matches 2.27 GB 4B",
+  "arch.c3Body": "Distilled from Qwen3-14B-Base with Group-64 4-bit QAT (0.0049 nats quant gap) and calibrated defaults (margin=2.2, alpha=0.45), escalating only 14.8% of sentences to tie 2.27 GB 4B at 94.36% (MRR 0.9543, p50 93.4 ms) with 5-min idle auto-unload.",
   "bench.eyebrow": "Strict Zero-Leakage Official Benchmarks",
-  "bench.title": "Measured Accuracy Progression (v0.10.0 → v0.15.0)",
+  "bench.title": "Measured Accuracy Progression (v0.10.0 → v0.17.0)",
   "bench.desc": "Evaluated across five suites totaling 22,328 prompts — including two strictly blind holdouts (1,010 curated + 10,000 open-domain sentences) never inspected or used in training.",
-  "packs.eyebrow": "Prebuilt .imepack Hub",
-  "packs.title": "Official 18L Cartridges (Rank-8 LoRA + Zero-Copy Lexicon)",
-  "packs.desc": "Install or update with 1 click directly inside Settings → Lexicon & AI (SHA-256 verified), or import any downloaded .imepack.zip locally / via CLI with zero restart.",
+  "packs.eyebrow": "Prebuilt .imepack & Tier-2 Hub",
+  "packs.title": "Official 12L SNLM Cartridges & <500 MB Tier-2 Downloads",
+  "packs.desc": "Install or update cartridges with 1 click inside Settings → Lexicon & AI (SHA-256 verified), or download the optional 481 MB 14B-BI-16L Tier-2 bundle locally with zero restart.",
   "p1.sub": "Classical Poetry, Ci, Prose & Idioms Full Collection",
-  "p1.body": "Includes Tang/Song poetry, Shijing, Chuci, Four Books, classic prose masterpieces, 30K idioms, and 14K allegorical sayings, paired with 231,593 stateful Tab verse continuation chains and an 18L Rank-8 classical Chinese LoRA (6.21 MB).",
+  "p1.body": "Includes Tang/Song poetry, Shijing, Chuci, Four Books, classic prose masterpieces, 30K idioms, and 14K allegorical sayings, paired with 231,593 stateful Tab verse continuation chains and a 12L SNLM-anchored Rank-8 classical Chinese LoRA (4.14 MB).",
   "p2.sub": "Systems Programming, AI & Cloud-Native Bilingual Pack",
-  "p2.body": "Tuned for daily engineering workflows across Rust, Swift 6, Apple Silicon, MLX, Kubernetes, and distributed systems — preserving exact casing (macOS, GitHub, PostgreSQL) with an 18L Rank-8 developer LoRA (6.21 MB) auto-activated in terminals and IDEs.",
+  "p2.body": "Tuned for daily engineering workflows across Rust, Swift 6, Apple Silicon, MLX, Kubernetes, and distributed systems — preserving exact casing (macOS, GitHub, PostgreSQL) with a 12L SNLM-anchored Rank-8 developer LoRA (4.14 MB) auto-activated in terminals and IDEs.",
+  "p3.sub": "14B-Distilled BI-16L 4-bit QAT Compact Reranker",
+  "p3.body": "Distilled online from Qwen3-14B-Base with Group-64 4-bit QAT (0.0049 nats quant gap) into just 481 MB — matching 2.27 GB 4B at 94.36% blind holdout (96.26% dev_suite). Unzip and select in Settings → Lexicon & AI → Tier-2; auto-unloads after 5 min idle.",
   "packs.dlClassics": "Download classics-poetry.imepack.zip",
   "packs.dlTech": "Download tech-developer.imepack.zip",
+  "packs.dlTier2": "Download chime-tier2-bi16l-14b-e4l4.zip",
   "diy.eyebrow": "Bring Your Own Private LoRA",
   "diy.title": "Train a Strictly Private Personal Style Pack from Your Own Notes",
-  "diy.desc": "Everyone writes with a distinct vocabulary. Chime ships with a local privacy scrubber (stripping API keys, emails, phone numbers, and private URLs) so you can train an 18L Rank-8 private_pack cartridge from your Markdown notes and mount it solely on your Mac."
+  "diy.desc": "Everyone writes with a distinct vocabulary. Chime ships with a local privacy scrubber (stripping API keys, emails, phone numbers, and private URLs) so you can train a 12L SNLM-anchored Rank-8 private_pack cartridge from your Markdown notes and mount it solely on your Mac."
 };
 
 const I18N_ZH = {};
 
-let activeKey = "shuidiao";
+let activeKey = "eagle";
 let state = { committed: "", preedit: "", candidates: [], ghostIdx: -1, chain: [] };
 let currentLang = "zh";
 
@@ -198,13 +205,23 @@ function renderDemo() {
     document.getElementById("ime-hint").textContent =
       currentLang === "zh" ? "点击候选或按 Space / Tab 上屏" : "Click candidate or press Space / Tab";
   } else if (nextGhost) {
+    const p = PRESETS[activeKey];
+    const tags = currentLang === "zh" ? p.chainTagsZh : p.chainTagsEn;
+    const tagLabel =
+      tags && tags[state.ghostIdx]
+        ? tags[state.ghostIdx]
+        : currentLang === "zh"
+          ? `诗词续写链 (${state.ghostIdx + 1}/${state.chain.length})`
+          : `Poetry Chain (${state.ghostIdx + 1}/${state.chain.length})`;
     const ghostPill = document.createElement("div");
     ghostPill.className = "cand-pill active";
-    ghostPill.innerHTML = `<span class="cand-idx">⇥ Tab</span><span>${nextGhost}</span><span class="cand-tag">诗词续写链 (${state.ghostIdx + 1}/${state.chain.length})</span>`;
+    ghostPill.innerHTML = `<span class="cand-idx">⇥ Tab</span><span>${nextGhost}</span><span class="cand-tag">${tagLabel}</span>`;
     ghostPill.addEventListener("click", () => commitFirstOrNextTab(true));
     candsEl.appendChild(ghostPill);
-    document.getElementById("ime-hint").textContent =
+    const defaultHint =
       currentLang === "zh" ? "继续点按「⇥ Tab」逐句背诵全篇" : "Keep pressing Tab to chain the full poem";
+    document.getElementById("ime-hint").textContent =
+      (currentLang === "zh" ? p.chainHintZh : p.chainHintEn) || defaultHint;
   } else {
     const doneSpan = document.createElement("span");
     doneSpan.style.fontSize = "0.84rem";
@@ -278,4 +295,4 @@ fetch("releases-manifest.json")
   })
   .catch(() => {});
 
-loadPreset("shuidiao");
+loadPreset("eagle");
