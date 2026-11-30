@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Chime 拼音 — macOS Apple Silicon 端侧神经输入法与 LoRA 卡带中心</title>
-  <meta name="description" content="100% 离线、零遥测的 macOS 14+ Apple Silicon 中文拼音输入法。BI-12L SOUP-50 + SNLM 底座（139.6 MB / 逐键 13.1 ms）+ 动态个人实体直注 + 半简拼 + EAGLE-1L 灰字 Tab + 可选 481 MB 14B-BI-16L 盲测 94.55%。" />
+  <title>Chime 拼音 — macOS Apple Silicon 端侧神经拼音与离线语音输入法</title>
+  <meta name="description" content="100% 离线、零遥测的 macOS 14+ Apple Silicon 中文神经拼音与离线双语语音输入法。键盘侧 BI-12L SOUP-50 + SNLM（139.6 MB / 逐键 13.1 ms）单模型盲测 94.06% / Tier-2 94.55%；语音侧 Wave 10 联合编解码 QAT 双语技术词 CER 仅 0.85%，支持 Phonetic RAG 与外挂 MLX LoRA。" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -49,16 +49,16 @@
           </div>
           <div class="metrics-strip">
             <div class="metric">
-              <span class="metric-val">139.6 MB</span>
-              <span class="metric-lbl" data-i18n="m.base">BI-12L SNLM 底座 (-26.6%)</span>
-            </div>
-            <div class="metric">
               <span class="metric-val">94.06% / 94.55%</span>
-              <span class="metric-lbl" data-i18n="m.holdout">单模型 / +481MB T2 盲测</span>
+              <span class="metric-lbl" data-i18n="m.holdout">拼音单模型 / +481MB T2 盲测</span>
             </div>
             <div class="metric">
-              <span class="metric-val">13.1 ms</span>
-              <span class="metric-lbl" data-i18n="m.speedup">逐键增量 p50 (提速 ~30%)</span>
+              <span class="metric-val">0.85% CER</span>
+              <span class="metric-lbl" data-i18n="m.voiceCer">Wave 10 双语技术词有偏置</span>
+            </div>
+            <div class="metric">
+              <span class="metric-val">13.1 ms / 0.011 RTF</span>
+              <span class="metric-lbl" data-i18n="m.speedup">键盘逐键 p50 / 离线语音 RTF</span>
             </div>
             <div class="metric">
               <span class="metric-val">0 Bytes</span>
@@ -106,10 +106,10 @@
     <section class="section" id="architecture">
       <div class="container">
         <div class="section-header">
-          <p class="eyebrow" data-i18n="arch.eyebrow">BI-12L SNLM 稀疏加速 + EAGLE-1L 灰字 Tab + &lt;500 MB 超级 Tier-2</p>
-          <h2 data-i18n="arch.title">更小、快 30%、更准的端侧神经架构与零阻塞交互</h2>
+          <p class="eyebrow" data-i18n="arch.eyebrow">BI-12L SNLM 拼音引擎 · EAGLE-1L 灰字 · &lt;500 MB Tier-2 · Wave 10 离线双语语音</p>
+          <h2 data-i18n="arch.title">端侧键盘拼音与离线双语语音双擎架构</h2>
           <p data-i18n="arch.desc">
-            <code>v0.17.0</code> 通过 Born-Again + <code>Qwen3-14B-Base</code> 在线蒸馏权重融合（<code>SOUP-50</code>）与原生自归一化输出头（<code>SNLM</code>）将主力模型精简至 12 层 <code>139.6 MB</code>；同时在同一次隐状态上挂载 <code>EAGLE-1L</code> 与智能标点头，并用 <code>481 MB</code> 4-bit QAT <code>14B-BI-16L</code> 替代 2 GB 级大模型。
+            键盘侧通过 Born-Again + <code>Qwen3-14B-Base</code> 在线蒸馏权重融合（<code>SOUP-50</code>）与原生自归一化输出头（<code>SNLM</code>）将主力模型精简至 12 层 <code>139.6 MB</code>，共享隐状态挂载 <code>EAGLE-1L</code> 与智能标点头；语音侧以同一套混合精度定律驱动 <code>Qwen3-ASR-0.6B</code> 两阶段同模型听写与润色，并支持应用升级时自动同步新版语音与基础模型。
           </p>
         </div>
 
@@ -118,7 +118,7 @@
             <div class="arch-step">01 · BI-12L SOUP-50 + SNLM (139.6 MB)</div>
             <h3 data-i18n="arch.c1Title">12 层自归一化稀疏输出头，体积 -26.6%、提速 ~30%</h3>
             <p data-i18n="arch.c1Body">
-              Rust Metal 原生 <code>SNLM</code> 快速路径仅从词表嵌入收集当前拼音合法的 <code>M</code> 个候选行，彻底跳过 <code>36,864</code> 全词表矩阵乘与 <code>logsumexp</code>；逐键增量延迟低至 <strong>13.1 ms</strong>，单模型盲测飙升至 <strong>93.76%</strong>（万条盲测 <code>Hit@5 91.25%</code>）。
+              Rust Metal 原生 <code>SNLM</code> 快速路径仅从词表嵌入收集当前拼音合法的 <code>M</code> 个候选行，彻底跳过 <code>36,864</code> 全词表矩阵乘与 <code>logsumexp</code>；逐键增量延迟低至 <strong>13.1 ms</strong>，搭配动态个人实体直注与半简拼，纯单模型盲测达 <strong>94.06%</strong>。
             </p>
           </article>
           <article class="arch-card">
@@ -130,9 +130,16 @@
           </article>
           <article class="arch-card">
             <div class="arch-step">03 · 14B-BI-16L 4-bit QAT (481 MB · &lt;500 MB)</div>
-            <h3 data-i18n="arch.c3Title">1/4.7 体积追平 2.27 GB 4B，5 分钟空闲自动卸载</h3>
+            <h3 data-i18n="arch.c3Title">1/4.7 体积超越 2.27 GB 4B，5 分钟空闲自动卸载</h3>
             <p data-i18n="arch.c3Body">
-              直接由 <code>Qwen3-14B-Base</code> 蒸馏并经 Group-64 4-bit QAT 训练（量化损仅 <code>0.0049 nats</code>），配合黄金配比（<code>margin=2.2, alpha=0.45</code>）仅对 <code>14.8%</code> 纠结句触发，盲测追平 4B 达 <strong>94.36%</strong>（<code>MRR 0.9543</code>，<code>p50 93.4 ms</code>），且 5 分钟无输入自动释放内存。
+              直接由 <code>Qwen3-14B-Base</code> 蒸馏并经 Group-64 4-bit QAT 训练（量化损仅 <code>0.0049 nats</code>），配合黄金配比（<code>margin=2.2, alpha=0.45</code>）仅对 <code>14.5%</code> 纠结句触发，盲测刷新 <strong>94.55%</strong>（<code>MRR 0.9560</code>，<code>p50 93.4 ms</code>），且 5 分钟无输入自动释放内存。
+            </p>
+          </article>
+          <article class="arch-card">
+            <div class="arch-step">04 · Wave 10 Joint QAT + Deliver Protocol v1 (550 MB)</div>
+            <h3 data-i18n="arch.c4Title">同模型两阶段离线双语语音：0.85% 技术词 CER 与可插拔 LoRA</h3>
+            <p data-i18n="arch.c4Body">
+              复用常驻 <code>Qwen3-ASR-0.6B</code> 解码器零额外显存完成 Pass 1 声学听写与 Pass 2 全局润色（<code>[APPEND]/[REWRITE]/[NOOP]</code>），结合联合编解码 QAT、终身个人记忆 Phonetic RAG、中文拆字自动抹除、滞回 VAD Min-Cut、<code>1.93×</code> 投机解码与外挂双路 MLX LoRA，实测加载 <code>64 ms</code>、<code>RTF 0.011</code>。
             </p>
           </article>
         </div>
@@ -142,10 +149,10 @@
     <section class="section section-alt" id="benchmarks">
       <div class="container">
         <div class="section-header">
-          <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（22,328 条真实用例）</p>
-          <h2 data-i18n="bench.title">端到端首项准确率演进（v0.10.0 → v0.18.0）</h2>
+          <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
+          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.21.0 · 键盘拼音 + 离线语音）</h2>
           <p data-i18n="bench.desc">
-            覆盖 5 套官方测试集，包含两套严格盲测集（<code>test_holdout</code> 1,010 条 + <code>test_holdout_10k</code> 10,000 条开放域长短句），全程从未查阅单条样本或用于任何训练。
+            键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>Wave10-Eval-15</code>（Phonetic RAG / 拆字抹除 / 静音回声）。
           </p>
         </div>
 
@@ -153,7 +160,7 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>版本与模型架构</th>
+                <th>键盘拼音 · 版本与模型架构</th>
                 <th class="num">模型体积</th>
                 <th class="num">dev_suite (1,258)</th>
                 <th class="num">盲测 holdout (1,010)</th>
@@ -210,29 +217,86 @@
                 <td class="num">91.9 ms</td>
                 <td class="num">82.07% (Hit@5 91.25%)</td>
               </tr>
-              <tr>
-                <td><code>v0.17.0</code> · + 可选 <code>&lt;500 MB</code> <code>14B-BI-16L</code> Tier-2 (14.8%)</td>
-                <td class="num">139.6 MB (+481 MB)</td>
-                <td class="num">96.26% (MRR 0.976)</td>
-                <td class="num">94.36% (MRR 0.9543)</td>
-                <td class="num">93.4 ms</td>
-                <td class="num">—</td>
-              </tr>
               <tr class="highlight">
-                <td><code>v0.18.0</code> · 动态个人实体 + 半简拼 + 混输纠错（纯单模型）</td>
+                <td><code>v0.18.0–v0.21.0</code> · 动态个人实体 + 半简拼 + 混输纠错 + 跨模态语音记忆（纯单模型）</td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (MRR 0.9707)</td>
                 <td class="num"><strong>94.06%</strong> (MRR 0.9530)</td>
                 <td class="num"><strong>91.9 ms</strong></td>
-                <td class="num">—</td>
+                <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.18.0</code> · + 可选 <code>&lt;500 MB</code> <code>14B-BI-16L</code> Tier-2 (14.5%)</td>
+                <td><code>v0.18.0–v0.21.0</code> · + 可选 <code>&lt;500 MB</code> <code>14B-BI-16L</code> Tier-2 (14.5%)</td>
                 <td class="num"><strong>139.6 MB (+481 MB)</strong></td>
                 <td class="num"><strong>96.10%</strong> (MRR 0.9746)</td>
                 <td class="num"><strong>94.55%</strong> (MRR 0.9560)</td>
                 <td class="num"><strong>93.4 ms</strong></td>
                 <td class="num">—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="bench-table-wrap">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th>离线双语语音 · 版本与 Wave 演进（120K 词表 Qwen3-ASR-0.6B）</th>
+                <th class="num">模型体积</th>
+                <th class="num">FLEURS CER ↓</th>
+                <th class="num">技术词无偏置 CER ↓</th>
+                <th class="num">技术词有偏置 CER / 召回</th>
+                <th class="num">Deliver-75 (Act / FR / Sil)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Base · 原始 <code>Qwen3-ASR-0.6B</code> PTQ (<code>a4e8d4</code>)</td>
+                <td class="num">470 MB</td>
+                <td class="num">5.11%</td>
+                <td class="num">8.61%</td>
+                <td class="num">—</td>
+                <td class="num">— (无 Deliver 协议)</td>
+              </tr>
+              <tr>
+                <td><code>v0.19.0</code> · Wave 6 Anti-Echo QAT (<code>a4e8d4</code>)</td>
+                <td class="num">470 MB</td>
+                <td class="num">4.81%</td>
+                <td class="num">—</td>
+                <td class="num">4.03% / 85.3%</td>
+                <td class="num">11.89% (74/75 · 1/18 · 0/10)</td>
+              </tr>
+              <tr>
+                <td><code>v0.19.5</code> · Wave 7 <code>Act-4×</code> QAT (<code>a4e8d4</code>)</td>
+                <td class="num">470 MB</td>
+                <td class="num">4.65%</td>
+                <td class="num">—</td>
+                <td class="num">4.50% / 85.3%</td>
+                <td class="num">8.53% (75/75 · 0/18 · 0/10)</td>
+              </tr>
+              <tr>
+                <td><code>v0.20.0</code> · Wave 8 TechAudio QAT (<code>a8e8d4</code>)</td>
+                <td class="num">559 MB</td>
+                <td class="num">4.50%</td>
+                <td class="num">6.51%</td>
+                <td class="num">2.48% / 96.0%</td>
+                <td class="num">7.63% (75/75 · 0/18 · 0/10)</td>
+              </tr>
+              <tr>
+                <td>Wave 9 · 联合编解码 QAT (<code>a4e8d4</code> / <code>a8e8d4</code>，量化差缩小 12×)</td>
+                <td class="num">470 / 559 MB</td>
+                <td class="num">4.79% / 4.86%</td>
+                <td class="num">4.56% / 4.24%</td>
+                <td class="num">1.32% / <strong>100%</strong></td>
+                <td class="num">7.78% (75/75 · 0/18 · 0/10)</td>
+              </tr>
+              <tr class="highlight">
+                <td><code>v0.21.0</code> · <strong>Wave 10 联合编解码 QAT + Modes H–M2</strong> (<code>a8e8d4</code> · RAG 4/4 · 拆字 4/4)</td>
+                <td class="num"><strong>550 MB (.zip)</strong></td>
+                <td class="num"><strong>4.81%</strong></td>
+                <td class="num"><strong>3.33%</strong> (68.0%)</td>
+                <td class="num"><strong>0.85% / 98.7%</strong></td>
+                <td class="num"><strong>8.48%</strong> (74/75 · <strong>0/18</strong> · <strong>0/10</strong>)</td>
               </tr>
             </tbody>
           </table>
