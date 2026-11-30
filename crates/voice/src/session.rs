@@ -8,7 +8,11 @@
 use std::{
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -39,6 +43,7 @@ pub enum VoiceState {
 
 /// UI-facing snapshot serialized across FFI to Swift.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VoiceSnapshot {
     /// Current lifecycle phase.
     pub state: VoiceState,
@@ -56,6 +61,15 @@ pub struct VoiceSnapshot {
     pub limit_reached: bool,
     /// Finalized rolling segments ready for immediate permanent commit (drained once per poll).
     pub commit_chunks: Vec<String>,
+    /// True when the model indicates `text` replaces the immediately preceding voice utterance in
+    /// place (including pure-voice deletion when `text` is empty).
+    pub replace_prev: bool,
+    /// True when the model indicates the utterance was aborted (`[NOOP]`): insert nothing and
+    /// leave the preceding committed text intact.
+    pub noop: bool,
+    /// True when the active voice model natively supports `mode: written` or `mode: deliver`
+    /// prosodic rewriting (so host-side heuristic filler rules are bypassed).
+    pub native_written: bool,
 }
 
 impl Default for VoiceSnapshot {
@@ -69,6 +83,9 @@ impl Default for VoiceSnapshot {
             error: None,
             limit_reached: false,
             commit_chunks: Vec::new(),
+            replace_prev: false,
+            noop: false,
+            native_written: false,
         }
     }
 }
@@ -82,6 +99,8 @@ pub struct StartSessionRequest {
     pub model_dir: PathBuf,
     /// Optional read-only context / personal entity bias prompt.
     pub system_prompt: String,
+    /// Optional immediately preceding voice commit eligible for pure-voice `[REPLACE]` repair.
+    pub prev_commit: String,
     /// Enable streaming live preview while speaking.
     pub live_preview: bool,
     /// Maximum utterance duration in seconds.
@@ -198,6 +217,9 @@ impl VoiceCoordinator {
                 error: None,
                 limit_reached: false,
                 commit_chunks: Vec::new(),
+                replace_prev: false,
+                noop: false,
+                native_written: false,
             };
             g.session_id
         };
@@ -318,11 +340,11 @@ impl Drop for VoiceCoordinator {
 struct LiveWorker {
     child: Child,
     stdin: ChildStdin,
-    replies: mpsc::Receiver<Result<Option<WorkerMsg>, VoiceError>>,
+    dead: Arc<AtomicBool>,
 }
 
 impl LiveWorker {
-    fn spawn(executable: &PathBuf) -> Result<Self, VoiceError> {
+    fn spawn(executable: &PathBuf, shared: Arc<Mutex<SharedState>>) -> Result<Self, VoiceError> {
         let mut child = Command::new(executable)
             .arg("--voice-worker")
             .stdin(Stdio::piped())
@@ -338,28 +360,38 @@ impl LiveWorker {
             .take()
             .ok_or_else(|| VoiceError::Protocol("missing worker stdout".into()))?;
 
-        let (tx, rx) = mpsc::channel();
+        let dead = Arc::new(AtomicBool::new(false));
+        let dead_flag = Arc::clone(&dead);
+        // Apply worker replies directly into `SharedState` as soon as the JSON frame arrives on
+        // stdout (0 ms latency instead of waiting on `supervisor_loop`'s 25 ms `recv_timeout`).
         let _ = thread::Builder::new()
             .name("chime-voice-stdout".into())
             .spawn(move || {
                 loop {
-                    let msg = read_worker_msg(&mut stdout);
-                    let stop = matches!(&msg, Ok(None) | Err(_));
-                    if tx.send(msg).is_err() || stop {
+                    if let Ok(Some(msg)) = read_worker_msg(&mut stdout) {
+                        apply_worker_msg(msg, &shared);
+                    } else {
+                        dead_flag.store(true, Ordering::Release);
+                        let mut g = lock(&shared);
+                        if matches!(
+                            g.snapshot.state,
+                            VoiceState::Recording | VoiceState::Finishing
+                        ) {
+                            g.snapshot.error = Some("语音推理进程已退出，请重试".into());
+                            g.snapshot.state = VoiceState::Done;
+                            g.snapshot.busy = false;
+                            g.snapshot.level = 0.0;
+                        }
                         break;
                     }
                 }
             });
 
-        Ok(Self {
-            child,
-            stdin,
-            replies: rx,
-        })
+        Ok(Self { child, stdin, dead })
     }
 
     fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        !self.dead.load(Ordering::Acquire) && matches!(self.child.try_wait(), Ok(None))
     }
 
     fn shutdown(mut self) {
@@ -376,88 +408,81 @@ impl LiveWorker {
     }
 }
 
-fn drain_worker_replies(worker: &mut Option<LiveWorker>, shared: &Mutex<SharedState>) {
-    let mut worker_dead = false;
-    if let Some(w) = worker.as_mut() {
-        while let Ok(item) = w.replies.try_recv() {
-            match item {
-                Ok(Some(WorkerMsg::Ready)) => {
-                    let mut g = lock(shared);
-                    if g.snapshot.state == VoiceState::Recording {
-                        g.snapshot.busy = false;
-                    }
-                }
-                Ok(Some(WorkerMsg::Partial { text })) => {
-                    let mut g = lock(shared);
-                    if g.snapshot.state == VoiceState::Recording {
-                        g.snapshot.text = text;
-                    }
-                }
-                Ok(Some(WorkerMsg::CommitSegment { text })) => {
-                    let mut g = lock(shared);
-                    if matches!(
-                        g.snapshot.state,
-                        VoiceState::Recording | VoiceState::Finishing
-                    ) {
-                        if !text.is_empty() {
-                            g.snapshot.commit_chunks.push(text);
-                        }
-                        g.snapshot.text.clear();
-                    }
-                }
-                Ok(Some(WorkerMsg::Final { text })) => {
-                    let mut g = lock(shared);
-                    if matches!(
-                        g.snapshot.state,
-                        VoiceState::Recording | VoiceState::Finishing
-                    ) {
-                        g.snapshot.text = text;
-                        g.snapshot.state = VoiceState::Done;
-                        g.snapshot.busy = false;
-                        g.snapshot.level = 0.0;
-                    }
-                }
-                Ok(Some(WorkerMsg::Error { message })) => {
-                    let mut g = lock(shared);
-                    if matches!(
-                        g.snapshot.state,
-                        VoiceState::Recording | VoiceState::Finishing
-                    ) {
-                        g.snapshot.error = Some(message);
-                        g.snapshot.state = VoiceState::Done;
-                        g.snapshot.busy = false;
-                        g.snapshot.level = 0.0;
-                    }
-                }
-                Ok(None) | Err(_) => {
-                    worker_dead = true;
-                    let mut g = lock(shared);
-                    if matches!(
-                        g.snapshot.state,
-                        VoiceState::Recording | VoiceState::Finishing
-                    ) {
-                        g.snapshot.error = Some("语音推理进程已退出，请重试".into());
-                        g.snapshot.state = VoiceState::Done;
-                        g.snapshot.busy = false;
-                        g.snapshot.level = 0.0;
-                    }
-                    break;
-                }
+fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
+    match msg {
+        WorkerMsg::Ready { native_written } => {
+            let mut g = lock(shared);
+            if g.snapshot.state == VoiceState::Recording {
+                g.snapshot.busy = false;
+                g.snapshot.native_written = native_written;
             }
         }
-    }
-    if worker_dead && let Some(w) = worker.take() {
-        w.shutdown();
+        WorkerMsg::Partial { text, replace_prev } => {
+            let mut g = lock(shared);
+            if g.snapshot.state == VoiceState::Recording {
+                g.snapshot.text = text;
+                g.snapshot.replace_prev = replace_prev;
+            }
+        }
+        WorkerMsg::CommitSegment { text } => {
+            let mut g = lock(shared);
+            if matches!(
+                g.snapshot.state,
+                VoiceState::Recording | VoiceState::Finishing
+            ) {
+                if !text.is_empty() {
+                    g.snapshot.commit_chunks.push(text);
+                }
+                g.snapshot.text.clear();
+                g.snapshot.replace_prev = false;
+            }
+        }
+        WorkerMsg::Final {
+            text,
+            replace_prev,
+            noop,
+        } => {
+            let mut g = lock(shared);
+            if matches!(
+                g.snapshot.state,
+                VoiceState::Recording | VoiceState::Finishing
+            ) {
+                g.snapshot.text = text;
+                g.snapshot.replace_prev = replace_prev;
+                g.snapshot.noop = noop;
+                g.snapshot.state = VoiceState::Done;
+                g.snapshot.busy = false;
+                g.snapshot.level = 0.0;
+            }
+        }
+        WorkerMsg::Error { message } => {
+            let mut g = lock(shared);
+            if matches!(
+                g.snapshot.state,
+                VoiceState::Recording | VoiceState::Finishing
+            ) {
+                g.snapshot.error = Some(message);
+                g.snapshot.state = VoiceState::Done;
+                g.snapshot.busy = false;
+                g.snapshot.level = 0.0;
+            }
+        }
     }
 }
 
 #[allow(clippy::too_many_lines)]
-fn supervisor_loop(rx: &mpsc::Receiver<OutboundCmd>, shared: &Mutex<SharedState>) {
+fn supervisor_loop(rx: &mpsc::Receiver<OutboundCmd>, shared: &Arc<Mutex<SharedState>>) {
     let mut worker: Option<LiveWorker> = None;
     let mut active_sid: u64 = 0;
 
     loop {
-        drain_worker_replies(&mut worker, shared);
+        if worker
+            .as_ref()
+            .is_some_and(|w| w.dead.load(Ordering::Acquire))
+            && let Some(dead) = worker.take()
+        {
+            dead.shutdown();
+        }
 
         let cmd = match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(c) => c,
@@ -519,7 +544,7 @@ fn supervisor_loop(rx: &mpsc::Receiver<OutboundCmd>, shared: &Mutex<SharedState>
                     if let Some(old) = worker.take() {
                         old.shutdown();
                     }
-                    match LiveWorker::spawn(&req.executable_path) {
+                    match LiveWorker::spawn(&req.executable_path, Arc::clone(shared)) {
                         Ok(w) => worker = Some(w),
                         Err(e) => {
                             let mut g = lock(shared);
@@ -539,6 +564,7 @@ fn supervisor_loop(rx: &mpsc::Receiver<OutboundCmd>, shared: &Mutex<SharedState>
                         live_preview: req.live_preview,
                         max_record_secs: req.max_record_secs,
                         output_style: req.output_style,
+                        prev_commit: req.prev_commit,
                     };
                     if let Err(e) = write_json_frame(&mut w.stdin, &init_msg) {
                         let mut g = lock(shared);

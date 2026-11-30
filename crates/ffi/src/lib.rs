@@ -467,29 +467,38 @@ pub unsafe extern "C" fn chime_get_status_json(engine: *mut ChimeEngineHandle) -
     encode_json(&eng.inner.status())
 }
 
-/// Builds a read-only context & personal-entity biasing prompt for offline `Qwen3-ASR-0.6B`.
+/// Builds a read-only context & personal-entity biasing prompt for offline `Qwen3-ASR-0.6B`,
+/// incorporating high-surprisal entities from both `user_store` and optional `surrounding_text`.
 ///
 /// # Safety
 ///
-/// `engine` must be valid. Returned string must be freed via [`chime_string_free`].
+/// `engine` must be valid; `surrounding_text` may be null or a valid NUL-terminated UTF-8 string.
+/// Returned string must be freed via [`chime_string_free`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_bias_prompt(
     engine: *mut ChimeEngineHandle,
     session_id: u64,
+    surrounding_text: *const c_char,
 ) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
+    let surrounding = if surrounding_text.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        // SAFETY: Caller guarantees valid NUL-terminated C string when non-null.
+        unsafe { CStr::from_ptr(surrounding_text) }.to_string_lossy()
+    };
     // SAFETY: `engine` is valid and non-null.
     let eng = unsafe { &*engine };
-    let prompt = eng
-        .inner
-        .voice_bias_prompt(session_id, current_epoch_secs());
+    let prompt =
+        eng.inner
+            .voice_bias_prompt_with_context(session_id, &surrounding, current_epoch_secs());
     CString::new(prompt.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
-/// Applies optional `BI-12L` perplexity-gated written-style filler pruning to a finalized voice
-/// transcript when `voice.output_style == "written_polish"`.
+/// Applies user custom fillers and optional `BI-12L` contextual polishing to a finalized voice
+/// transcript. When `native_written` is true, legacy hardcoded filler-pruning rules are bypassed.
 ///
 /// # Safety
 ///
@@ -500,6 +509,7 @@ pub unsafe extern "C" fn chime_voice_polish_transcript(
     engine: *mut ChimeEngineHandle,
     session_id: u64,
     transcript: *const c_char,
+    native_written: bool,
 ) -> *mut c_char {
     if engine.is_null() || transcript.is_null() {
         return std::ptr::null_mut();
@@ -508,8 +518,59 @@ pub unsafe extern "C" fn chime_voice_polish_transcript(
     let text = unsafe { CStr::from_ptr(transcript) }.to_string_lossy();
     // SAFETY: `engine` is valid and exclusively accessed on main thread.
     let eng = unsafe { &mut *engine };
-    let polished = eng.inner.polish_voice_transcript(session_id, &text);
+    let polished = eng
+        .inner
+        .polish_voice_transcript_ex(session_id, &text, native_written);
     CString::new(polished.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Records a finalized voice commit into the session's rolling context and short-window keyboard
+/// correction tracker.
+///
+/// # Safety
+///
+/// `engine` must be valid; `committed` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_record_commit(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    committed: *const c_char,
+) {
+    if engine.is_null() || committed.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees valid NUL-terminated C string.
+    let text = unsafe { CStr::from_ptr(committed) }.to_string_lossy();
+    // SAFETY: `engine` is valid and exclusively accessed on main thread.
+    let eng = unsafe { &mut *engine };
+    eng.inner
+        .record_voice_commit(session_id, &text, current_epoch_secs());
+}
+
+/// Records an explicit voice repair (`[REPLACE]` or Selection-as-Replace), diff-extracting the
+/// corrected entity directly into personal context-biasing memory.
+///
+/// # Safety
+///
+/// `engine` must be valid; `old_text` and `new_text` must be valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_record_correction(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    old_text: *const c_char,
+    new_text: *const c_char,
+) {
+    if engine.is_null() || old_text.is_null() || new_text.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees valid NUL-terminated C strings.
+    let old_s = unsafe { CStr::from_ptr(old_text) }.to_string_lossy();
+    let new_s = unsafe { CStr::from_ptr(new_text) }.to_string_lossy();
+    // SAFETY: `engine` is valid and exclusively accessed on main thread.
+    let eng = unsafe { &mut *engine };
+    let _ = eng
+        .inner
+        .record_voice_correction(session_id, &old_s, &new_s, current_epoch_secs());
 }
 
 /// Frees a C string returned by any `chime_*` FFI function.

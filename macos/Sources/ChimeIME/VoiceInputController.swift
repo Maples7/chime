@@ -77,6 +77,9 @@ struct VoiceSnapshotDTO: Decodable {
     let error: String?
     let limit_reached: Bool
     let commit_chunks: [String]?
+    let replace_prev: Bool?
+    let noop: Bool?
+    let native_written: Bool?
 }
 
 /// Extracts mono `f32` PCM from any hardware audio format (1..N channels, float32/int16/int32,
@@ -291,29 +294,73 @@ private enum VoiceCaptureError: LocalizedError {
 
 /// Owns a fresh `AVAudioEngine` per recording so AirPods / USB mic switches are picked up cleanly,
 /// with Objective-C `@try/@catch` guards so hardware audio faults never crash the IME daemon.
-@MainActor
-private final class VoiceAudioCapture {
+///
+/// All CoreAudio HAL spin-up (`AVAudioEngine.prepare()` / `start()` / `stop()`) runs on a
+/// dedicated `.userInteractive` serial queue so pressing `Fn` never stalls `@MainActor` for
+/// 300-650 ms before the HUD appears.
+private final class VoiceAudioCapture: @unchecked Sendable {
+    private let audioQueue = DispatchQueue(label: "app.tyrchen.chime.voice.audio", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private var generation: UInt64 = 0
     private var engine: AVAudioEngine?
     private var activeSink: VoicePCMSink?
 
-    /// Starts microphone capture immediately on hotkey-down into an in-memory pre-roll buffer so
-    /// CoreAudio spin-up overlaps with the hold threshold and the first syllable is never clipped.
-    func startPreRoll() throws {
-        try startEngine(handle: nil)
+    /// Starts microphone capture asynchronously on hotkey-down into an in-memory pre-roll buffer so
+    /// CoreAudio spin-up overlaps with the hold threshold with zero `@MainActor` stall.
+    func startPreRoll() {
+        let gen = nextGeneration()
+        audioQueue.async { [self] in
+            guard currentGeneration() == gen else { return }
+            try? startEngineOnQueue(handle: nil, gen: gen)
+        }
     }
 
     /// Promotes an active pre-roll capture seamlessly into live streaming (flushing buffered audio),
-    /// or starts a fresh capture when pre-roll was not active.
-    func promoteOrStart(handle: OpaquePointer) throws {
-        if engine != nil, let sink = activeSink {
-            sink.promote(to: handle)
-            return
+    /// or starts a fresh capture on `audioQueue` without blocking `@MainActor`.
+    func promoteOrStart(
+        handle: OpaquePointer,
+        onError: @escaping @Sendable (String) -> Void
+    ) {
+        let gen = currentGeneration()
+        let rawAddr = UInt(bitPattern: handle)
+        audioQueue.async { [self] in
+            guard currentGeneration() == gen else { return }
+            guard let ptr = OpaquePointer(bitPattern: rawAddr) else { return }
+            if engine != nil, let sink = activeSink {
+                sink.promote(to: ptr)
+                return
+            }
+            do {
+                try startEngineOnQueue(handle: ptr, gen: gen)
+            } catch {
+                onError(error.localizedDescription)
+            }
         }
-        try startEngine(handle: handle)
     }
 
-    private func startEngine(handle: OpaquePointer?) throws {
-        stop()
+    func stop() {
+        _ = nextGeneration()
+        audioQueue.async { [self] in
+            stopOnQueue()
+        }
+    }
+
+    private func nextGeneration() -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        generation &+= 1
+        return generation
+    }
+
+    private func currentGeneration() -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return generation
+    }
+
+    private func startEngineOnQueue(handle: OpaquePointer?, gen: UInt64) throws {
+        stopOnQueue()
+        guard currentGeneration() == gen else { return }
         guard AVCaptureDevice.default(for: .audio) != nil else {
             throw VoiceCaptureError.noInputDevice
         }
@@ -353,11 +400,19 @@ private final class VoiceAudioCapture {
         if let startError {
             throw startError
         }
+        if currentGeneration() != gen {
+            sink.invalidate()
+            _ = chime_objc_try({
+                engine.stop()
+                engine.inputNode.removeTap(onBus: 0)
+            }, nil)
+            return
+        }
         self.engine = engine
         self.activeSink = sink
     }
 
-    func stop() {
+    private func stopOnQueue() {
         activeSink?.invalidate()
         activeSink = nil
         guard let engine else { return }
@@ -390,7 +445,7 @@ public final class ChimeVoiceController {
         case finishing
     }
 
-    private static let fnHoldThreshold: Duration = .milliseconds(120)
+    private static let fnHoldThreshold: Duration = .milliseconds(80)
     private static let modifierHoldThreshold: Duration = .milliseconds(160)
     private static let escKeyCode: UInt16 = 0x35
 
@@ -403,11 +458,29 @@ public final class ChimeVoiceController {
     /// Prevents re-arming during the same physical key hold after a chord, cancel, or completed utterance.
     private var holdDisarmed = false
     private var activeSpec: VoiceHotkeySpec?
+    /// Captures a rapid back-to-back hotkey press that arrives while the prior utterance is still
+    /// in `.finishing`, so the user never has to release and press `Fn` a second time.
+    private var pendingReArmSpec: VoiceHotkeySpec?
+    private var finishStartedAt: CFAbsoluteTime?
     private var armTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private struct RecentVoiceCommit {
+        let controllerKey: ObjectIdentifier
+        let text: String
+        let utf16Length: Int
+        let endLocation: Int
+        let committedAt: Date
+    }
+
+    private var armedTarget: (key: ObjectIdentifier, client: IMKTextInput, caret: NSRect)?
     private var target: (key: ObjectIdentifier, client: IMKTextInput)?
     private var hasMarkedText = false
     private var lastText = ""
+    private var lastReplacePrev = false
+    private var activeNativeWritten = false
+    private var activeSelectedText: String?
+    private var activePrevCommit: RecentVoiceCommit?
+    private var lastVoiceCommit: RecentVoiceCommit?
     /// Rolling finalized segments already committed during the current long dictation session.
     private var sessionCommittedText = ""
     /// RAM-only copy of the most recent completed dictation transcript (never persisted to disk)
@@ -482,7 +555,11 @@ public final class ChimeVoiceController {
                 finishRecording()
             }
         case .finishing:
-            break
+            if down && !otherHeld {
+                pendingReArmSpec = spec
+            } else {
+                pendingReArmSpec = nil
+            }
         }
         hotkeyDown = down
     }
@@ -554,7 +631,7 @@ public final class ChimeVoiceController {
             return
         }
         let check = ChimeEngineBridge.shared.editableVoiceClient()
-        guard check.target != nil else {
+        guard let active = check.target else {
             voiceLog.notice("arm skipped: non-editable target (\(check.blockReason ?? "unknown", privacy: .public))")
             return
         }
@@ -562,16 +639,18 @@ public final class ChimeVoiceController {
             voiceLog.notice("arm blocked: secure event input active")
             return
         }
+        armedTarget = (active.key, active.client, active.caret)
         phase = .arming
         voiceLog.notice("arming hold-to-talk for \(spec.label, privacy: .public)")
 
-        // Pre-roll microphone capture at t=0 ms (when already authorized & model installed) so
-        // CoreAudio spin-up overlaps with the hold threshold and the first spoken syllable is
-        // never clipped.
+        // Pre-roll microphone capture asynchronously at t=0 ms so CoreAudio HAL spin-up overlaps
+        // with the 80 ms hold threshold with zero `@MainActor` blocking!
         if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
-            VoiceModelManager.shared.refresh()
+            if !VoiceModelManager.shared.installed {
+                VoiceModelManager.shared.refresh()
+            }
             if VoiceModelManager.shared.installed {
-                try? capture.startPreRoll()
+                capture.startPreRoll()
             }
         }
 
@@ -606,6 +685,7 @@ public final class ChimeVoiceController {
     private func cancelArming() {
         armTask?.cancel()
         armTask = nil
+        armedTarget = nil
         if phase == .arming {
             capture.stop()
             phase = .idle
@@ -613,13 +693,24 @@ public final class ChimeVoiceController {
     }
 
     private func startRecording(_ spec: VoiceHotkeySpec) {
-        let check = ChimeEngineBridge.shared.editableVoiceClient()
+        let active: (key: ObjectIdentifier, client: IMKTextInput, caret: NSRect)
+        if let cached = armedTarget {
+            active = cached
+            armedTarget = nil
+        } else {
+            let check = ChimeEngineBridge.shared.editableVoiceClient()
+            guard let fresh = check.target else {
+                voiceLog.notice("startRecording skipped: \(check.blockReason ?? "guard_failed", privacy: .public)")
+                capture.stop()
+                phase = .idle
+                return
+            }
+            active = (fresh.key, fresh.client, fresh.caret)
+        }
         guard !IsSecureEventInputEnabled(),
               ChimeEngineBridge.shared.currentConfig.voice.enabled,
-              let handle,
-              let active = check.target
+              let handle
         else {
-            voiceLog.notice("startRecording skipped: \(check.blockReason ?? "guard_failed", privacy: .public)")
             capture.stop()
             phase = .idle
             return
@@ -627,7 +718,9 @@ public final class ChimeVoiceController {
         holdDisarmed = true
 
         let caret = active.caret
-        VoiceModelManager.shared.refresh()
+        if !VoiceModelManager.shared.installed {
+            VoiceModelManager.shared.refresh()
+        }
         guard VoiceModelManager.shared.installed else {
             capture.stop()
             phase = .idle
@@ -670,23 +763,56 @@ public final class ChimeVoiceController {
         }
         let config = ChimeEngineBridge.shared.currentConfig.voice
         let modelDir = VoiceModelManager.shared.pack.packDirectory.path
+
+        // Single-shot pre-speech context inspection at hotkey down (zero per-keystroke cost):
+        // 1. Read up to ~200 UTF-16 chars around the caret for pre-speech document context immunity.
+        // 2. Capture active selection for Selection-as-Replace closed-loop learning.
+        // 3. Verify whether the immediately preceding voice commit (<= 25s) is still intact right
+        //    before the caret to enable pure-voice `[REPLACE]` in-place repair.
+        let selRange = active.client.selectedRange()
+        let surroundingText = Self.readSurroundingContext(client: active.client, selection: selRange)
+        let selectedText: String? = if selRange.location != NSNotFound && selRange.length > 0 && selRange.length <= 80 {
+            active.client.attributedSubstring(from: selRange)?.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            nil
+        }
+        let eligiblePrev: RecentVoiceCommit? = if selectedText?.isEmpty != false,
+            let recent = lastVoiceCommit,
+            recent.controllerKey == active.key,
+            Date().timeIntervalSince(recent.committedAt) <= 25.0,
+            recent.utf16Length > 0,
+            recent.utf16Length <= 160,
+            Self.verifyPreviousCommitIntact(client: active.client, selection: selRange, recent: recent)
+        {
+            recent
+        } else {
+            nil
+        }
+        let prevCommitStr = eligiblePrev?.text ?? ""
+
         let biasPrompt = config.context_biasing
-            ? ChimeEngineBridge.shared.voiceBiasPrompt(controllerKey: active.key)
+            ? ChimeEngineBridge.shared.voiceBiasPrompt(
+                controllerKey: active.key,
+                surroundingText: surroundingText
+            )
             : ""
 
         let errPtr: UnsafeMutablePointer<CChar>? = exePath.withCString { exeC in
             modelDir.withCString { dirC in
                 biasPrompt.withCString { promptC in
-                    config.output_style.withCString { styleC in
-                        chime_voice_start(
-                            handle,
-                            exeC,
-                            dirC,
-                            promptC,
-                            config.live_preview,
-                            config.max_record_secs,
-                            styleC
-                        )
+                    prevCommitStr.withCString { prevC in
+                        config.output_style.withCString { styleC in
+                            chime_voice_start(
+                                handle,
+                                exeC,
+                                dirC,
+                                promptC,
+                                prevC,
+                                config.live_preview,
+                                config.max_record_secs,
+                                styleC
+                            )
+                        }
                     }
                 }
             }
@@ -705,34 +831,77 @@ public final class ChimeVoiceController {
         CandidatePanel.shared.hide()
         StatusToastPanel.shared.hide()
 
-        do {
-            try capture.promoteOrStart(handle: handle)
-        } catch {
-            chime_voice_cancel(handle)
-            voiceLog.error("AVAudioEngine start failed: \(error.localizedDescription, privacy: .public)")
-            capture.stop()
-            phase = .idle
-            VoiceInputPanel.shared.flash(
-                message: "无法打开麦克风：\(error.localizedDescription)",
-                anchor: caret,
-                isError: true
-            )
-            return
-        }
-
         target = (active.key, active.client)
         activeSpec = spec
+        activeSelectedText = (selectedText?.isEmpty == false) ? selectedText : nil
+        activePrevCommit = eligiblePrev
+        activeNativeWritten = false
         hasMarkedText = false
         lastText = ""
+        lastReplacePrev = false
         sessionCommittedText = ""
         phase = .recording
         voiceLog.info("voice dictation recording started")
+        // Present the HUD immediately at ~80 ms while CoreAudio promotes on `audioQueue`.
         VoiceInputPanel.shared.present(anchor: caret, hotkeyLabel: spec.label)
         startPolling()
+
+        capture.promoteOrStart(handle: handle) { [weak self] errMsg in
+            Task { @MainActor in
+                guard let self, self.phase == .recording else { return }
+                voiceLog.error("AVAudioEngine start failed: \(errMsg, privacy: .public)")
+                if let h = self.handle {
+                    chime_voice_cancel(h)
+                }
+                self.endSession(commit: nil, replacePrev: false, noop: false, error: "无法打开麦克风：\(errMsg)", limitReached: false)
+            }
+        }
+    }
+
+    private static func readSurroundingContext(client: IMKTextInput, selection: NSRange) -> String {
+        guard selection.location != NSNotFound else { return "" }
+        let leftStart = max(0, selection.location - 200)
+        let leftLen = selection.location - leftStart
+        var combined = ""
+        if leftLen > 0,
+           let left = client.attributedSubstring(from: NSRange(location: leftStart, length: leftLen))?.string
+        {
+            combined.append(left)
+        }
+        let rightStart = selection.location + selection.length
+        if let right = client.attributedSubstring(from: NSRange(location: rightStart, length: 60))?.string {
+            if !combined.isEmpty && !right.isEmpty {
+                combined.append(" ")
+            }
+            combined.append(right)
+        }
+        return combined
+    }
+
+    private static func verifyPreviousCommitIntact(
+        client: IMKTextInput,
+        selection: NSRange,
+        recent: RecentVoiceCommit
+    ) -> Bool {
+        guard selection.location != NSNotFound,
+              selection.length == 0,
+              selection.location >= recent.utf16Length
+        else {
+            return false
+        }
+        if recent.endLocation != NSNotFound && selection.location != recent.endLocation {
+            return false
+        }
+        let checkRange = NSRange(location: selection.location - recent.utf16Length, length: recent.utf16Length)
+        guard let preceding = client.attributedSubstring(from: checkRange)?.string else {
+            return false
+        }
+        return preceding == recent.text
     }
 
     private func finishRecording() {
         guard phase == .recording else { return }
+        finishStartedAt = CFAbsoluteTimeGetCurrent()
         capture.stop()
         if let handle {
             chime_voice_stop(handle)
@@ -802,7 +971,11 @@ public final class ChimeVoiceController {
         let voiceCfg = ChimeEngineBridge.shared.currentConfig.voice
         for rawChunk in chunks where !rawChunk.isEmpty {
             let polished: String = if voiceCfg.output_style != "raw" {
-                ChimeEngineBridge.shared.polishVoiceTranscript(controllerKey: target.key, transcript: rawChunk)
+                ChimeEngineBridge.shared.polishVoiceTranscript(
+                    controllerKey: target.key,
+                    transcript: rawChunk,
+                    nativeWritten: activeNativeWritten
+                )
             } else {
                 rawChunk
             }
@@ -815,10 +988,41 @@ public final class ChimeVoiceController {
             sessionCommittedText = joinSegment(sessionCommittedText, polished)
             lastCompletedTranscript = sessionCommittedText
         }
+        activePrevCommit = nil
         lastText = ""
+        lastReplacePrev = false
     }
 
-    private func endSession(commit text: String?, error: String?, limitReached: Bool) {
+    /// Computes the minimal UTF-16 suffix edit `(dropUtf16, insertSuffix)` to transform `oldText`
+    /// into `newText` without touching their shared prefix (zero flicker on untouched earlier
+    /// sentences during multi-sentence `[REWRITE]`).
+    public nonisolated static func minimalSuffixEdit(
+        from oldText: String,
+        to newText: String
+    ) -> (dropUtf16: Int, insertSuffix: String) {
+        let oldU16 = Array(oldText.utf16)
+        let newU16 = Array(newText.utf16)
+        let minLen = min(oldU16.count, newU16.count)
+        var common = 0
+        while common < minLen && oldU16[common] == newU16[common] {
+            common += 1
+        }
+        // Avoid splitting a UTF-16 surrogate pair in half.
+        if common > 0 && common < oldU16.count && (oldU16[common - 1] & 0xFC00) == 0xD800 {
+            common -= 1
+        }
+        let dropUtf16 = oldU16.count - common
+        let insertSuffix = String(decoding: newU16[common...], as: UTF16.self)
+        return (dropUtf16, insertSuffix)
+    }
+
+    private func endSession(
+        commit text: String?,
+        replacePrev: Bool = false,
+        noop: Bool = false,
+        error: String?,
+        limitReached: Bool
+    ) {
         pollTask?.cancel()
         pollTask = nil
         capture.stop()
@@ -828,29 +1032,152 @@ public final class ChimeVoiceController {
         let targetKey = target?.key
         let client = target?.client
         let priorCommitted = sessionCommittedText
+        let prevCommit = activePrevCommit
+        let selectedBefore = activeSelectedText
+        let nativeWritten = activeNativeWritten
+        let pendingSpec = pendingReArmSpec
+        let finishStart = finishStartedAt
+        pendingReArmSpec = nil
+        finishStartedAt = nil
         target = nil
         activeSpec = nil
+        activePrevCommit = nil
+        activeSelectedText = nil
+        activeNativeWritten = false
         phase = .idle
+        if let finishStart {
+            let ms = Int(((CFAbsoluteTimeGetCurrent() - finishStart) * 1000.0).rounded())
+            voiceLog.info("voice dictation finalized in \(ms, privacy: .public) ms")
+        }
+
+        // `[NOOP]`: user explicitly aborted the current draft (`算了没事` / `不用写了`).
+        // Clear any temporary marked preview without inserting anything and keep `lastVoiceCommit`
+        // completely intact!
+        if noop && priorCommitted.isEmpty {
+            if let client, hasMarkedText {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            }
+            hasMarkedText = false
+            lastText = ""
+            lastReplacePrev = false
+            sessionCommittedText = ""
+            VoiceInputPanel.shared.dismiss()
+            if let pendingSpec {
+                resumePendingReArm(pendingSpec)
+            }
+            return
+        }
 
         let rawCommitted = text ?? ""
         let voiceCfg = ChimeEngineBridge.shared.currentConfig.voice
         let committed: String = if !rawCommitted.isEmpty && voiceCfg.output_style != "raw" {
-            ChimeEngineBridge.shared.polishVoiceTranscript(controllerKey: targetKey, transcript: rawCommitted)
+            ChimeEngineBridge.shared.polishVoiceTranscript(
+                controllerKey: targetKey,
+                transcript: rawCommitted,
+                nativeWritten: nativeWritten
+            )
         } else {
             rawCommitted
         }
-        let fullTranscript = joinSegment(priorCommitted, committed)
-        if !fullTranscript.isEmpty {
-            lastCompletedTranscript = fullTranscript
-        }
+
+        let isInPlaceReplace = replacePrev && prevCommit != nil && priorCommitted.isEmpty
+        var deletedPrevious = false
 
         if let client {
-            if !committed.isEmpty {
+            if isInPlaceReplace, let prev = prevCommit {
+                if hasMarkedText {
+                    client.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: NSRange(location: NSNotFound, length: 0)
+                    )
+                    hasMarkedText = false
+                }
+                let curSel = client.selectedRange()
+                if curSel.location != NSNotFound && curSel.location >= prev.utf16Length {
+                    let (dropUtf16, insertSuffix) = Self.minimalSuffixEdit(from: prev.text, to: committed)
+                    if dropUtf16 > 0 || !insertSuffix.isEmpty {
+                        let replaceRange = NSRange(
+                            location: curSel.location - dropUtf16,
+                            length: dropUtf16
+                        )
+                        client.insertText(insertSuffix, replacementRange: replaceRange)
+                    }
+                    ChimeEngineBridge.shared.recordVoiceCorrection(
+                        controllerKey: targetKey,
+                        oldText: prev.text,
+                        newText: committed
+                    )
+                    if committed.isEmpty {
+                        lastVoiceCommit = nil
+                        deletedPrevious = true
+                    } else {
+                        lastCompletedTranscript = committed
+                        let afterSel = client.selectedRange()
+                        if let targetKey {
+                            lastVoiceCommit = RecentVoiceCommit(
+                                controllerKey: targetKey,
+                                text: committed,
+                                utf16Length: committed.utf16.count,
+                                endLocation: afterSel.location,
+                                committedAt: Date()
+                            )
+                        }
+                    }
+                } else if !committed.isEmpty {
+                    // Fallback: caret moved unexpectedly; append safely without deleting.
+                    insertTextSafely(committed, into: client)
+                    ChimeEngineBridge.shared.recordVoiceCommit(controllerKey: targetKey, committed: committed)
+                }
+            } else if !committed.isEmpty {
                 let needsLeadingSpace = !priorCommitted.isEmpty
                     && priorCommitted.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
                     && committed.first.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
                 let toInsert = needsLeadingSpace ? " \(committed)" : committed
                 insertTextSafely(toInsert, into: client)
+
+                if let oldSel = selectedBefore {
+                    ChimeEngineBridge.shared.recordVoiceCorrection(
+                        controllerKey: targetKey,
+                        oldText: oldSel,
+                        newText: committed
+                    )
+                } else {
+                    let full = joinSegment(priorCommitted, committed)
+                    ChimeEngineBridge.shared.recordVoiceCommit(controllerKey: targetKey, committed: full)
+                }
+
+                // Maintain a rolling 1-3 sentence intact buffer (<= 160 UTF-16 chars) so `[REWRITE]`
+                // naturally supports partial rollback ("最后那句不要了" / "从XX开始不要") across
+                // consecutive sentences without flicker!
+                if priorCommitted.isEmpty, let targetKey {
+                    let afterSel = client.selectedRange()
+                    let rollingText: String = if let prev = prevCommit,
+                        selectedBefore == nil,
+                        prev.utf16Length + committed.utf16.count <= 160
+                    {
+                        prev.text + committed
+                    } else {
+                        committed
+                    }
+                    if rollingText.utf16.count <= 160 {
+                        lastVoiceCommit = RecentVoiceCommit(
+                            controllerKey: targetKey,
+                            text: rollingText,
+                            utf16Length: rollingText.utf16.count,
+                            endLocation: afterSel.location,
+                            committedAt: Date()
+                        )
+                    } else {
+                        lastVoiceCommit = nil
+                    }
+                } else {
+                    lastVoiceCommit = nil
+                }
             } else if hasMarkedText {
                 client.setMarkedText(
                     "",
@@ -859,8 +1186,14 @@ public final class ChimeVoiceController {
                 )
             }
         }
+
+        let fullTranscript = isInPlaceReplace ? committed : joinSegment(priorCommitted, committed)
+        if !fullTranscript.isEmpty {
+            lastCompletedTranscript = fullTranscript
+        }
         hasMarkedText = false
         lastText = ""
+        lastReplacePrev = false
         sessionCommittedText = ""
 
         if let error {
@@ -872,10 +1205,25 @@ public final class ChimeVoiceController {
                 anchor: nil,
                 isError: false
             )
-        } else if text != nil && fullTranscript.isEmpty {
+        } else if deletedPrevious {
+            VoiceInputPanel.shared.flash(message: "已撤回上一句", anchor: nil, isError: false)
+        } else if text != nil && fullTranscript.isEmpty && !isInPlaceReplace {
             VoiceInputPanel.shared.flash(message: "未检测到清晰语音", anchor: nil, isError: false)
         } else {
             VoiceInputPanel.shared.dismiss()
+            if let pendingSpec {
+                resumePendingReArm(pendingSpec)
+            }
+        }
+    }
+
+    private func resumePendingReArm(_ spec: VoiceHotkeySpec) {
+        let cgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
+        let held = NSEvent.ModifierFlags(rawValue: cgRaw)
+        let stillDown = spec.isDown(keyCode: 0, flags: held, hardwareRawFlags: cgRaw, previousDown: true)
+        if stillDown && !spec.hasOtherChordModifiers(held) && NSEvent.pressedMouseButtons == 0 {
+            holdDisarmed = false
+            beginArming(spec)
         }
     }
 
@@ -883,7 +1231,8 @@ public final class ChimeVoiceController {
         pollTask?.cancel()
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(33))
+                let intervalMs = self?.phase == .finishing ? 8 : 33
+                try? await Task.sleep(for: .milliseconds(intervalMs))
                 guard let self, !Task.isCancelled else { return }
                 if !self.tick() {
                     return
@@ -921,24 +1270,54 @@ public final class ChimeVoiceController {
             phase = .finishing
         }
 
+        if let nativeW = snap.native_written {
+            activeNativeWritten = nativeW
+        }
+        let isReplace = snap.replace_prev ?? false
+        let isNoop = snap.noop ?? false
+
         switch snap.state {
         case "done":
-            let finalTail = snap.text.isEmpty ? lastText : snap.text
-            endSession(commit: finalTail, error: snap.error, limitReached: snap.limit_reached)
+            let finalTail = (isReplace || isNoop || !snap.text.isEmpty) ? snap.text : lastText
+            endSession(
+                commit: finalTail,
+                replacePrev: isReplace,
+                noop: isNoop,
+                error: snap.error,
+                limitReached: snap.limit_reached
+            )
             return false
         case "cancelled":
-            endSession(commit: nil, error: nil, limitReached: false)
+            endSession(commit: nil, replacePrev: false, noop: false, error: nil, limitReached: false)
             return false
         default:
             break
         }
 
-        if snap.text != lastText {
+        if snap.text != lastText || isReplace != lastReplacePrev {
             lastText = snap.text
-            showInlinePreview(snap.text)
+            lastReplacePrev = isReplace
+            if isReplace {
+                // Never insert replacement text as trailing inline markedText after `prev`;
+                // display a clean in-place revision preview in the floating HUD instead.
+                if hasMarkedText, let client = target?.client {
+                    client.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: NSRange(location: NSNotFound, length: 0)
+                    )
+                    hasMarkedText = false
+                }
+            } else {
+                showInlinePreview(snap.text)
+            }
         }
 
-        let hudText = joinSegment(sessionCommittedText, snap.text)
+        let hudText: String = if isReplace {
+            snap.text.isEmpty ? "修正上一句：（撤回）" : "修正上一句：\(snap.text)"
+        } else {
+            joinSegment(sessionCommittedText, snap.text)
+        }
         VoiceInputPanel.shared.update(
             text: hudText,
             level: snap.level,

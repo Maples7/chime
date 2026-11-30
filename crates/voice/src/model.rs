@@ -98,6 +98,10 @@ pub struct VoiceModelConfig {
     /// conditioning (Wave 2+). Defaults to `false` for legacy packs.
     #[serde(default)]
     pub supports_written_style: bool,
+    /// Whether this voice pack was trained with two-pass `mode: deliver` pure-text global
+    /// written polish & MECE 3-action (`[APPEND]`/`[REWRITE]`/`[NOOP]`) delivery (Wave 5+).
+    #[serde(default)]
+    pub supports_deliver_mode: bool,
     /// Quantization config.
     pub quantization: VoiceQuantConfig,
     /// Stop token IDs (`[151645, 151643]`).
@@ -316,12 +320,12 @@ struct DecoderLayer {
 /// Cross-preview incremental streaming cache for a single active utterance.
 ///
 /// Reuses:
-/// 1. Finalized 8.0-second `AuT` audio encoder windows (`[n_full * 104, 1024]`) so long
-///    dictations never re-encode completed acoustic blocks (auto-invalidated if utterance peak
-///    loudness shifts by more than `0.25` log10 units).
-/// 2. `LocalAgreement-2` stable decoded prefix token IDs so subsequent streaming previews and
-///    final flush prefill agreed tokens in one parallel Metal pass instead of re-decoding them
-///    serially one token at a time.
+/// 1. Finalized 8.0-second `AuT` audio encoder windows (`[n_full * 104, 1024]`) so long dictations
+///    never re-encode completed acoustic blocks (auto-invalidated if utterance peak loudness shifts
+///    by more than `0.25` log10 units).
+/// 2. `LocalAgreement-2` stable decoded prefix token IDs so subsequent streaming previews and final
+///    flush prefill agreed tokens in one parallel Metal pass instead of re-decoding them serially
+///    one token at a time.
 #[derive(Debug, Default)]
 pub struct StreamCache {
     cached_full_windows: usize,
@@ -490,6 +494,13 @@ impl Qwen3AsrEngine {
         self.cfg.supports_written_style
     }
 
+    /// Returns `true` when this voice pack natively supports two-pass `mode: deliver` pure-text
+    /// global delivery (`[APPEND]`/`[REWRITE]`/`[NOOP]`) on the resident 28-layer Qwen3 decoder.
+    #[must_use]
+    pub const fn supports_deliver_mode(&self) -> bool {
+        self.cfg.supports_deliver_mode
+    }
+
     /// Runs a tiny 1-token forward pass to pre-compile Metal GPU pipelines right after loading
     /// while the user is speaking their first syllable, eliminating first-utterance cold jitter.
     pub fn warmup(&self) {
@@ -538,6 +549,36 @@ impl Qwen3AsrEngine {
         let raw = self.tokenizer.decode_raw(&out_ids);
         let (_lang, text) = parse_asr_output(&raw);
         Ok(text)
+    }
+
+    /// Runs Pass 2 (`mode: deliver`) pure text-to-text global delivery directly on the resident
+    /// 28-layer Qwen3 decoder (skipping `audio_tower`, zero extra memory, ~60-80 ms on Apple
+    /// Silicon).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Mlx`] if inference fails.
+    pub fn deliver_text(
+        &self,
+        system_prompt: &str,
+        user_text: &str,
+        max_tokens: usize,
+    ) -> Result<String, VoiceError> {
+        if user_text.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let prompt_ids = self
+            .tokenizer
+            .build_chat_prompt_ids(system_prompt, user_text);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let p_arr = Array::from_slice(&prompt_ids, &[prompt_ids.len() as i32]);
+        let p_emb = self.embed.lookup(&p_arr)?;
+        let cs = p_emb.shape();
+        let x = p_emb
+            .reshape(&[1, cs[0], cs[1]])
+            .map_err(|e| VoiceError::Mlx(format!("deliver prompt reshape failed: {e}")))?;
+        let (out_ids, _hit_loop) = self.decode_greedy_from_embeds(&x, &[], max_tokens)?;
+        Ok(self.tokenizer.decode_raw(&out_ids).trim().to_string())
     }
 
     /// Incremental streaming transcription backed by [`StreamCache`]:
@@ -688,8 +729,9 @@ impl Qwen3AsrEngine {
                     .try_index((.., (start_mel as i32)..))
                     .map_err(|e| VoiceError::Mlx(format!("tail mel slice failed: {e}")))?;
                 let tail_feats = self.encode_audio(&tail_mel)?;
-                let full_feats = concatenate(&[cached_feats, &tail_feats], 0)
-                    .map_err(|e| VoiceError::Mlx(format!("concat cached audio feats failed: {e}")))?;
+                let full_feats = concatenate(&[cached_feats, &tail_feats], 0).map_err(|e| {
+                    VoiceError::Mlx(format!("concat cached audio feats failed: {e}"))
+                })?;
                 if completed_windows > cache.cached_full_windows {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                     let keep_rows = (completed_windows * win_cnn) as i32;
@@ -976,13 +1018,22 @@ impl Qwen3AsrEngine {
         let x = combined
             .reshape(&[1, cs[0], cs[1]])
             .map_err(|e| VoiceError::Mlx(format!("prompt batch reshape failed: {e}")))?;
+        self.decode_greedy_from_embeds(&x, forced_prefix, max_tokens)
+    }
 
+    #[allow(clippy::too_many_lines)]
+    fn decode_greedy_from_embeds(
+        &self,
+        x: &Array,
+        forced_prefix: &[i32],
+        max_tokens: usize,
+    ) -> Result<(Vec<i32>, bool), VoiceError> {
         let n_layers = self.decoder_layers.len();
         let mut caches: Vec<KvCache> = (0..n_layers).map(|_| KvCache::new()).collect();
         let mut offset: i32 = 0;
 
         // Prefill (including any agreed stable prefix tokens) and immediately kick off async eval.
-        let mut cur_tok = self.decoder_step(&x, &mut caches, &mut offset)?;
+        let mut cur_tok = self.decoder_step(x, &mut caches, &mut offset)?;
         async_eval([&cur_tok])
             .map_err(|e| VoiceError::Mlx(format!("prefill async_eval failed: {e}")))?;
 
@@ -1348,7 +1399,10 @@ mod tests {
         assert_eq!(detect_repetition_loop(&[5, 5, 5, 5, 5, 5, 5]), None);
 
         // Single-token 8x run triggers and trims to 1 copy.
-        assert_eq!(detect_repetition_loop(&[1, 2, 5, 5, 5, 5, 5, 5, 5, 5]), Some(3));
+        assert_eq!(
+            detect_repetition_loop(&[1, 2, 5, 5, 5, 5, 5, 5, 5, 5]),
+            Some(3)
+        );
 
         // 4-token cycle (`用户，继续，`) repeated 4x triggers and trims to 1 copy.
         let mut cycle = vec![100, 101];

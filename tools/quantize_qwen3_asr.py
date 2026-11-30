@@ -133,6 +133,7 @@ def convert(
         "format": "chime-qwen3-asr-mlx-v1",
         "source_model": "Qwen/Qwen3-ASR-0.6B",
         "supports_written_style": bool(src_cfg.get("supports_written_style", False)),
+        "supports_deliver_mode": bool(src_cfg.get("supports_deliver_mode", False)),
         "quantization": {
             "mode": "affine",
             "group_size": group_size,

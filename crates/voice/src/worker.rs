@@ -23,14 +23,15 @@ use crate::{
 
 /// Default idle warm-residency timeout (`120` seconds) before the worker exits to reclaim RAM.
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 120;
-/// Minimum interval between incremental streaming preview decodes (`140 ms`, enabled by
-/// `LocalAgreement-2` stable-prefix parallel prefill).
-const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(140);
-/// Minimum newly captured audio (`0.14 s`) before triggering another live preview decode.
-const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 14) / 100;
-/// Minimum captured audio (`0.40 s`) before firing the very first preview so keydown pre-roll
-/// breath/clicks never trigger a silence prompt-echo hallucination.
-const FIRST_PREVIEW_MIN_SAMPLES: usize = (SAMPLE_RATE * 40) / 100;
+/// Minimum interval between incremental streaming preview decodes (`180 ms`, ~5.5 FPS smooth
+/// updates via `LocalAgreement-2` stable-prefix parallel prefill with low GPU contention on
+/// key-up flush).
+const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(180);
+/// Minimum newly captured audio (`0.18 s`) before triggering another live preview decode.
+const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 18) / 100;
+/// Minimum captured audio (`0.28 s`) before firing the very first preview (guarded by
+/// `has_speech_energy` and Wave 5+ `0/10` silence-echo training).
+const FIRST_PREVIEW_MIN_SAMPLES: usize = (SAMPLE_RATE * 28) / 100;
 /// Maximum active audio window (`16 s`) before committing a low-energy prefix chunk.
 const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 16;
 /// Minimum prefix chunk length when rolling a long utterance (`10 s`).
@@ -38,8 +39,95 @@ const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 10;
 /// Maximum split search point (`14 s`).
 const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 14;
 
+/// Exact ASCII prefixes for Chime Deliver Protocol v1 (MECE 3-action algebra) and Wave 4
+/// single-pass `[REPLACE]` backwards compatibility.
+const REPLACE_PREFIX: &str = "[REPLACE]";
+const APPEND_PREFIX: &str = "[APPEND]";
+const REWRITE_PREFIX: &str = "[REWRITE]";
+const NOOP_PREFIX: &str = "[NOOP]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeliverAction<'a> {
+    Append(&'a str),
+    Rewrite(&'a str),
+    Noop,
+}
+
+/// Parses Pass 2 (`mode: deliver`) MECE 3-action output (`[APPEND]`, `[REWRITE]`, `[NOOP]`).
+///
+/// Safety invariant: when `allow_rewrite` is `false` (no `prev:` utterance was provided to the
+/// model), `[REWRITE]` is downgraded to `Append` so the host can never delete unrelated text.
+fn parse_deliver_output(raw: &str, allow_rewrite: bool) -> DeliverAction<'_> {
+    let trimmed = raw.trim();
+    if trimmed == NOOP_PREFIX || trimmed.starts_with(NOOP_PREFIX) {
+        return DeliverAction::Noop;
+    }
+    if let Some(rest) = trimmed.strip_prefix(REWRITE_PREFIX) {
+        let body = rest.trim_start();
+        if allow_rewrite {
+            return DeliverAction::Rewrite(body);
+        }
+        return DeliverAction::Append(body);
+    }
+    if let Some(rest) = trimmed.strip_prefix(APPEND_PREFIX) {
+        return DeliverAction::Append(rest.trim_start());
+    }
+    if let Some(rest) = trimmed.strip_prefix(REPLACE_PREFIX) {
+        let body = rest.trim_start();
+        if allow_rewrite {
+            return DeliverAction::Rewrite(body);
+        }
+        return DeliverAction::Append(body);
+    }
+    DeliverAction::Append(trimmed)
+}
+
+/// Builds the exact Pass 2 (`mode: deliver`) system prompt mirrored token-for-token with
+/// `tools/train_asr_wave5_deliver.py::build_deliver_prompt_text`.
+fn build_deliver_system_prompt(system_prompt: &str, prev_commit: &str) -> String {
+    let mut lines = Vec::with_capacity(3);
+    lines.push("mode: deliver".to_string());
+    // First line of `system_prompt` from `voice_bias_prompt_with_context` carries comma-separated
+    // high-surprisal bias entities (e.g. `基座, Fn, 瘦金体`).
+    if let Some(first_line) = system_prompt.lines().next().map(str::trim)
+        && !first_line.is_empty()
+        && first_line.chars().count() <= 120
+    {
+        lines.push(format!("terms: {first_line}"));
+    }
+    let prev = prev_commit.trim();
+    if !prev.is_empty() {
+        lines.push(format!("prev: {prev}"));
+    }
+    lines.join("\n")
+}
+
+/// Parses a single-pass Wave 4 model transcript for the `[REPLACE]` in-place repair signal.
+///
+/// Safety invariant: when `allow_replace` is `false` (no `prev:` utterance was provided to the
+/// model), any accidental `[REPLACE]` prefix is stripped and `replace_prev` is forced `false` so
+/// the host can never delete unrelated text.
+fn parse_replace_output(raw: &str, allow_replace: bool) -> (bool, &str) {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(REPLACE_PREFIX) {
+        (allow_replace, rest.trim_start())
+    } else {
+        (false, raw)
+    }
+}
+
+/// Returns `true` if `raw` is a partial prefix of `"[REPLACE]"` mid-stream (e.g. `"[REP"`), so
+/// live preview suppresses flashing raw bracket tokens before the full marker arrives.
+fn is_partial_replace_prefix(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    !trimmed.is_empty()
+        && trimmed.len() < REPLACE_PREFIX.len()
+        && REPLACE_PREFIX.starts_with(trimmed)
+}
+
 struct ActiveUtterance {
     system_prompt: String,
+    prev_commit: String,
     live_preview: bool,
     output_style: VoiceOutputStyle,
     max_samples: usize,
@@ -49,12 +137,14 @@ struct ActiveUtterance {
     last_preview_samples: usize,
     last_preview_at: Instant,
     last_emitted: String,
+    last_emitted_replace: bool,
     stream_cache: StreamCache,
 }
 
 impl ActiveUtterance {
     fn new(
         system_prompt: String,
+        prev_commit: &str,
         live_preview: bool,
         output_style: VoiceOutputStyle,
         max_record_secs: u64,
@@ -63,6 +153,7 @@ impl ActiveUtterance {
         let max_samples = usize::try_from(clamped_secs).unwrap_or(600) * SAMPLE_RATE;
         Self {
             system_prompt,
+            prev_commit: prev_commit.trim().to_string(),
             live_preview,
             output_style,
             max_samples,
@@ -74,17 +165,30 @@ impl ActiveUtterance {
                 .checked_sub(STREAM_PREVIEW_INTERVAL)
                 .unwrap_or_else(Instant::now),
             last_emitted: String::new(),
+            last_emitted_replace: false,
             stream_cache: StreamCache::default(),
         }
     }
 
+    fn allows_replace(&self, native_written: bool) -> bool {
+        native_written
+            && self.output_style == VoiceOutputStyle::WrittenPolish
+            && !self.prev_commit.is_empty()
+            && self.committed_prefix.is_empty()
+    }
+
     fn effective_prompt(&self, native_written: bool) -> String {
         if native_written && self.output_style == VoiceOutputStyle::WrittenPolish {
-            if self.system_prompt.trim().is_empty() {
-                "mode: written".to_string()
-            } else {
-                format!("mode: written\n{}", self.system_prompt)
+            let mut lines = Vec::with_capacity(3);
+            lines.push("mode: written".to_string());
+            if !self.prev_commit.is_empty() {
+                lines.push(format!("prev: {}", self.prev_commit));
             }
+            let bias = self.system_prompt.trim();
+            if !bias.is_empty() {
+                lines.push(bias.to_string());
+            }
+            lines.join("\n")
         } else {
             self.system_prompt.clone()
         }
@@ -92,11 +196,10 @@ impl ActiveUtterance {
 
     fn effective_postprocess_style(&self, native_written: bool) -> VoiceOutputStyle {
         if native_written && self.output_style == VoiceOutputStyle::WrittenPolish {
-            // Native Wave 2/3 model already performs holistic spoken->written cleanup from audio
-            // prosody; keep `LightClean` only as a conservative safety net for stray hesitation
-            // interjections (`呃`/`嗯呐`/`啊`) and pause-induced mid-clause periods without
-            // stripping semantic `那个`/`其实`.
-            VoiceOutputStyle::LightClean
+            // Native Wave 3/4 models perform spoken->written rewriting, backtrack resolution,
+            // filler removal, ITN, and pause smoothing end-to-end from acoustics; bypass legacy
+            // hardcoded text heuristics in `postprocess.rs`.
+            VoiceOutputStyle::Raw
         } else {
             self.output_style
         }
@@ -195,6 +298,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 live_preview,
                 max_record_secs,
                 output_style,
+                prev_commit,
             }) => {
                 let dir_path = PathBuf::from(&model_dir);
                 let needs_load =
@@ -217,13 +321,17 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         }
                     }
                 }
+                let native_written = engine
+                    .as_ref()
+                    .is_some_and(|e| e.supports_written_style() || e.supports_deliver_mode());
                 current = Some(ActiveUtterance::new(
                     system_prompt,
+                    &prev_commit,
                     live_preview,
                     output_style,
                     max_record_secs,
                 ));
-                write_json_frame(&mut stdout, &WorkerMsg::Ready)?;
+                write_json_frame(&mut stdout, &WorkerMsg::Ready { native_written })?;
                 if needs_load && let Some(eng) = engine.as_ref() {
                     // Pre-compile Metal shaders immediately after Ready while the user is still
                     // speaking their first ~250 ms syllable.
@@ -263,12 +371,39 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         );
                         let head = &utt.active_pcm[..split];
                         let native_written = eng.supports_written_style();
-                        let eff_prompt = utt.effective_prompt(native_written);
-                        let eff_style = utt.effective_postprocess_style(native_written);
+                        let deliver_mode = eng.supports_deliver_mode();
+                        let eff_prompt = if deliver_mode {
+                            utt.system_prompt.clone()
+                        } else {
+                            utt.effective_prompt(native_written)
+                        };
+                        let eff_style =
+                            utt.effective_postprocess_style(native_written || deliver_mode);
                         if has_speech_energy(head)
-                            && let Ok(seg_text) = eng.transcribe(head, &eff_prompt, 192)
+                            && let Ok(seg_text) = eng.transcribe(head, &eff_prompt, 256)
                         {
-                            let cleaned = clean_transcript_with_style(&seg_text, eff_style);
+                            let cleaned = if deliver_mode
+                                && utt.output_style == VoiceOutputStyle::WrittenPolish
+                            {
+                                let draft = seg_text.trim();
+                                if draft.is_empty() {
+                                    String::new()
+                                } else {
+                                    let deliv_sys =
+                                        build_deliver_system_prompt(&utt.system_prompt, "");
+                                    let deliv_raw = eng
+                                        .deliver_text(&deliv_sys, draft, 256)
+                                        .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
+                                    match parse_deliver_output(&deliv_raw, false) {
+                                        DeliverAction::Append(body)
+                                        | DeliverAction::Rewrite(body) => body.to_owned(),
+                                        DeliverAction::Noop => String::new(),
+                                    }
+                                }
+                            } else {
+                                let (_, seg_body) = parse_replace_output(&seg_text, false);
+                                clean_transcript_with_style(seg_body, eff_style)
+                            };
                             if !cleaned.is_empty() {
                                 write_json_frame(
                                     &mut stdout,
@@ -276,9 +411,13 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                 )?;
                             }
                         }
+                        // A multi-segment long dictation is never an in-place short repair of the
+                        // prior utterance.
+                        utt.prev_commit.clear();
                         utt.active_pcm.drain(..split);
                         utt.last_preview_samples = 0;
                         utt.last_emitted.clear();
+                        utt.last_emitted_replace = false;
                         utt.stream_cache.reset();
                     }
 
@@ -300,8 +439,19 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         let approx_secs = utt.active_pcm.len().div_ceil(SAMPLE_RATE);
                         let preview_budget = (approx_secs * 10 + 12).clamp(24, 160);
                         let native_written = eng.supports_written_style();
-                        let eff_prompt = utt.effective_prompt(native_written);
-                        let eff_style = utt.effective_postprocess_style(native_written);
+                        let deliver_mode = eng.supports_deliver_mode();
+                        // For two-pass `mode: deliver` models (Wave 5+), Pass 1 streaming preview
+                        // receives ONLY compact bias entities (`system_prompt`) — NEVER `prev:`,
+                        // which belongs exclusively to Pass 2 so prior sentences can never leak or
+                        // echo into the live input box!
+                        let eff_prompt = if deliver_mode {
+                            utt.system_prompt.clone()
+                        } else {
+                            utt.effective_prompt(native_written)
+                        };
+                        let eff_style =
+                            utt.effective_postprocess_style(native_written || deliver_mode);
+                        let allow_replace = !deliver_mode && utt.allows_replace(native_written);
                         match eng.transcribe_streaming(
                             &utt.active_pcm,
                             &eff_prompt,
@@ -310,16 +460,28 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             false,
                         ) {
                             Ok(tail) => {
-                                let combined = clean_transcript_with_style(
-                                    &utt.join_with_prefix(&tail),
-                                    eff_style,
-                                );
-                                if combined != utt.last_emitted {
-                                    utt.last_emitted.clone_from(&combined);
-                                    write_json_frame(
-                                        &mut stdout,
-                                        &WorkerMsg::Partial { text: combined },
-                                    )?;
+                                if is_partial_replace_prefix(&tail) {
+                                    // Wait for full `[REPLACE]` token before flashing raw brackets.
+                                } else {
+                                    let (replace_prev, body) =
+                                        parse_replace_output(&tail, allow_replace);
+                                    let combined = clean_transcript_with_style(
+                                        &utt.join_with_prefix(body),
+                                        eff_style,
+                                    );
+                                    if combined != utt.last_emitted
+                                        || replace_prev != utt.last_emitted_replace
+                                    {
+                                        utt.last_emitted.clone_from(&combined);
+                                        utt.last_emitted_replace = replace_prev;
+                                        write_json_frame(
+                                            &mut stdout,
+                                            &WorkerMsg::Partial {
+                                                text: combined,
+                                                replace_prev,
+                                            },
+                                        )?;
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -356,6 +518,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn finish_utterance<W: io::Write>(
     engine: Option<&Qwen3AsrEngine>,
     utt: Option<ActiveUtterance>,
@@ -366,6 +529,8 @@ fn finish_utterance<W: io::Write>(
             stdout,
             &WorkerMsg::Final {
                 text: String::new(),
+                replace_prev: false,
+                noop: false,
             },
         )?;
         return Ok(());
@@ -385,6 +550,8 @@ fn finish_utterance<W: io::Write>(
             stdout,
             &WorkerMsg::Final {
                 text: clean_transcript_with_style(&utt.committed_prefix, utt.output_style),
+                replace_prev: false,
+                noop: false,
             },
         )?;
         return Ok(());
@@ -394,13 +561,78 @@ fn finish_utterance<W: io::Write>(
     let mut final_pcm = utt.active_pcm.clone();
     final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
     let native_written = eng.supports_written_style();
-    let eff_prompt = utt.effective_prompt(native_written);
-    let eff_style = utt.effective_postprocess_style(native_written);
+    let deliver_mode = eng.supports_deliver_mode();
+    let eff_style = utt.effective_postprocess_style(native_written || deliver_mode);
+    let allow_replace = utt.allows_replace(native_written || deliver_mode);
 
-    // For native `mode: written` models, run an unconstrained full-utterance decode on release
-    // (skipping `StreamCache`'s locked mid-sentence preview prefix) so the model can holistically
-    // rewrite thinking backtracks (`三点，不对，四点` -> `四点`) and drop mid-clause pause periods
-    // (`北宋。徽宗` -> `北宋徽宗`). Still completes in ~100-170 ms on Apple Silicon!
+    // Same-model Two-Pass Self-Deliver (Wave 5+, `written_polish` only):
+    //   Pass 1 (Audio -> Draft): pure acoustic transcription with bias terms (maximizes raw WER).
+    //   Pass 2 (Text -> Deliver): resident 28L Qwen3 decoder skips `audio_tower` (~60-80ms, 0 MB
+    //   extra RAM) with full global visibility over `(prev, draft)` to execute MECE 3-action
+    //   `[APPEND]` / `[REWRITE]` / `[NOOP]` + holistic written cleanup.
+    if deliver_mode && utt.output_style == VoiceOutputStyle::WrittenPolish {
+        // Reuse `utt.stream_cache` (cached 8 s AuT windows + `LocalAgreement-2` parallel-prefill
+        // prefix) for Pass 1! Unlike single-pass `mode: written`, Pass 1 is pure acoustic draft
+        // with the exact same `system_prompt` as streaming preview, while Pass 2 (`deliver_text`)
+        // retains full global visibility over `(prev, draft)` for backtracking and rewriting.
+        let pass1_res = eng.transcribe_streaming(
+            &final_pcm,
+            &utt.system_prompt,
+            384,
+            &mut utt.stream_cache,
+            true,
+        );
+        match pass1_res {
+            Ok(raw_tail) => {
+                let draft = utt.join_with_prefix(&raw_tail);
+                if draft.trim().is_empty() {
+                    write_json_frame(
+                        stdout,
+                        &WorkerMsg::Final {
+                            text: String::new(),
+                            replace_prev: false,
+                            noop: false,
+                        },
+                    )?;
+                    return Ok(());
+                }
+                let deliv_sys = build_deliver_system_prompt(
+                    &utt.system_prompt,
+                    if allow_replace { &utt.prev_commit } else { "" },
+                );
+                let deliv_raw = eng
+                    .deliver_text(&deliv_sys, &draft, 384)
+                    .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
+                let (text, replace_prev, noop) =
+                    match parse_deliver_output(&deliv_raw, allow_replace) {
+                        DeliverAction::Append(body) => (body.to_owned(), false, false),
+                        DeliverAction::Rewrite(body) => (body.to_owned(), true, false),
+                        DeliverAction::Noop => (String::new(), false, true),
+                    };
+                write_json_frame(
+                    stdout,
+                    &WorkerMsg::Final {
+                        text,
+                        replace_prev,
+                        noop,
+                    },
+                )?;
+            }
+            Err(e) => {
+                write_json_frame(
+                    stdout,
+                    &WorkerMsg::Error {
+                        message: e.to_string(),
+                    },
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    let eff_prompt = utt.effective_prompt(native_written);
+    // For single-pass Wave 3/4 `mode: written` models, run an unconstrained full-utterance decode
+    // on release (skipping `StreamCache`'s locked mid-sentence preview prefix).
     let decode_res = if native_written && utt.output_style == VoiceOutputStyle::WrittenPolish {
         eng.transcribe(&final_pcm, &eff_prompt, 384)
     } else {
@@ -408,9 +640,16 @@ fn finish_utterance<W: io::Write>(
     };
     match decode_res {
         Ok(tail) => {
-            let combined =
-                clean_transcript_with_style(&utt.join_with_prefix(&tail), eff_style);
-            write_json_frame(stdout, &WorkerMsg::Final { text: combined })?;
+            let (replace_prev, body) = parse_replace_output(&tail, allow_replace);
+            let combined = clean_transcript_with_style(&utt.join_with_prefix(body), eff_style);
+            write_json_frame(
+                stdout,
+                &WorkerMsg::Final {
+                    text: combined,
+                    replace_prev,
+                    noop: false,
+                },
+            )?;
         }
         Err(e) => {
             write_json_frame(
@@ -422,4 +661,73 @@ fn finish_utterance<W: io::Write>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_prompt_formats_prev_and_bias_cleanly() {
+        let utt = ActiveUtterance::new(
+            "基座, Fn".to_string(),
+            "一直摁住F1的。",
+            true,
+            VoiceOutputStyle::WrittenPolish,
+            60,
+        );
+        assert_eq!(
+            utt.effective_prompt(true),
+            "mode: written\nprev: 一直摁住F1的。\n基座, Fn"
+        );
+        assert_eq!(utt.effective_postprocess_style(true), VoiceOutputStyle::Raw);
+        assert!(utt.allows_replace(true));
+        assert!(!utt.allows_replace(false));
+    }
+
+    #[test]
+    fn parse_replace_output_respects_safety_guard() {
+        assert_eq!(
+            parse_replace_output("[REPLACE]基座字体。", true),
+            (true, "基座字体。")
+        );
+        assert_eq!(parse_replace_output("[REPLACE]", true), (true, ""));
+        // Safety invariant: when `allow_replace == false`, never emit `replace_prev = true`!
+        assert_eq!(
+            parse_replace_output("[REPLACE]基座字体。", false),
+            (false, "基座字体。")
+        );
+        assert_eq!(
+            parse_replace_output("正常续说下一句。", true),
+            (false, "正常续说下一句。")
+        );
+        assert!(is_partial_replace_prefix("[REP"));
+        assert!(!is_partial_replace_prefix("[REPLACE]"));
+        assert!(!is_partial_replace_prefix("正常"));
+    }
+
+    #[test]
+    fn parse_deliver_output_handles_mece_three_actions_and_safety_guard() {
+        assert_eq!(
+            parse_deliver_output("[APPEND]假设我们不想去吃饭，那该怎么办？", true),
+            DeliverAction::Append("假设我们不想去吃饭，那该怎么办？")
+        );
+        assert_eq!(
+            parse_deliver_output("[REWRITE]今天先看架构。明天下午四点测发版。", true),
+            DeliverAction::Rewrite("今天先看架构。明天下午四点测发版。")
+        );
+        assert_eq!(
+            parse_deliver_output("[REWRITE]", true),
+            DeliverAction::Rewrite("")
+        );
+        assert_eq!(
+            parse_deliver_output("[REWRITE]基座字体。", false),
+            DeliverAction::Append("基座字体。")
+        );
+        assert_eq!(parse_deliver_output("[NOOP]", true), DeliverAction::Noop);
+        assert_eq!(
+            build_deliver_system_prompt("基座, Fn\n上一句上下文", "机作字体。"),
+            "mode: deliver\nterms: 基座, Fn\nprev: 机作字体。"
+        );
+    }
 }

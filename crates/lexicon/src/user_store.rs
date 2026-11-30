@@ -599,6 +599,39 @@ impl UserStore {
             .collect()
     }
 
+    /// Returns the top active personal entities (both CJK and ASCII/bilingual such as `基座`,
+    /// `瘦金体`, `Fn`, `Chime`, `MLX`) ranked by recency-decayed habit weight for voice ASR
+    /// context biasing.
+    #[must_use]
+    pub fn active_voice_bias_entities(&self, now_secs: u64, limit: usize) -> Vec<String> {
+        if limit == 0 || self.habits.is_empty() {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(f32, String)> = Vec::new();
+        for ((_reading, surface), habit) in &self.habits {
+            let char_cnt = surface.chars().count();
+            if !(2..=24).contains(&char_cnt) {
+                continue;
+            }
+            let w = Self::decay_weight(habit.weight, habit.last_used_epoch_secs, now_secs);
+            if w <= 0.15 {
+                continue;
+            }
+            ranked.push((w, surface.clone()));
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut out = Vec::with_capacity(limit.min(ranked.len()));
+        for (_, surf) in ranked {
+            if !out.contains(&surf) {
+                out.push(surf);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// Returns the number of learned `(reading, surface)` habits in RAM.
     #[must_use]
     pub fn habit_count(&self) -> usize {

@@ -175,6 +175,34 @@ impl Qwen3Tokenizer {
         (prefix, suffix)
     }
 
+    /// Builds a pure text-only Qwen3 `ChatML` prompt for Pass 2 `mode: deliver` global rewriting:
+    /// `<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n{user_text}<|im_end|>\
+    /// n<|im_start|>assistant\n`
+    #[must_use]
+    pub fn build_chat_prompt_ids(&self, system_prompt: &str, user_text: &str) -> Vec<i32> {
+        let im_start = self.special_id("<|im_start|>").unwrap_or(IM_START_ID);
+        let im_end = self.special_id("<|im_end|>").unwrap_or(IM_END_ID);
+
+        let mut ids = Vec::with_capacity(128);
+        ids.push(im_start);
+        ids.extend(self.encode_plain("system\n"));
+        if !system_prompt.trim().is_empty() {
+            ids.extend(self.encode_plain(system_prompt.trim()));
+        }
+        ids.push(im_end);
+        ids.extend(self.encode_plain("\n"));
+        ids.push(im_start);
+        ids.extend(self.encode_plain("user\n"));
+        if !user_text.trim().is_empty() {
+            ids.extend(self.encode_plain(user_text.trim()));
+        }
+        ids.push(im_end);
+        ids.extend(self.encode_plain("\n"));
+        ids.push(im_start);
+        ids.extend(self.encode_plain("assistant\n"));
+        ids
+    }
+
     /// Encodes plain UTF-8 text (no special token parsing) via Byte-Level BPE.
     #[must_use]
     pub fn encode_plain(&self, text: &str) -> Vec<i32> {
@@ -355,9 +383,9 @@ fn pre_tokenize(text: &str) -> Vec<&str> {
             let start = i;
             i += 1;
             if let Some(next_ch) = text[i..].chars().next() {
-                if next_ch.is_ascii_alphabetic() {
+                if next_ch.is_alphabetic() {
                     while let Some(c) = text[i..].chars().next() {
-                        if c.is_ascii_alphabetic() || c == '\'' {
+                        if c.is_alphabetic() || (next_ch.is_ascii_alphabetic() && c == '\'') {
                             i += c.len_utf8();
                         } else {
                             break;
@@ -370,10 +398,11 @@ fn pre_tokenize(text: &str) -> Vec<&str> {
             pieces.push(&text[start..i]);
             continue;
         }
-        if ch.is_ascii_alphabetic() {
+        if ch.is_alphabetic() {
             let start = i;
+            let ascii_run = ch.is_ascii_alphabetic();
             while let Some(c) = text[i..].chars().next() {
-                if c.is_ascii_alphabetic() || c == '\'' {
+                if c.is_alphabetic() || (ascii_run && c == '\'') {
                     i += c.len_utf8();
                 } else {
                     break;

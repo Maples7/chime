@@ -142,7 +142,8 @@ fn bench_2_fuzzy_vs_8_fuzzy_latency() {
         let max = *key_times_us.last().unwrap_or(&0);
         let mean: u128 = key_times_us.iter().sum::<u128>() / (total_keystrokes as u128);
         println!(
-            "FULL ENGINE  [{label}] ({total_keystrokes} keys): mean={:.2}ms p50={:.2}ms p95={:.2}ms max={:.2}ms (worst='{}')",
+            "FULL ENGINE  [{label}] ({total_keystrokes} keys): mean={:.2}ms p50={:.2}ms \
+             p95={:.2}ms max={:.2}ms (worst='{}')",
             mean as f64 / 1000.0,
             p50 as f64 / 1000.0,
             p95 as f64 / 1000.0,
@@ -151,7 +152,8 @@ fn bench_2_fuzzy_vs_8_fuzzy_latency() {
         );
     }
 
-    // 3) Verify real lexicon + BI-12L voice homophone rescue (`受精体 -> 瘦金体`, `一体字 -> 异体字`)
+    // 3) Verify real lexicon + BI-12L voice homophone rescue (`受精体 -> 瘦金体`, `一体字 ->
+    //    异体字`)
     std::thread::sleep(std::time::Duration::from_millis(120));
     let mut vcfg = ChimeConfig::default();
     vcfg.voice.output_style = "written_polish".to_string();

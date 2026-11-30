@@ -421,4 +421,32 @@ final class ClientInputTests: XCTestCase {
             .block(reason: "ax_non_editable:AXButton")
         )
     }
+
+    func testMinimalSuffixEditPreservesSharedPrefixAndHandlesDelete() {
+        // 1. Multi-sentence `[REWRITE]` touching only sentence 2 leaves sentence 1 untouched!
+        let e1 = ChimeVoiceController.minimalSuffixEdit(
+            from: "先看架构。明天下午三点测发版。",
+            to: "先看架构。明天下午四点测发版。"
+        )
+        XCTAssertEqual(e1.dropUtf16, "三点测发版。".utf16.count)
+        XCTAssertEqual(e1.insertSuffix, "四点测发版。")
+
+        // 2. Partial rollback dropping only the last sentence
+        let e2 = ChimeVoiceController.minimalSuffixEdit(
+            from: "先看架构。明天去公园。",
+            to: "先看架构。"
+        )
+        XCTAssertEqual(e2.dropUtf16, "明天去公园。".utf16.count)
+        XCTAssertEqual(e2.insertSuffix, "")
+
+        // 3. Full delete (`[REWRITE]` empty)
+        let e3 = ChimeVoiceController.minimalSuffixEdit(from: "机作字体。", to: "")
+        XCTAssertEqual(e3.dropUtf16, "机作字体。".utf16.count)
+        XCTAssertEqual(e3.insertSuffix, "")
+
+        // 4. Pure append / no-op identical text
+        let e4 = ChimeVoiceController.minimalSuffixEdit(from: "基座字体。", to: "基座字体。")
+        XCTAssertEqual(e4.dropUtf16, 0)
+        XCTAssertEqual(e4.insertSuffix, "")
+    }
 }

@@ -83,6 +83,7 @@ pub unsafe extern "C" fn chime_voice_start(
     executable_path: *const c_char,
     model_dir: *const c_char,
     system_prompt: *const c_char,
+    prev_commit: *const c_char,
     live_preview: bool,
     max_record_secs: u64,
     output_style: *const c_char,
@@ -99,16 +100,18 @@ pub unsafe extern "C" fn chime_voice_start(
     // SAFETY: Caller contract.
     let prompt = unsafe { opt_str(system_prompt) }.unwrap_or_default();
     // SAFETY: Caller contract.
-    let style = unsafe { opt_str(output_style) }
-        .map_or(VoiceOutputStyle::LightClean, |s| {
-            VoiceOutputStyle::from_config_str(&s)
-        });
+    let prev = unsafe { opt_str(prev_commit) }.unwrap_or_default();
+    // SAFETY: Caller contract.
+    let style = unsafe { opt_str(output_style) }.map_or(VoiceOutputStyle::LightClean, |s| {
+        VoiceOutputStyle::from_config_str(&s)
+    });
     // SAFETY: `voice` is valid and internally synchronized.
     let handle = unsafe { &*voice };
     match handle.coordinator.start_session(StartSessionRequest {
         executable_path: PathBuf::from(exe),
         model_dir: PathBuf::from(dir),
         system_prompt: prompt,
+        prev_commit: prev,
         live_preview,
         max_record_secs,
         output_style: style,

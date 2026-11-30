@@ -28,6 +28,11 @@ pub enum HostMsg {
         /// Post-processing output style (`raw`, `light_clean`, `written_polish`).
         #[serde(default)]
         output_style: VoiceOutputStyle,
+        /// Optional immediately preceding committed voice utterance eligible for pure-voice
+        /// in-place `[REPLACE]` repair (only populated within a short window when the caret
+        /// remains at the end of that utterance).
+        #[serde(default)]
+        prev_commit: String,
     },
     /// Appends a chunk of `16 kHz` mono `f32` PCM samples (binary payload follows header).
     AudioChunk,
@@ -44,11 +49,18 @@ pub enum HostMsg {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerMsg {
     /// Worker loaded (or reused) the model and is ready for PCM frames.
-    Ready,
+    Ready {
+        /// True when the loaded voice pack natively supports `mode: written` prosodic rewriting.
+        #[serde(default)]
+        native_written: bool,
+    },
     /// Incremental streaming transcript while user is still holding the hotkey (active tail).
     Partial {
         /// Active uncommitted tail transcript so far.
         text: String,
+        /// True when the model indicates this utterance is revising `prev_commit` in place.
+        #[serde(default)]
+        replace_prev: bool,
     },
     /// Finalized rolling segment committed mid-utterance during long dictations so `markedText`
     /// stays short and completed paragraphs can never be lost on cutoff or client XPC limits.
@@ -58,8 +70,17 @@ pub enum WorkerMsg {
     },
     /// Final trailing transcript after `Flush`.
     Final {
-        /// Final punctuated tail transcript.
+        /// Final punctuated tail transcript (empty when `replace_prev` deletes `prev_commit` or
+        /// when `noop` discards an aborted draft).
         text: String,
+        /// True when the model indicates `text` replaces `prev_commit` in place (`[REWRITE]` /
+        /// `[REPLACE]`).
+        #[serde(default)]
+        replace_prev: bool,
+        /// True when the model indicates the current draft was aborted (`[NOOP]`) so the host
+        /// inserts nothing and leaves `prev_commit` intact.
+        #[serde(default)]
+        noop: bool,
     },
     /// Non-fatal or fatal recognition error.
     Error {

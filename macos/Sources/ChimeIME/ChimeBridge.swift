@@ -893,26 +893,61 @@ public final class ChimeEngineBridge {
         setHadMarkedPreedit(for: controllerKey, value: false)
     }
 
-    /// Read-only personal entity + recent rolling context bias prompt for offline `Qwen3-ASR-0.6B`.
-    public func voiceBiasPrompt(controllerKey: ObjectIdentifier) -> String {
+    /// Read-only personal entity + focused document surrounding context + recent rolling context
+    /// bias prompt for offline `Qwen3-ASR-0.6B`.
+    public func voiceBiasPrompt(controllerKey: ObjectIdentifier, surroundingText: String = "") -> String {
         guard let handle else { return "" }
         let sid = slots[controllerKey]?.sessionId ?? 0
-        guard let ptr = chime_voice_bias_prompt(handle, sid) else { return "" }
+        let ptr: UnsafeMutablePointer<CChar>? = surroundingText.withCString { ctxC in
+            chime_voice_bias_prompt(handle, sid, ctxC)
+        }
+        guard let ptr else { return "" }
         defer { chime_string_free(ptr) }
         return String(cString: ptr)
     }
 
-    /// Applies user custom fillers and optional `BI-12L` perplexity-gated written-prose polishing
-    /// to a finalized voice transcript before committing to the client app.
-    public func polishVoiceTranscript(controllerKey: ObjectIdentifier?, transcript: String) -> String {
+    /// Applies user custom fillers and optional `BI-12L` contextual polishing to a finalized voice
+    /// transcript before committing to the client app. When `nativeWritten` is true, legacy
+    /// hardcoded filler-pruning heuristics are bypassed.
+    public func polishVoiceTranscript(
+        controllerKey: ObjectIdentifier?,
+        transcript: String,
+        nativeWritten: Bool = false
+    ) -> String {
         guard let handle, !transcript.isEmpty else { return transcript }
         let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
         let ptr: UnsafeMutablePointer<CChar>? = transcript.withCString { cStr in
-            chime_voice_polish_transcript(handle, sid, cStr)
+            chime_voice_polish_transcript(handle, sid, cStr, nativeWritten)
         }
         guard let ptr else { return transcript }
         defer { chime_string_free(ptr) }
         return String(cString: ptr)
+    }
+
+    /// Records a finalized voice commit into session rolling context & passive keyboard-retype
+    /// correction tracking.
+    public func recordVoiceCommit(controllerKey: ObjectIdentifier?, committed: String) {
+        guard let handle, !committed.isEmpty else { return }
+        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        committed.withCString { cStr in
+            chime_voice_record_commit(handle, sid, cStr)
+        }
+    }
+
+    /// Records an explicit voice repair (`[REPLACE]` or Selection-as-Replace) so the changed entity
+    /// (`F1 -> Fn`, `机作 -> 基座`) is immediately promoted into personal context-biasing memory.
+    public func recordVoiceCorrection(
+        controllerKey: ObjectIdentifier?,
+        oldText: String,
+        newText: String
+    ) {
+        guard let handle, !oldText.isEmpty else { return }
+        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        oldText.withCString { oldC in
+            newText.withCString { newC in
+                chime_voice_record_correction(handle, sid, oldC, newC)
+            }
+        }
     }
 
     public func caretRect(for controllerKey: ObjectIdentifier) -> NSRect {

@@ -43,6 +43,7 @@ fn coordinator_rejects_missing_model_pack_cleanly() {
         executable_path: Path::new("/nonexistent/Chime").to_path_buf(),
         model_dir: Path::new("/nonexistent/model").to_path_buf(),
         system_prompt: String::new(),
+        prev_commit: String::new(),
         live_preview: true,
         max_record_secs: 60,
         output_style: VoiceOutputStyle::LightClean,
@@ -53,6 +54,7 @@ fn coordinator_rejects_missing_model_pack_cleanly() {
 
 #[test]
 #[ignore = "requires local quantized Qwen3-ASR pack (CHIME_VOICE_PACK_DIR + CHIME_VOICE_WAV_DIR)"]
+#[allow(clippy::too_many_lines)]
 fn e2e_qwen3_asr_matches_python_reference() {
     let pack_dir = std::env::var("CHIME_VOICE_PACK_DIR")
         .unwrap_or_else(|_| "/tmp/chime-voice-p0/pack_a4e8d4".to_string());
@@ -100,7 +102,8 @@ fn e2e_qwen3_asr_matches_python_reference() {
         );
     }
 
-    // Simulated live streaming benchmark on 15.5 s of `zh_long.wav` (fed every 0.5 s) + final flush.
+    // Simulated live streaming benchmark on 15.5 s of `zh_long.wav` (fed every 0.5 s) + final
+    // flush.
     let long_pcm = read_pcm16_wav(&Path::new(&wav_dir).join("zh_long.wav"));
     let slice_end = long_pcm.len().min(SAMPLE_RATE * 15);
     let mut cache = StreamCache::default();
@@ -144,10 +147,58 @@ fn e2e_qwen3_asr_matches_python_reference() {
         tail_ticks.iter().sum::<f64>() / tail_ticks.len() as f64
     };
     println!(
-        "[STREAM 15s] tail_preview_mean={tail_mean_ms:.1}ms cached_flush={flush_ms:.1}ms cold_flush={cold_ms:.1}ms (speedup={:.2}x)",
+        "[STREAM 15s] tail_preview_mean={tail_mean_ms:.1}ms cached_flush={flush_ms:.1}ms \
+         cold_flush={cold_ms:.1}ms (speedup={:.2}x)",
         cold_ms / flush_ms.max(0.1)
     );
     println!("  streamed: {streamed_final}");
     println!("  cold:     {cold_final}");
-    assert_eq!(streamed_final, cold_final, "streaming final must match cold");
+    assert_eq!(
+        streamed_final, cold_final,
+        "streaming final must match cold"
+    );
+
+    if engine.supports_deliver_mode() {
+        let deliver_cases = [
+            (
+                "mode: deliver",
+                "比如说，如果。假设我们不想去吃饭，那该怎么办？",
+                "[APPEND]假设我们不想去吃饭，那该怎么办？",
+            ),
+            (
+                "mode: deliver",
+                "其实你从整句的角度来讲。从书面表达的角度来讲，他们已经没有存在的必要了。",
+                "[APPEND]其实从书面表达的角度来讲，他们已经没有存在的必要了。",
+            ),
+            (
+                "mode: deliver\nterms: Fn\nprev: 因为我们在说话的时候是一直摁住F1的。",
+                "不对，不是F1，是Fn。",
+                "[REWRITE]因为我们在说话的时候是一直摁住Fn的。",
+            ),
+            (
+                "mode: deliver\nprev: 今天先看架构设计。明天下午三点我们把发版脚本测一下。",
+                "不对，改成四点吧。",
+                "[REWRITE]今天先看架构设计。明天下午四点我们把发版脚本测一下。",
+            ),
+            (
+                "mode: deliver\nprev: 这个方案看起来已经挺完善了。",
+                "不对，我觉得边界情况还要再仔细压测一遍。",
+                "[APPEND]不对，我觉得边界情况还要再仔细压测一遍。",
+            ),
+            (
+                "mode: deliver\nprev: 明天下午四点开会。",
+                "呃……算了没事。",
+                "[NOOP]",
+            ),
+        ];
+        for (sys, draft, expected) in deliver_cases {
+            let td = Instant::now();
+            let got = engine
+                .deliver_text(sys, draft, 160)
+                .unwrap_or_else(|e| format!("ERR: {e}"));
+            let ms = td.elapsed().as_secs_f64() * 1000.0;
+            println!("[DELIVER {ms:5.1}ms] {got}");
+            assert_eq!(got, expected, "deliver mismatch for draft={draft}");
+        }
+    }
 }

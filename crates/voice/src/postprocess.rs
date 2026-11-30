@@ -204,7 +204,8 @@ fn try_match_zh_discourse_na(chars: &[char], i: usize, out: &[char]) -> Option<(
     let next_ch = chars.get(rest_start).copied()?;
     let at_sentence_start = prev.is_none_or(is_sentence_boundary);
 
-    // 1. Standalone `那，` / `那、` at start or after punctuation (but NOT conditional `如果…，那，`).
+    // 1. Standalone `那，` / `那、` at start or after punctuation (but NOT conditional
+    //    `如果…，那，`).
     if is_clause_punct(next_ch) {
         let after_sep = consume_trailing_clause_sep(chars, rest_start);
         return Some((after_sep, at_sentence_start));
@@ -740,8 +741,19 @@ fn normalize_alphanumeric_codes(input: &str) -> String {
 #[allow(clippy::too_many_lines)]
 fn repair_pause_periods_and_stutters(input: &str) -> String {
     const CONJ_TO_COMMA: &[&str] = &[
-        "但是。", "不过。", "而且。", "并且。", "因为。", "所以。", "如果。", "假如。", "要是。",
-        "另外。", "然后。", "虽然。", "尽管。",
+        "但是。",
+        "不过。",
+        "而且。",
+        "并且。",
+        "因为。",
+        "所以。",
+        "如果。",
+        "假如。",
+        "要是。",
+        "另外。",
+        "然后。",
+        "虽然。",
+        "尽管。",
     ];
     const DE_PERIOD_CONTINUATIONS: &[&str] = &[
         "的。一些",
@@ -766,10 +778,8 @@ fn repair_pause_periods_and_stutters(input: &str) -> String {
         "更加。书面",
         "更加。舒服",
     ];
-    const PAUSE_PERIOD_TO_COMMA: &[(&str, &str)] = &[
-        ("一些。就是", "一些，就是"),
-        ("一些。比如", "一些，比如"),
-    ];
+    const PAUSE_PERIOD_TO_COMMA: &[(&str, &str)] =
+        &[("一些。就是", "一些，就是"), ("一些。比如", "一些，比如")];
     const FALSE_START_REPAIRS: &[(&str, &str)] = &[
         ("如果，比如", "比如"),
         ("如果比如", "比如"),
@@ -995,8 +1005,8 @@ fn polish_spoken_clauses(input: &str) -> String {
     // 2. Strip high-confidence clause-boundary `，那个` when followed directly by a verb/adverb
     //    (`可以，那个发布了` -> `可以发布了`, `觉得，那个可以先` -> `觉得可以先`).
     for verb in [
-        "发布", "开始", "试", "做", "看", "跑", "改", "加", "删", "换", "发", "提", "合并",
-        "升级", "下载", "安装", "可以", "应该", "需要", "直接", "先", "再", "把",
+        "发布", "开始", "试", "做", "看", "跑", "改", "加", "删", "换", "发", "提", "合并", "升级",
+        "下载", "安装", "可以", "应该", "需要", "直接", "先", "再", "把",
     ] {
         let pat = format!("，那个{verb}");
         if text.contains(&pat) {
@@ -1078,17 +1088,27 @@ mod tests {
 
     #[test]
     fn removes_discourse_na_and_normalizes_alphanumeric_codes_from_live_dictation() {
-        let input = "可以把P零到P二都先做了，然后，你看一看申请GPU，如果能申请到G四，最好是G四或者是A一百的话，那就并行的去做P三。那你看一下刚才的这一段语音，对吧？P零到P二，那这个零和二应该用阿拉伯数字，而不是用中文。这里的这个“那”，也需要把它，作为filter word，移除掉，是吧？";
+        let input = "可以把P零到P二都先做了，然后，你看一看申请GPU，如果能申请到G四，\
+                     最好是G四或者是A一百的话，那就并行的去做P三。那你看一下刚才的这一段语音，\
+                     对吧？P零到P二，那这个零和二应该用阿拉伯数字，而不是用中文。这里的这个“那”，\
+                     也需要把它，作为filter word，移除掉，是吧？";
         assert_eq!(
             clean_transcript(input),
-            "可以把P0到P2都先做了，然后，你看一看申请GPU，如果能申请到G4，最好是G4或者是A100的话，那就并行的去做P3。你看一下刚才的这一段语音，对吧？P0到P2，这个零和二应该用阿拉伯数字，而不是用中文。这里的这个“那”，也需要把它，作为filter word，移除掉，是吧？"
+            "可以把P0到P2都先做了，然后，你看一看申请GPU，如果能申请到G4，最好是G4或者是A100的话，\
+             那就并行的去做P3。你看一下刚才的这一段语音，对吧？P0到P2，\
+             这个零和二应该用阿拉伯数字，而不是用中文。这里的这个“那”，也需要把它，作为filter \
+             word，移除掉，是吧？"
         );
         // Guard against false positives on demonstratives and natural `一` collocations.
         assert_eq!(
-            clean_transcript("那么我们多说几句话。那个方案不错，那里也很快。AI一般不会错，UI一个按钮，GPU一直跑。"),
+            clean_transcript(
+                "那么我们多说几句话。那个方案不错，那里也很快。AI一般不会错，UI一个按钮，\
+                 GPU一直跑。"
+            ),
             "那么我们多说几句话。那个方案不错，那里也很快。AI一般不会错，UI一个按钮，GPU一直跑。"
         );
-        // Mid-clause `嗯` without surrounding comma (`如果使用嗯H100`), preserving `嗯了一声` / `“嗯”`.
+        // Mid-clause `嗯` without surrounding comma (`如果使用嗯H100`), preserving `嗯了一声` /
+        // `“嗯”`.
         assert_eq!(
             clean_transcript("如果使用嗯H100或者说G5，还是G4，是不是会更效率更快？他嗯了一声。"),
             "如果使用H100或者说G5，还是G4，是不是会更效率更快？他嗯了一声。"
@@ -1097,11 +1117,10 @@ mod tests {
 
     #[test]
     fn repairs_pause_periods_stutters_and_supports_three_output_styles() {
-        let raw = "鉴于很多时候我们只是改输入法的。一些 bug 呢呀什么的，但是。这个输输出的这个结果，可以，那个发布了。去掉很多。口语化的表达。";
-        assert_eq!(
-            clean_transcript_with_style(raw, VoiceOutputStyle::Raw),
-            raw
-        );
+        let raw = "鉴于很多时候我们只是改输入法的。一些 bug \
+                   呢呀什么的，但是。这个输输出的这个结果，可以，那个发布了。去掉很多。\
+                   口语化的表达。";
+        assert_eq!(clean_transcript_with_style(raw, VoiceOutputStyle::Raw), raw);
         let light = clean_transcript_with_style(raw, VoiceOutputStyle::LightClean);
         assert!(light.contains("改输入法的一些"));
         assert!(light.contains("但是，这个输出"));
@@ -1112,7 +1131,10 @@ mod tests {
         assert!(polished.contains("之类的"));
         // Real demonstratives must remain untouched even in WrittenPolish.
         assert_eq!(
-            clean_transcript_with_style("把那个模型挪掉，那个方案不错。", VoiceOutputStyle::WrittenPolish),
+            clean_transcript_with_style(
+                "把那个模型挪掉，那个方案不错。",
+                VoiceOutputStyle::WrittenPolish
+            ),
             "把那个模型挪掉，那个方案不错。"
         );
     }
@@ -1167,9 +1189,11 @@ mod tests {
     fn repairs_false_start_self_corrections_and_comma_prefix_restarts() {
         assert_eq!(
             clean_transcript(
-                "如果遇到苹方字符集未收录的极生僻字，如果比如说是Unicode扩展B、C、D。这种大量的古籍，古籍字或者人名地名用字。"
+                "如果遇到苹方字符集未收录的极生僻字，如果比如说是Unicode扩展B、C、D。\
+                 这种大量的古籍，古籍字或者人名地名用字。"
             ),
-            "如果遇到苹方字符集未收录的极生僻字，比如说是Unicode扩展B、C、D。这种大量的古籍字或者人名地名用字。"
+            "如果遇到苹方字符集未收录的极生僻字，比如说是Unicode扩展B、C、D。\
+             这种大量的古籍字或者人名地名用字。"
         );
         assert_eq!(
             clean_transcript("我在思考的过程中会有一些。就是思维的回退。"),

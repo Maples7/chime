@@ -208,6 +208,9 @@ struct InputSession {
     en_suppressed_words: Vec<String>,
     decode_cache: IncrementalDecodeCache,
     generation_id: u64,
+    /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
+    /// retype correction learning and unified rolling context.
+    last_voice_commit: Option<(String, u64)>,
 }
 
 impl InputSession {
@@ -236,6 +239,7 @@ impl InputSession {
             en_suppressed_words: Vec::new(),
             decode_cache: IncrementalDecodeCache::default(),
             generation_id: 0,
+            last_voice_commit: None,
         }
     }
 
@@ -743,49 +747,127 @@ impl ChimeEngine {
     }
 
     /// Builds a compact, read-only system prompt for offline `Qwen3-ASR-0.6B` context biasing from
-    /// genuine proper nouns / technical / bilingual entities and the active session's recent
-    /// rolling context. Generic 1-2 char everyday Chinese words are excluded to prevent prompt-echo
-    /// hallucinations during quiet audio onset.
+    /// high-information personal entities and the active session's rolling context.
     #[must_use]
     pub fn voice_bias_prompt(&self, session_id: u64, now_epoch_secs: u64) -> String {
+        self.voice_bias_prompt_with_context(session_id, "", now_epoch_secs)
+    }
+
+    /// Builds a compact, read-only system prompt for offline `Qwen3-ASR-0.6B` context biasing from:
+    /// 1. High-information personal entities (`user_store`, including 2-char domain words like
+    ///    `基座`/`苹方`/`幂等` filtered purely by unigram surprisal rather than length hacks),
+    /// 2. High-information domain/technical entities extracted once at keydown from the focused
+    ///    editor's `surrounding_text`, and
+    /// 3. The session's short rolling context tail.
+    #[must_use]
+    pub fn voice_bias_prompt_with_context(
+        &self,
+        _session_id: u64,
+        surrounding_text: &str,
+        now_epoch_secs: u64,
+    ) -> String {
         if !self.config.voice.context_biasing {
             return String::new();
         }
-        let mut terms: Vec<String> = Vec::with_capacity(12);
-        for (_reading, surface, _boost) in
-            self.user_store.active_personal_entities(now_epoch_secs, 32)
+        let mut terms: Vec<String> = Vec::with_capacity(14);
+        for surface in self
+            .user_store
+            .active_voice_bias_entities(now_epoch_secs, 48)
         {
-            if !is_bias_worthy_entity(&surface) {
+            if !is_high_information_entity(&self.lexicon, &surface) {
                 continue;
             }
             if !terms.contains(&surface) {
                 terms.push(surface);
-                if terms.len() >= 10 {
+                if terms.len() >= 8 {
                     break;
                 }
             }
         }
-        let mut parts = Vec::new();
-        if !terms.is_empty() {
-            parts.push(terms.join(", "));
-        }
-        if let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) {
-            let trimmed = sess.left_context.trim();
-            if !trimmed.is_empty() {
-                let chars: Vec<char> = trimmed.chars().collect();
-                let start = chars.len().saturating_sub(32);
-                let tail: String = chars[start..].iter().collect();
-                parts.push(tail);
+        for ent in extract_surrounding_entities(&self.lexicon, surrounding_text, 6) {
+            if !terms.contains(&ent) {
+                terms.push(ent);
+                if terms.len() >= 12 {
+                    break;
+                }
             }
         }
-        parts.join("\n")
+
+        // Return ONLY compact high-surprisal bias entities (never raw trailing prose from the
+        // previous sentence, which induces prompt-echoing of the prior utterance at quiet audio
+        // onset in Pass 1 streaming ASR; prior-utterance context belongs exclusively in Pass 2
+        // `mode: deliver` via `prev:`).
+        terms.join(", ")
+    }
+
+    /// Records a finalized voice dictation commit into the active session's rolling context and
+    /// short-window correction tracker (enabling implicit Backspace-retype learning).
+    pub fn record_voice_commit(&mut self, session_id: u64, committed: &str, now_epoch_secs: u64) {
+        let trimmed = committed.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            sess.record_emitted_text(trimmed);
+            sess.last_voice_commit = Some((trimmed.to_string(), now_epoch_secs));
+        }
+    }
+
+    /// Unified closed-loop voice correction funnel invoked on pure-voice `[REPLACE]` repairs or
+    /// Selection-as-Replace overrides (`old_text -> new_text`). Extracts the minimal changed span
+    /// and promotes it directly into personal entity memory so subsequent utterances carry it in
+    /// context biasing automatically.
+    pub fn record_voice_correction(
+        &mut self,
+        session_id: u64,
+        old_text: &str,
+        new_text: &str,
+        now_epoch_secs: u64,
+    ) -> Option<String> {
+        let app_id = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map_or_default(|s| s.app_bundle_id.clone());
+        let new_trimmed = new_text.trim();
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            if new_trimmed.is_empty() {
+                sess.last_voice_commit = None;
+            } else {
+                sess.record_emitted_text(new_trimmed);
+                sess.last_voice_commit = Some((new_trimmed.to_string(), now_epoch_secs));
+            }
+        }
+        let (_old_span, new_span) = extract_correction_diff(old_text, new_text)?;
+        let reading = derive_entity_reading(&new_span)?;
+        // Direct user correction receives a 2x initial boost so it immediately surfaces in
+        // `active_personal_entities` on the very next utterance.
+        self.user_store
+            .record_commit(&reading, &new_span, &app_id, now_epoch_secs);
+        self.user_store
+            .record_commit(&reading, &new_span, &app_id, now_epoch_secs);
+        self.record_session_entity(&new_span);
+        Some(new_span)
     }
 
     /// Post-processes a finalized voice dictation transcript according to `voice.output_style` and
-    /// `voice.custom_fillers`, optionally applying `BI-12L` perplexity-gated semantic filler
-    /// pruning (`< 6 ms` batched Metal GPU forward pass) in `"written_polish"` mode.
+    /// `voice.custom_fillers` (legacy path assuming non-native written model).
     #[must_use]
     pub fn polish_voice_transcript(&mut self, session_id: u64, transcript: &str) -> String {
+        self.polish_voice_transcript_ex(session_id, transcript, false)
+    }
+
+    /// Post-processes a finalized voice dictation transcript. When `native_written == true`
+    /// (Wave 3/4 models that natively perform spoken->written rewriting from acoustics), legacy
+    /// hardcoded filler-pruning heuristics are bypassed; only explicit user `custom_fillers` and
+    /// probabilistic `.imepack` `BI-12L` homophone rescue remain active.
+    #[must_use]
+    pub fn polish_voice_transcript_ex(
+        &mut self,
+        session_id: u64,
+        transcript: &str,
+        native_written: bool,
+    ) -> String {
         let trimmed = transcript.trim();
         if trimmed.is_empty() || self.config.voice.output_style == "raw" {
             return trimmed.to_string();
@@ -802,16 +884,16 @@ impl ChimeEngine {
             .find(|s| s.id == session_id)
             .map_or_default(|s| s.left_context.clone());
 
-        let is_written_polish = self.config.voice.output_style == "written_polish";
+        let run_legacy_filler_pruner =
+            !native_written && self.config.voice.output_style == "written_polish";
         let sentences = split_voice_sentences(&text);
         let mut polished = String::with_capacity(text.len());
         for sent in sentences {
-            // 1. Acoustic-phonetic lexicon homophone rescue (active in both `light_clean` and
-            //    `written_polish`): fixes OOV ASR slips like `受精体 -> 瘦金体` or `一体字 -> 异体字`
-            //    using `core.imedict` + installed `.imepack` + `BI-12L` contextual log-prob.
+            // 1. Acoustic-phonetic lexicon homophone rescue: fixes OOV ASR slips (`受精体 ->
+            //    瘦金体`) using installed `.imepack` dictionaries + `BI-12L` contextual log-prob.
             let rescued =
                 rescue_lexicon_homophones_with_lm(worker, &self.lexicon, &running_ctx, sent);
-            let refined = if is_written_polish {
+            let refined = if run_legacy_filler_pruner {
                 prune_sentence_fillers_with_lm(worker, &running_ctx, &rescued)
             } else {
                 rescued
@@ -2232,6 +2314,17 @@ impl ChimeEngine {
         self.user_store
             .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
 
+        // Implicit post-voice keyboard correction feedback: if within 20s of a voice commit the
+        // user types a phonetically matching replacement word (`机作字体` -> Backspace + `基座`),
+        // immediately elevate the corrected entity so the next voice utterance biases toward it.
+        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
+            && now_epoch_secs.saturating_sub(voice_ts) <= 20
+            && is_phonetic_repair_of_voice(&voice_text, &final_text)
+        {
+            self.user_store
+                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+        }
+
         // Online contextual bigram learning (`prev_word -> final_text`)!
         let prev_word = self.sessions[idx].last_committed_word.clone();
         if !prev_word.is_empty() {
@@ -2814,16 +2907,295 @@ fn apply_boundary_pangu_spacing(left_context: &str, committed: &str, enabled: bo
     }
 }
 
-fn is_bias_worthy_entity(surface: &str) -> bool {
+/// Information-theoretic threshold: everyday 2-char Chinese words (`我们`, `这个`, `可以`) carry
+/// high unigram probability (`log_prob >= -4.25`) in `core.imedict`, whereas rarer domain 2-char
+/// terms (`基座`, `苹方`, `内测`, `幂等`, `古籍`) fall below `-4.25` (or are OOV) and carry high
+/// surprisal worthy of ASR context biasing.
+const COMMON_TWO_CHAR_LOG_PROB: f32 = -4.25;
+
+fn is_common_ascii_two_letter_stopword(s: &str) -> bool {
+    matches!(
+        s,
+        "is" | "in"
+            | "to"
+            | "of"
+            | "at"
+            | "on"
+            | "or"
+            | "an"
+            | "it"
+            | "be"
+            | "as"
+            | "by"
+            | "do"
+            | "go"
+            | "if"
+            | "no"
+            | "so"
+            | "up"
+            | "we"
+            | "he"
+            | "me"
+            | "my"
+            | "us"
+    )
+}
+
+fn lexicon_cjk_unigram_log_prob(lexicon: &Lexicon, surface: &str) -> Option<f32> {
+    let empty_overrides: HashMap<&str, &str> = HashMap::new();
+    let py = chime_lexicon::annotate_chinese_word(surface, &empty_overrides)?;
+    let syls: Vec<chime_phonetics::SyllableId> = py
+        .split_whitespace()
+        .filter_map(chime_phonetics::lookup_syllable)
+        .collect();
+    if syls.len() != surface.chars().count() {
+        return None;
+    }
+    lexicon
+        .lookup_exact(&syls)
+        .into_iter()
+        .find(|e| e.surface == surface)
+        .map(|e| e.log_prob)
+}
+
+fn is_high_information_entity(lexicon: &Lexicon, surface: &str) -> bool {
     let trimmed = surface.trim();
     let char_count = trimmed.chars().count();
     if !(2..=24).contains(&char_count) {
         return false;
     }
-    // Keep any term containing ASCII alphanumerics (e.g. `CDN`, `Chime`, `Qwen3`, `A100`) or
-    // multi-character domain phrases (`>= 3` chars), excluding everyday 1-2 char Chinese stopwords
-    // that induce ASR prompt-echoing on quiet audio onset.
-    trimmed.chars().any(|c| c.is_ascii_alphanumeric()) || char_count >= 3
+    if trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        if char_count == 2 && is_common_ascii_two_letter_stopword(trimmed) {
+            return false;
+        }
+        return !trimmed.chars().all(|c| c.is_ascii_digit());
+    }
+    if char_count >= 3 {
+        return true;
+    }
+    // 2-char CJK term: decide purely by Shannon surprisal (`-log_prob > 4.25` or OOV) rather than
+    // excluding all 2-char words with an arbitrary length rule.
+    lexicon_cjk_unigram_log_prob(lexicon, trimmed).is_none_or(|lp| lp < COMMON_TWO_CHAR_LOG_PROB)
+}
+
+/// Extracts high-information ASCII/technical and rare 2..=4 char CJK domain entities from focused
+/// document `surrounding_text` (read once at `Fn`-down for pre-speech context immunity).
+fn extract_surrounding_entities(
+    lexicon: &Lexicon,
+    surrounding: &str,
+    max_terms: usize,
+) -> Vec<String> {
+    if surrounding.trim().is_empty() || max_terms == 0 {
+        return Vec::new();
+    }
+    let mut scores: HashMap<String, f32> = HashMap::new();
+
+    // 1. ASCII / mixed technical identifiers (e.g. `Fn`, `Chime`, `Qwen3-ASR`, `MLX`, `A100`).
+    let mut cur = String::new();
+    for ch in surrounding.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            let tok = cur.trim_matches(|c| matches!(c, '-' | '_' | '.'));
+            let len = tok.chars().count();
+            let has_alpha = tok.chars().any(|c| c.is_ascii_alphabetic());
+            let has_upper_or_digit = tok
+                .chars()
+                .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+            if (2..=24).contains(&len)
+                && has_alpha
+                && (has_upper_or_digit || len >= 5)
+                && !is_common_ascii_two_letter_stopword(tok)
+            {
+                *scores.entry(tok.to_string()).or_insert(0.0) += 6.0;
+            }
+            cur.clear();
+        }
+    }
+
+    // 2. Rare 2..=4 char CJK domain terms present in the loaded lexicon/packs (`log_prob < -4.5`).
+    let chars: Vec<char> = surrounding.chars().collect();
+    let n = chars.len();
+    for span_len in [4usize, 3, 2] {
+        if n < span_len {
+            continue;
+        }
+        for start in 0..=(n - span_len) {
+            if !chars[start..start + span_len]
+                .iter()
+                .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+            {
+                continue;
+            }
+            let span: String = chars[start..start + span_len].iter().collect();
+            if let Some(lp) = lexicon_cjk_unigram_log_prob(lexicon, &span)
+                && lp < -4.5
+            {
+                let surprisal = (-lp).min(12.0);
+                *scores.entry(span).or_insert(0.0) += surprisal;
+            }
+        }
+    }
+
+    let mut ranked: Vec<(String, f32)> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.into_iter().take(max_terms).map(|(t, _)| t).collect()
+}
+
+/// Computes the minimal changed `(old_span, new_span)` between a prior utterance and its in-place
+/// replacement so the corrected entity (`F1 -> Fn`, `机作 -> 基座`) can be fed back into memory.
+fn extract_correction_diff(old_text: &str, new_text: &str) -> Option<(String, String)> {
+    let old_chars: Vec<char> = old_text.trim().chars().collect();
+    let new_chars: Vec<char> = new_text.trim().chars().collect();
+    if old_chars.is_empty() || new_chars.is_empty() || old_chars == new_chars {
+        return None;
+    }
+    let mut prefix = 0usize;
+    let min_len = old_chars.len().min(new_chars.len());
+    while prefix < min_len && old_chars[prefix] == new_chars[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (min_len - prefix)
+        && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mut old_start = prefix;
+    let mut old_end = old_chars.len() - suffix;
+    let mut new_start = prefix;
+    let mut new_end = new_chars.len() - suffix;
+
+    // Expand partial intra-token ASCII edits (`F1` -> `Fn`, `0.19.5` -> `0.19.6`) to the full
+    // enclosing ASCII token boundary so the learned entity is the complete identifier.
+    let is_tok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    while new_start > 0
+        && old_start > 0
+        && is_tok(new_chars[new_start - 1])
+        && (new_start < new_end && is_tok(new_chars[new_start])
+            || old_start < old_end && is_tok(old_chars[old_start]))
+    {
+        new_start -= 1;
+        old_start -= 1;
+    }
+    while new_end < new_chars.len()
+        && old_end < old_chars.len()
+        && is_tok(new_chars[new_end])
+        && (new_end > new_start && is_tok(new_chars[new_end - 1])
+            || old_end > old_start && is_tok(old_chars[old_end - 1]))
+    {
+        new_end += 1;
+        old_end += 1;
+    }
+
+    let old_mid: String = old_chars[old_start..old_end]
+        .iter()
+        .collect::<String>()
+        .trim_matches(|c: char| c.is_whitespace() || is_voice_punct(c))
+        .to_string();
+    let new_mid: String = new_chars[new_start..new_end]
+        .iter()
+        .collect::<String>()
+        .trim_matches(|c: char| c.is_whitespace() || is_voice_punct(c))
+        .to_string();
+    let new_len = new_mid.chars().count();
+    if !(2..=16).contains(&new_len) || new_mid == old_mid {
+        return None;
+    }
+    Some((old_mid, new_mid))
+}
+
+fn derive_entity_reading(surface: &str) -> Option<String> {
+    let trimmed = surface.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.is_ascii() {
+        let key: String = trimmed
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        return (!key.is_empty()).then_some(key);
+    }
+    let empty_overrides: HashMap<&str, &str> = HashMap::new();
+    let py = chime_lexicon::annotate_chinese_word(trimmed, &empty_overrides)?;
+    let joined: String = py.split_whitespace().collect();
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Returns `true` if `typed_word` (a 2..=6 char CJK word typed by keyboard shortly after a voice
+/// commit) phonetically matches a different same-length span inside `voice_text`, indicating the
+/// user just Backspaced and corrected a voice homophone error (e.g. `机作字体` -> `基座`).
+fn is_phonetic_repair_of_voice(voice_text: &str, typed_word: &str) -> bool {
+    let typed_chars: Vec<char> = typed_word.trim().chars().collect();
+    let span_len = typed_chars.len();
+    if !(2..=6).contains(&span_len)
+        || !typed_chars
+            .iter()
+            .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+    {
+        return false;
+    }
+    let empty_overrides: HashMap<&str, &str> = HashMap::new();
+    let Some(typed_py) = chime_lexicon::annotate_chinese_word(typed_word, &empty_overrides) else {
+        return false;
+    };
+    let typed_syls: Vec<&str> = typed_py.split_whitespace().collect();
+    if typed_syls.len() != span_len {
+        return false;
+    }
+
+    let v_chars: Vec<char> = voice_text.chars().collect();
+    if v_chars.len() < span_len {
+        return false;
+    }
+    for start in 0..=(v_chars.len() - span_len) {
+        if !v_chars[start..start + span_len]
+            .iter()
+            .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+        {
+            continue;
+        }
+        let span: String = v_chars[start..start + span_len].iter().collect();
+        if span == typed_word {
+            continue;
+        }
+        let Some(span_py) = chime_lexicon::annotate_chinese_word(&span, &empty_overrides) else {
+            continue;
+        };
+        let span_syls: Vec<&str> = span_py.split_whitespace().collect();
+        if span_syls.len() != span_len {
+            continue;
+        }
+        // Match exact or Mandarin near-homophone syllables (`in<->ing`, `z<->zh`, `n<->l`, …).
+        let matches = typed_syls
+            .iter()
+            .zip(span_syls.iter())
+            .all(|(a, b)| syllables_phonetically_close(a, b));
+        if matches {
+            return true;
+        }
+    }
+    false
+}
+
+fn syllables_phonetically_close(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |s: &str| -> String {
+        let s = s
+            .strip_prefix("zh")
+            .map(|r| format!("z{r}"))
+            .or_else(|| s.strip_prefix("ch").map(|r| format!("c{r}")))
+            .or_else(|| s.strip_prefix("sh").map(|r| format!("s{r}")))
+            .or_else(|| s.strip_prefix('l').map(|r| format!("n{r}")))
+            .or_else(|| s.strip_prefix('f').map(|r| format!("h{r}")))
+            .unwrap_or_else(|| s.to_string());
+        s.strip_suffix("ng").map_or(s.clone(), |r| format!("{r}n"))
+    };
+    norm(a) == norm(b)
 }
 
 fn is_voice_punct(c: char) -> bool {
@@ -2885,8 +3257,8 @@ fn tidy_voice_clause_punct(raw: &str) -> String {
     out.into_iter().collect::<String>().trim().to_string()
 }
 
-/// Strips user-configured custom filler phrases (`voice.custom_fillers`, separated by `,`/`，`/`、`/
-/// `;`/`；`/newline) outside quotation marks, collapsing any dangling punctuation.
+/// Strips user-configured custom filler phrases (`voice.custom_fillers`, separated by
+/// `,`/`，`/`、`/ `;`/`；`/newline) outside quotation marks, collapsing any dangling punctuation.
 fn strip_custom_voice_fillers(input: &str, custom_fillers: &str) -> String {
     let mut fillers: Vec<&str> = custom_fillers
         .split([',', '，', '、', ';', '；', '\n'])
@@ -2934,11 +3306,7 @@ fn strip_custom_voice_fillers(input: &str, custom_fillers: &str) -> String {
                 let next_is_punct = chars
                     .get(i + matched_len)
                     .is_some_and(|&c| is_voice_punct(c));
-                if !next_is_punct
-                    && out
-                        .last()
-                        .is_some_and(|&c| matches!(c, '，' | ',' | '、'))
-                {
+                if !next_is_punct && out.last().is_some_and(|&c| matches!(c, '，' | ',' | '、')) {
                     out.pop();
                 }
                 i += matched_len;
@@ -3050,7 +3418,8 @@ fn generate_filler_deletion_proposals(sentence: &str) -> Vec<String> {
                 continue;
             }
             let prev_is_comma = i > 0 && matches!(chars[i - 1], '，' | ',' | '、');
-            let next_is_comma = i + len < chars.len() && matches!(chars[i + len], '，' | ',' | '、');
+            let next_is_comma =
+                i + len < chars.len() && matches!(chars[i + len], '，' | ',' | '、');
 
             let mut del_start = i;
             let mut del_end = i + len;
@@ -3064,10 +3433,7 @@ fn generate_filler_deletion_proposals(sentence: &str) -> Vec<String> {
             cand_chars.extend_from_slice(&chars[..del_start]);
             cand_chars.extend_from_slice(&chars[del_end..]);
             let cand = tidy_voice_clause_punct(&cand_chars.into_iter().collect::<String>());
-            if cand != sentence
-                && cand.chars().count() >= 3
-                && !proposals.contains(&cand)
-            {
+            if cand != sentence && cand.chars().count() >= 3 && !proposals.contains(&cand) {
                 proposals.push(cand);
             }
         }
@@ -3257,8 +3623,11 @@ fn prune_sentence_fillers_with_lm(
         batch.push(current.clone());
         batch.extend(proposals);
 
-        let scores =
-            worker.score_mean_char_logprob_sync(left_context, &batch, Some(Duration::from_millis(45)));
+        let scores = worker.score_mean_char_logprob_sync(
+            left_context,
+            &batch,
+            Some(Duration::from_millis(45)),
+        );
         let Some(Some(base_lp)) = scores.first().copied() else {
             break;
         };
@@ -3825,5 +4194,65 @@ mod tests {
             quoted_props.is_empty(),
             "quoted filler must not generate deletion proposals: {quoted_props:?}"
         );
+    }
+
+    #[test]
+    fn test_voice_closed_loop_entities_diff_and_phonetic_repair() {
+        let mut engine = ChimeEngine::new(ChimeConfig::default());
+        engine
+            .lexicon
+            .insert_pinyin_word("我们", "wo men", -2.5, false);
+        engine
+            .lexicon
+            .insert_pinyin_word("基座", "ji zuo", -6.2, false);
+        engine
+            .lexicon
+            .insert_pinyin_word("瘦金体", "shou jin ti", -6.8, false);
+
+        // Information-theoretic entity selection: rare 2-char domain words & ASCII pass, common
+        // high-frequency 2-char stopwords (`我们`) and 2-letter English stopwords (`is`) do not.
+        assert!(is_high_information_entity(&engine.lexicon, "基座"));
+        assert!(is_high_information_entity(&engine.lexicon, "苹方"));
+        assert!(is_high_information_entity(&engine.lexicon, "Fn"));
+        assert!(!is_high_information_entity(&engine.lexicon, "我们"));
+        assert!(!is_high_information_entity(&engine.lexicon, "is"));
+
+        // Pre-speech surrounding document context extracts high-surprisal entities.
+        let sid = engine.create_session("com.apple.TextEdit");
+        let prompt = engine.voice_bias_prompt_with_context(
+            sid,
+            "我们在讨论北宋徽宗皇帝的瘦金体和基座字体，以及 Fn 键在 Qwen3-ASR 里的触发。",
+            1_700_000_000,
+        );
+        assert!(prompt.contains("瘦金体"), "prompt={prompt}");
+        assert!(prompt.contains("基座"), "prompt={prompt}");
+        assert!(prompt.contains("Fn"), "prompt={prompt}");
+        assert!(prompt.contains("Qwen3-ASR"), "prompt={prompt}");
+        assert!(!prompt.contains("我们"), "prompt={prompt}");
+
+        // Pure-voice `[REPLACE]` diff extraction & immediate bias promotion.
+        let learned_fn = engine.record_voice_correction(
+            sid,
+            "因为我们在说话的时候是一直摁住F1的。",
+            "因为我们在说话的时候是一直摁住Fn的。",
+            1_700_000_010,
+        );
+        assert_eq!(learned_fn.as_deref(), Some("Fn"));
+
+        let learned_jz =
+            engine.record_voice_correction(sid, "机作字体。", "基座字体。", 1_700_000_020);
+        assert_eq!(learned_jz.as_deref(), Some("基座"));
+
+        let next_prompt = engine.voice_bias_prompt(sid, 1_700_000_025);
+        assert!(next_prompt.contains("基座"), "next_prompt={next_prompt}");
+        assert!(next_prompt.contains("Fn"), "next_prompt={next_prompt}");
+
+        // Phonetic repair detection for passive keyboard Backspace+retype learning.
+        assert!(is_phonetic_repair_of_voice("机作字体很清晰。", "基座"));
+        assert!(is_phonetic_repair_of_voice(
+            "北宋徽宗皇帝的受精体。",
+            "瘦金体"
+        ));
+        assert!(!is_phonetic_repair_of_voice("今天天气很好。", "基座"));
     }
 }
