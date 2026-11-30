@@ -283,4 +283,142 @@ final class ClientInputTests: XCTestCase {
         XCTAssertTrue(VoiceAudioResampler.resampleMono(src48k, sourceRate: .nan).isEmpty)
         XCTAssertTrue(VoiceAudioResampler.resampleMono([], sourceRate: 48_000).isEmpty)
     }
+
+    func testEditableVoiceTargetPolicyBlocksNonEditableAndAllowsInputsTerminalsAndOverlays() {
+        let own = "app.tyrchen.inputmethod.Chime"
+
+        // 1. Focused input/textarea in Chrome/Electron -> allow
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: "com.google.Chrome",
+                frontmostBundleId: "com.google.Chrome",
+                ownBundleId: own,
+                windowLevel: 0,
+                normalWindowLevel: 0,
+                hasLiveCaret: true,
+                hasValidRange: true,
+                ownFirstResponderEditable: false
+            )),
+            .allow
+        )
+
+        // 2. Non-editable webpage body (no live caret) -> block
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: "com.google.Chrome",
+                frontmostBundleId: "com.google.Chrome",
+                ownBundleId: own,
+                windowLevel: 0,
+                normalWindowLevel: 0,
+                hasLiveCaret: false,
+                hasValidRange: false,
+                ownFirstResponderEditable: false
+            )),
+            .block(reason: "no_live_caret")
+        )
+
+        // 3. Blurred input in browser where selection is NSNotFound -> block even if caret cached
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: "com.google.Chrome",
+                frontmostBundleId: "com.google.Chrome",
+                ownBundleId: own,
+                windowLevel: 0,
+                normalWindowLevel: 0,
+                hasLiveCaret: true,
+                hasValidRange: false,
+                ownFirstResponderEditable: false
+            )),
+            .block(reason: "no_valid_selection")
+        )
+
+        // 4. Terminal emulator with live cursor rect and NSNotFound selection -> allow
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: "com.mitchellh.ghostty",
+                frontmostBundleId: "com.mitchellh.ghostty",
+                ownBundleId: own,
+                windowLevel: 0,
+                normalWindowLevel: 0,
+                hasLiveCaret: true,
+                hasValidRange: false,
+                ownFirstResponderEditable: false
+            )),
+            .allow
+        )
+
+        // 5. Stale background client when user switched to Finder -> block
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: "com.google.Chrome",
+                frontmostBundleId: "com.apple.finder",
+                ownBundleId: own,
+                windowLevel: 0,
+                normalWindowLevel: 0,
+                hasLiveCaret: true,
+                hasValidRange: true,
+                ownFirstResponderEditable: false
+            )),
+            .block(reason: "background_client:com.google.Chrome!=front:com.apple.finder")
+        )
+
+        // 6. Floating Spotlight overlay (windowLevel > normal) -> allow
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: "com.apple.Spotlight",
+                frontmostBundleId: "com.apple.finder",
+                ownBundleId: own,
+                windowLevel: 23,
+                normalWindowLevel: 0,
+                hasLiveCaret: true,
+                hasValidRange: true,
+                ownFirstResponderEditable: false
+            )),
+            .allow
+        )
+
+        // 7. Chime Preferences window: block non-editable controls, allow text fields
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: own,
+                frontmostBundleId: own,
+                ownBundleId: own,
+                windowLevel: 0,
+                normalWindowLevel: 0,
+                hasLiveCaret: true,
+                hasValidRange: true,
+                ownFirstResponderEditable: false
+            )),
+            .block(reason: "own_non_editable_window")
+        )
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: own,
+                frontmostBundleId: own,
+                ownBundleId: own,
+                windowLevel: 0,
+                normalWindowLevel: 0,
+                hasLiveCaret: true,
+                hasValidRange: true,
+                ownFirstResponderEditable: true
+            )),
+            .allow
+        )
+
+        // 8. Optional zero-prompt AX non-editable role -> block
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: "com.apple.Notes",
+                frontmostBundleId: "com.apple.Notes",
+                ownBundleId: own,
+                windowLevel: 0,
+                normalWindowLevel: 0,
+                hasLiveCaret: true,
+                hasValidRange: true,
+                ownFirstResponderEditable: false,
+                axBlockedRole: "AXButton"
+            )),
+            .block(reason: "ax_non_editable:AXButton")
+        )
+    }
 }

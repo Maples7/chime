@@ -1,6 +1,133 @@
 import CryptoKit
 import Foundation
 
+/// Reusable zero-telemetry downloader backed by `URLSessionDownloadDelegate` that streams live
+/// byte-level progress (`0.0...1.0`) and supports immediate Swift `Task` cancellation.
+final class ChimeProgressDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let destinationURL: URL
+    private let fallbackTotalBytes: Int64
+    private let onProgress: @Sendable (Int64, Int64) -> Void
+    private var continuation: CheckedContinuation<URLResponse, Error>?
+    private var lastReportTime: CFAbsoluteTime = 0
+    private var activeTask: URLSessionDownloadTask?
+
+    private init(
+        destinationURL: URL,
+        fallbackTotalBytes: Int64,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) {
+        self.destinationURL = destinationURL
+        self.fallbackTotalBytes = fallbackTotalBytes
+        self.onProgress = onProgress
+    }
+
+    static func download(
+        from url: URL,
+        to destinationURL: URL,
+        fallbackTotalBytes: UInt64? = nil,
+        timeoutSeconds: TimeInterval = 1800,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) async throws -> URLResponse {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.urlCredentialStorage = nil
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = timeoutSeconds
+
+        let expected = fallbackTotalBytes.map { Int64(min($0, UInt64(Int64.max))) } ?? 0
+        let delegate = ChimeProgressDownloader(
+            destinationURL: destinationURL,
+            fallbackTotalBytes: expected,
+            onProgress: onProgress
+        )
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                delegate.lock.lock()
+                if Task.isCancelled {
+                    delegate.lock.unlock()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                delegate.continuation = cont
+                let task = session.downloadTask(with: url)
+                delegate.activeTask = task
+                delegate.lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            delegate.lock.lock()
+            let task = delegate.activeTask
+            delegate.lock.unlock()
+            task?.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let shouldReport = (now - lastReportTime) >= 0.08
+            || (totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite)
+        if shouldReport {
+            lastReportTime = now
+        }
+        lock.unlock()
+        guard shouldReport else { return }
+        let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : fallbackTotalBytes
+        onProgress(totalBytesWritten, total)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let fm = FileManager.default
+        do {
+            try? fm.removeItem(at: destinationURL)
+            try fm.moveItem(at: location, to: destinationURL)
+            let response = downloadTask.response ?? URLResponse(
+                url: downloadTask.originalRequest?.url ?? destinationURL,
+                mimeType: nil,
+                expectedContentLength: -1,
+                textEncodingName: nil
+            )
+            resumeOnce(.success(response))
+        } catch {
+            resumeOnce(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            resumeOnce(.failure(error))
+        } else {
+            resumeOnce(.failure(URLError(.unknown)))
+        }
+    }
+
+    private func resumeOnce(_ result: Result<URLResponse, Error>) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        activeTask = nil
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+}
+
 /// On-demand offline MLX voice model pack descriptor (`Qwen3-ASR-0.6B a4e8d4`).
 public struct VoiceModelPack: Sendable {
     public static let defaultPackId = "qwen3-asr-0.6b-a4e8d4-g64"
@@ -128,29 +255,62 @@ public struct VoiceModelPack: Sendable {
         try fm.moveItem(at: staging, to: packDirectory)
     }
 
-    /// Downloads a `.zip` voice pack with zero cookies, verifies optional SHA-256, unpacks on the
-    /// same filesystem, verifies all required files, and publishes atomically.
+    /// Downloads a `.zip` voice pack with zero cookies, streams byte-level progress (`0.0...1.0`),
+    /// verifies optional SHA-256, unpacks on the same filesystem, verifies all required files, and
+    /// publishes atomically.
     public func downloadArchive(
         from archiveURL: URL,
         expectedSha256: String?,
-        progress: @escaping @Sendable (String) async -> Void
+        expectedBytes: UInt64? = nil,
+        progress: @escaping @Sendable (String, Double?) async -> Void
     ) async throws {
         let fm = FileManager.default
         try fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.urlCredentialStorage = nil
-        cfg.urlCache = nil
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 1800
-        let session = URLSession(configuration: cfg)
-        defer { session.invalidateAndCancel() }
-
-        await progress("正在连接下载源获取 \(Self.defaultDisplayName)…")
-        let (tmpZip, response) = try await session.download(from: archiveURL)
+        let tmpZip = rootDirectory.appendingPathComponent(".download-\(UUID().uuidString).zip")
         defer { try? fm.removeItem(at: tmpZip) }
+
+        await progress("正在连接下载源获取 \(Self.defaultDisplayName)…", 0.0)
+        final class ProgressGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var open = true
+            func close() {
+                lock.lock()
+                open = false
+                lock.unlock()
+            }
+            var isOpen: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return open
+            }
+        }
+        let gate = ProgressGate()
+        let response = try await ChimeProgressDownloader.download(
+            from: archiveURL,
+            to: tmpZip,
+            fallbackTotalBytes: expectedBytes,
+            timeoutSeconds: 1800
+        ) { written, total in
+            let writtenMB = Double(written) / 1_000_000.0
+            let msg: String
+            let frac: Double?
+            if total > 0 {
+                let totalMB = Double(total) / 1_000_000.0
+                let f = min(1.0, max(0.0, Double(written) / Double(total)))
+                let pct = Int((f * 100.0).rounded())
+                msg = String(format: "正在下载离线语音模型：%.1f / %.1f MB (%d%%)", writtenMB, totalMB, pct)
+                frac = f
+            } else {
+                msg = String(format: "正在下载离线语音模型：%.1f MB…", writtenMB)
+                frac = nil
+            }
+            Task {
+                guard gate.isOpen else { return }
+                await progress(msg, frac)
+            }
+        }
+        gate.close()
 
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -165,7 +325,7 @@ public struct VoiceModelPack: Sendable {
         if let expected = expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !expected.isEmpty
         {
-            await progress("正在校验 SHA-256 完整性签名…")
+            await progress("下载完成，正在校验 SHA-256 完整性签名…", nil)
             let actual = try Self.sha256Hex(of: tmpZip)
             guard actual == expected else {
                 throw NSError(
@@ -181,7 +341,7 @@ public struct VoiceModelPack: Sendable {
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: staging) }
 
-        await progress("正在解压离线语音模型到本地…")
+        await progress("校验通过，正在解压离线语音模型到本地…", nil)
         let ditto = Process()
         ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         ditto.arguments = ["-x", "-k", tmpZip.path, staging.path]
@@ -242,6 +402,7 @@ public final class VoiceModelManager: ObservableObject {
     @Published public private(set) var installedVersion: String?
     @Published public private(set) var diskUsageBytes: UInt64
     @Published public private(set) var progressMessage: String?
+    @Published public private(set) var downloadFraction: Double?
     @Published public private(set) var errorMessage: String?
 
     private var downloadTask: Task<Void, Never>?
@@ -280,6 +441,7 @@ public final class VoiceModelManager: ObservableObject {
     public func downloadOfficialPack() {
         guard downloadTask == nil else { return }
         errorMessage = nil
+        downloadFraction = nil
         progressMessage = "正在获取官方语音模型清单…"
 
         let targetPack = pack
@@ -291,10 +453,12 @@ public final class VoiceModelManager: ObservableObject {
             let urlString = manifest?.voice_pack_url
                 ?? "https://github.com/tyrchen/chime/releases/latest/download/chime-voice-\(VoiceModelPack.defaultPackId).zip"
             let expectedSha = manifest?.voice_pack_sha256
+            let expectedBytes = manifest?.voice_pack_bytes
             let targetVersion = manifest?.effectiveVoiceModelVersion ?? "0.19.0"
 
             guard let url = URL(string: urlString) else {
                 self.progressMessage = nil
+                self.downloadFraction = nil
                 self.errorMessage = "无效的语音模型下载地址。"
                 self.downloadTask = nil
                 return
@@ -302,9 +466,14 @@ public final class VoiceModelManager: ObservableObject {
 
             do {
                 ChimeVoiceController.shared.shutdownWorker()
-                try await targetPack.downloadArchive(from: url, expectedSha256: expectedSha) { msg in
+                try await targetPack.downloadArchive(
+                    from: url,
+                    expectedSha256: expectedSha,
+                    expectedBytes: expectedBytes
+                ) { msg, frac in
                     await MainActor.run {
                         self.progressMessage = msg
+                        self.downloadFraction = frac
                     }
                 }
                 targetPack.writeInstalledVersion(targetVersion)
@@ -315,6 +484,7 @@ public final class VoiceModelManager: ObservableObject {
             }
             self.refresh()
             self.progressMessage = nil
+            self.downloadFraction = nil
             self.downloadTask = nil
         }
     }
@@ -323,6 +493,7 @@ public final class VoiceModelManager: ObservableObject {
         downloadTask?.cancel()
         downloadTask = nil
         progressMessage = nil
+        downloadFraction = nil
         refresh()
     }
 

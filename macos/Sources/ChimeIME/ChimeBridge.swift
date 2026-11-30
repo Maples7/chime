@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Carbon
 import CChimeFFI
 import Foundation
@@ -667,6 +668,155 @@ public final class ChimeEngineBridge {
         cachedConfig
     }
 
+    /// Snapshot of live client focus/caret signals used to verify that an editable text target
+    /// (input box, textarea, editor, or terminal) is actually focused before starting voice dictation.
+    public struct EditableVoiceTargetSnapshot: Sendable, Equatable {
+        public let clientBundleId: String
+        public let frontmostBundleId: String
+        public let ownBundleId: String
+        public let windowLevel: Int32
+        public let normalWindowLevel: Int32
+        public let hasLiveCaret: Bool
+        public let hasValidRange: Bool
+        public let ownFirstResponderEditable: Bool
+        public let axBlockedRole: String?
+
+        public init(
+            clientBundleId: String,
+            frontmostBundleId: String,
+            ownBundleId: String,
+            windowLevel: Int32,
+            normalWindowLevel: Int32,
+            hasLiveCaret: Bool,
+            hasValidRange: Bool,
+            ownFirstResponderEditable: Bool,
+            axBlockedRole: String? = nil
+        ) {
+            self.clientBundleId = clientBundleId
+            self.frontmostBundleId = frontmostBundleId
+            self.ownBundleId = ownBundleId
+            self.windowLevel = windowLevel
+            self.normalWindowLevel = normalWindowLevel
+            self.hasLiveCaret = hasLiveCaret
+            self.hasValidRange = hasValidRange
+            self.ownFirstResponderEditable = ownFirstResponderEditable
+            self.axBlockedRole = axBlockedRole
+        }
+    }
+
+    public enum EditableVoiceTargetDecision: Sendable, Equatable {
+        case allow
+        case block(reason: String)
+    }
+
+    private nonisolated static let knownTerminalBundles: Set<String> = [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "dev.warp.Warp-Stable",
+        "dev.warp.Warp-Preview",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+        "org.tabby",
+        "com.raphaelamorim.rio",
+    ]
+
+    private static let strictlyNonEditableAxRoles: Set<String> = [
+        "AXButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXSlider",
+        "AXImage",
+        "AXToolbar",
+        "AXTabGroup",
+        "AXSplitGroup",
+        "AXOutline",
+        "AXTable",
+        "AXList",
+        "AXRow",
+        "AXCell",
+        "AXScrollBar",
+        "AXWindow",
+        "AXSheet",
+        "AXDrawer",
+        "AXStaticText",
+        "AXLink",
+        "AXHeading",
+        "AXIcon",
+    ]
+
+    public nonisolated static func isKnownTerminalBundle(_ bundleId: String) -> Bool {
+        knownTerminalBundles.contains(bundleId)
+    }
+
+    /// Pure decision policy determining whether hold-to-talk voice dictation should activate.
+    public nonisolated static func evaluateEditableVoiceTarget(
+        _ snap: EditableVoiceTargetSnapshot
+    ) -> EditableVoiceTargetDecision {
+        if !snap.clientBundleId.isEmpty,
+           !snap.frontmostBundleId.isEmpty,
+           snap.clientBundleId != snap.frontmostBundleId,
+           snap.windowLevel <= snap.normalWindowLevel
+        {
+            return .block(reason: "background_client:\(snap.clientBundleId)!=front:\(snap.frontmostBundleId)")
+        }
+        if !snap.ownBundleId.isEmpty,
+           snap.clientBundleId == snap.ownBundleId,
+           !snap.ownFirstResponderEditable
+        {
+            return .block(reason: "own_non_editable_window")
+        }
+        if let role = snap.axBlockedRole {
+            return .block(reason: "ax_non_editable:\(role)")
+        }
+        guard snap.hasLiveCaret else {
+            return .block(reason: "no_live_caret")
+        }
+        if !snap.hasValidRange && !isKnownTerminalBundle(snap.clientBundleId) {
+            return .block(reason: "no_valid_selection")
+        }
+        return .allow
+    }
+
+    /// Optional zero-prompt Accessibility check: only runs if Accessibility was already granted
+    /// elsewhere (never triggers a system permission dialog). Returns a strictly non-editable role
+    /// name when the focused native UI control clearly cannot accept text input.
+    private static func nonEditableFocusedAxRoleIfTrusted() -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedUIElementAttribute as CFString,
+            &focusedRef
+        ) == .success,
+            let focusedRef,
+            CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
+        else {
+            return nil
+        }
+        let element = unsafeDowncast(focusedRef, to: AXUIElement.self)
+        var editableRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success,
+           let editable = editableRef as? Bool,
+           editable
+        {
+            return nil
+        }
+        var roleRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
+              let role = roleRef as? String
+        else {
+            return nil
+        }
+        return strictlyNonEditableAxRoles.contains(role) ? role : nil
+    }
+
     /// Currently focused text client targeted by hold-to-talk voice dictation.
     public func activeTextClient() -> (key: ObjectIdentifier, client: IMKTextInput)? {
         guard let key = activeControllerKey,
@@ -675,6 +825,56 @@ public final class ChimeEngineBridge {
             return nil
         }
         return (key, client)
+    }
+
+    /// Validates that the currently active IMK text client represents a live editable input field
+    /// (not a stale background app, non-editable webpage body, Finder view, or settings toggle).
+    public func editableVoiceClient() -> (
+        target: (key: ObjectIdentifier, client: IMKTextInput, caret: NSRect)?,
+        blockReason: String?
+    ) {
+        guard let active = activeTextClient() else {
+            return (nil, "no_active_client")
+        }
+        let client = active.client
+        let clientBundle = client.bundleIdentifier() ?? ""
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        let ownBundle = Bundle.main.bundleIdentifier ?? ""
+        let winLevel = Int32(client.windowLevel())
+        let normalLevel = CGWindowLevelForKey(.normalWindow)
+        let ownEditable: Bool = if let tv = NSApp.keyWindow?.firstResponder as? NSTextView {
+            tv.isEditable
+        } else {
+            false
+        }
+        let liveCaret = Self.queryValidatedCaretRect(from: client)
+        let sel = client.selectedRange()
+        let marked = client.markedRange()
+        let hasValidRange = (sel.location != NSNotFound) || (marked.location != NSNotFound)
+        let axBlocked = Self.nonEditableFocusedAxRoleIfTrusted()
+
+        let decision = Self.evaluateEditableVoiceTarget(
+            EditableVoiceTargetSnapshot(
+                clientBundleId: clientBundle,
+                frontmostBundleId: frontBundle,
+                ownBundleId: ownBundle,
+                windowLevel: winLevel,
+                normalWindowLevel: normalLevel,
+                hasLiveCaret: liveCaret != nil,
+                hasValidRange: hasValidRange,
+                ownFirstResponderEditable: ownEditable,
+                axBlockedRole: axBlocked
+            )
+        )
+        switch decision {
+        case .allow:
+            if let caret = liveCaret {
+                return ((active.key, client, caret), nil)
+            }
+            return (nil, "no_live_caret")
+        case .block(let reason):
+            return (nil, reason)
+        }
     }
 
     /// Discards any in-progress Pinyin preedit before voice dictation takes over marked text.

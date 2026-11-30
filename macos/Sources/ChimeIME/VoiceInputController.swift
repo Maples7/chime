@@ -553,8 +553,9 @@ public final class ChimeVoiceController {
             voiceLog.notice("arm skipped: Chime not selected in TIS")
             return
         }
-        guard ChimeEngineBridge.shared.activeTextClient() != nil else {
-            voiceLog.notice("arm deferred: no active IMKTextInput client yet")
+        let check = ChimeEngineBridge.shared.editableVoiceClient()
+        guard check.target != nil else {
+            voiceLog.notice("arm skipped: non-editable target (\(check.blockReason ?? "unknown", privacy: .public))")
             return
         }
         guard !IsSecureEventInputEnabled() else {
@@ -612,19 +613,20 @@ public final class ChimeVoiceController {
     }
 
     private func startRecording(_ spec: VoiceHotkeySpec) {
+        let check = ChimeEngineBridge.shared.editableVoiceClient()
         guard !IsSecureEventInputEnabled(),
               ChimeEngineBridge.shared.currentConfig.voice.enabled,
               let handle,
-              let active = ChimeEngineBridge.shared.activeTextClient()
+              let active = check.target
         else {
-            voiceLog.debug("startRecording skipped: guard failed")
+            voiceLog.notice("startRecording skipped: \(check.blockReason ?? "guard_failed", privacy: .public)")
             capture.stop()
             phase = .idle
             return
         }
         holdDisarmed = true
 
-        let caret = ChimeEngineBridge.shared.caretRect(for: active.key)
+        let caret = active.caret
         VoiceModelManager.shared.refresh()
         guard VoiceModelManager.shared.installed else {
             capture.stop()
@@ -718,7 +720,7 @@ public final class ChimeVoiceController {
             return
         }
 
-        target = active
+        target = (active.key, active.client)
         activeSpec = spec
         hasMarkedText = false
         lastText = ""

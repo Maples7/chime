@@ -203,6 +203,10 @@ struct ChimeSettingsView: View {
                     }
                 }
                 Toggle("自动检查更新（每 24 小时仅只读拉取静态版本号，零设备指纹与按键上传）", isOn: $config.auto_check_updates)
+                if let frac = updater.downloadFraction, updater.isUpdatingApp {
+                    ProgressView(value: frac)
+                        .progressViewStyle(.linear)
+                }
                 if !updater.statusMessage.isEmpty {
                     Text(updater.statusMessage)
                         .font(.caption)
@@ -318,21 +322,36 @@ struct ChimeSettingsView: View {
                             : "统计双轨模式"
                     )
                     if let baseUpd = updater.availableBaseModelUpdate {
-                        HStack {
-                            Text("发现新版基础神经模型 v\(baseUpd.effectiveBaseModelVersion)（独立热更新，无需重装应用）")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            Spacer()
-                            if updater.isUpdatingBaseModel {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Button("热更新基础模型") {
-                                    updater.installOrUpdateBaseModel {
-                                        self.status = ChimeEngineBridge.shared.getStatus()
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("发现新版基础神经模型 v\(baseUpd.effectiveBaseModelVersion)（独立热更新，无需重装应用）")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                Spacer()
+                                if updater.isUpdatingBaseModel {
+                                    if updater.downloadFraction == nil {
+                                        ProgressView().controlSize(.small)
                                     }
+                                } else {
+                                    Button("热更新基础模型") {
+                                        updater.installOrUpdateBaseModel {
+                                            self.status = ChimeEngineBridge.shared.getStatus()
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                            }
+                            if updater.isUpdatingBaseModel {
+                                if let frac = updater.downloadFraction {
+                                    ProgressView(value: frac)
+                                        .progressViewStyle(.linear)
+                                }
+                                if !updater.statusMessage.isEmpty {
+                                    Text(updater.statusMessage)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
@@ -606,46 +625,65 @@ struct ChimeSettingsView: View {
                     Spacer()
                 }
 
-                HStack(spacing: 10) {
-                    if let progress = voiceModels.progressMessage {
-                        ProgressView().controlSize(.small)
-                        Text(progress)
-                            .font(.caption)
-                        Spacer()
-                        Button("取消下载") {
-                            voiceModels.cancelDownload()
+                if let progress = voiceModels.progressMessage {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            if voiceModels.downloadFraction == nil {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(progress)
+                                .font(.caption)
+                            Spacer()
+                            Button("取消下载") {
+                                voiceModels.cancelDownload()
+                            }
+                            .controlSize(.small)
                         }
-                        .controlSize(.small)
-                    } else if voiceModels.installed {
-                        Text("已安装 v\(voiceModels.installedVersion ?? "0.19.0")（本地占用 \(voiceModels.formattedDiskUsage)）")
-                            .foregroundStyle(.green)
-                        Spacer()
-                        if let nextVoiceVer = voiceModels.availableUpdateVersion(manifest: updater.latestManifest) {
-                            Button("热更新至 v\(nextVoiceVer)") {
+                        if let frac = voiceModels.downloadFraction {
+                            ProgressView(value: frac)
+                                .progressViewStyle(.linear)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        if voiceModels.installed {
+                            let nextVoiceVer = voiceModels.availableUpdateVersion(manifest: updater.latestManifest)
+                            let statusSuffix = nextVoiceVer == nil ? " · 已是最新" : ""
+                            Text("已安装（模型 v\(voiceModels.installedVersion ?? "0.19.0")\(statusSuffix) · 占用 \(voiceModels.formattedDiskUsage)）")
+                                .foregroundStyle(.green)
+                            Spacer()
+                            if let nextVoiceVer {
+                                Button("热更新至 v\(nextVoiceVer)") {
+                                    voiceModels.downloadOfficialPack()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            Button("清理模型…", role: .destructive) {
+                                confirmRemoveVoiceModel = true
+                            }
+                            .controlSize(.small)
+                        } else {
+                            let targetVoiceVer = updater.latestManifest?.effectiveVoiceModelVersion ?? "0.19.0"
+                            Text("未安装（本地占用 \(voiceModels.formattedDiskUsage)）")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("从本地目录导入…") {
+                                presentVoiceModelImportPanel()
+                            }
+                            .controlSize(.small)
+                            Button("下载模型 v\(targetVoiceVer)（\(VoiceModelPack.approxDownloadSizeText)）") {
                                 voiceModels.downloadOfficialPack()
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                         }
-                        Button("清理模型…", role: .destructive) {
-                            confirmRemoveVoiceModel = true
-                        }
-                        .controlSize(.small)
-                    } else {
-                        Text("未安装（本地占用 \(voiceModels.formattedDiskUsage)）")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("从本地目录导入…") {
-                            presentVoiceModelImportPanel()
-                        }
-                        .controlSize(.small)
-                        Button("下载模型（\(VoiceModelPack.approxDownloadSizeText)）") {
-                            voiceModels.downloadOfficialPack()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
                     }
                 }
+
+                Text("语音模型与 Chime 主程序独立版本化；主程序升级时若模型无变化，无需重新下载。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 if let err = voiceModels.errorMessage {
                     Text(err)

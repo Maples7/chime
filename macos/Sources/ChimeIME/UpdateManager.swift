@@ -103,6 +103,7 @@ public final class ChimeUpdateManager: ObservableObject {
     @Published public private(set) var isChecking: Bool = false
     @Published public private(set) var isUpdatingApp: Bool = false
     @Published public private(set) var isUpdatingBaseModel: Bool = false
+    @Published public private(set) var downloadFraction: Double?
     @Published public private(set) var activePackDownloadId: String?
     @Published public private(set) var statusMessage: String = ""
 
@@ -358,38 +359,48 @@ public final class ChimeUpdateManager: ObservableObject {
 
         let downloadURLString: String
         let expectedZipSha: String
+        let expectedZipBytes: UInt64?
+        let labelPrefix: String
         if useLiteAppZip, let liteURL = manifest.app_zip_url, let liteSha = manifest.app_zip_sha256 {
             downloadURLString = liteURL
             expectedZipSha = liteSha.lowercased()
-            let mb = max(1, Int((manifest.app_zip_bytes ?? 23_000_000) / 1_000_000))
-            statusMessage = "正在下载 Chime v\(ver) 轻量更新包（约 \(mb) MB，复用本地基础模型）…"
+            expectedZipBytes = manifest.app_zip_bytes ?? 17_000_000
+            labelPrefix = "正在下载 Chime v\(ver) 轻量更新包"
         } else {
             downloadURLString = "https://github.com/tyrchen/chime/releases/download/v\(ver)/Chime-v\(ver)-macos-arm64.zip"
             expectedZipSha = manifest.zip_sha256.lowercased()
-            statusMessage = "正在下载 Chime v\(ver) 应用包…"
+            expectedZipBytes = nil
+            labelPrefix = "正在下载 Chime v\(ver) 应用包"
         }
 
         guard let url = URL(string: downloadURLString) else {
             statusMessage = "无效的下载地址。"
             return
         }
-        let session = Self.makeZeroTelemetrySession()
+        downloadFraction = 0.0
+        statusMessage = "\(labelPrefix)…"
+        defer { downloadFraction = nil }
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("chime-update-\(UUID().uuidString)", isDirectory: true)
 
         do {
             try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
-            let (tmpFile, resp) = try await session.download(from: url)
+            let zipPath = workDir.appendingPathComponent("Chime-v\(ver).zip")
+            let resp = try await downloadWithLiveProgress(
+                from: url,
+                to: zipPath,
+                labelPrefix: labelPrefix,
+                fallbackTotalBytes: expectedZipBytes,
+                timeoutSeconds: 300
+            )
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 try? FileManager.default.removeItem(at: workDir)
                 statusMessage = "下载失败（HTTP 状态异常）。"
                 return
             }
 
-            let zipPath = workDir.appendingPathComponent("Chime-v\(ver).zip")
-            try FileManager.default.moveItem(at: tmpFile, to: zipPath)
-
-            statusMessage = "正在校验 SHA-256 与 Apple Developer ID 签名…"
+            downloadFraction = nil
+            statusMessage = "下载完成，正在校验 SHA-256 与 Apple Developer ID 签名…"
             let actualHash = try Self.sha256Hex(of: zipPath)
             guard actualHash == expectedZipSha else {
                 try? FileManager.default.removeItem(at: workDir)
@@ -460,30 +471,86 @@ public final class ChimeUpdateManager: ObservableObject {
         }
     }
 
+    private func downloadWithLiveProgress(
+        from url: URL,
+        to destinationURL: URL,
+        labelPrefix: String,
+        fallbackTotalBytes: UInt64?,
+        timeoutSeconds: TimeInterval
+    ) async throws -> URLResponse {
+        final class ProgressGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var open = true
+            func close() {
+                lock.lock()
+                open = false
+                lock.unlock()
+            }
+            var isOpen: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return open
+            }
+        }
+        let gate = ProgressGate()
+        defer { gate.close() }
+        return try await ChimeProgressDownloader.download(
+            from: url,
+            to: destinationURL,
+            fallbackTotalBytes: fallbackTotalBytes,
+            timeoutSeconds: timeoutSeconds
+        ) { [weak self] written, total in
+            let wMB = Double(written) / 1_000_000.0
+            let msg: String
+            let frac: Double?
+            if total > 0 {
+                let tMB = Double(total) / 1_000_000.0
+                let f = min(1.0, max(0.0, Double(written) / Double(total)))
+                msg = String(format: "%@：%.1f / %.1f MB (%d%%)", labelPrefix, wMB, tMB, Int((f * 100).rounded()))
+                frac = f
+            } else {
+                msg = String(format: "%@：%.1f MB…", labelPrefix, wMB)
+                frac = nil
+            }
+            Task { @MainActor [weak self] in
+                guard gate.isOpen else { return }
+                self?.statusMessage = msg
+                self?.downloadFraction = frac
+            }
+        }
+    }
+
     private func performSystemPkgUpdate(manifest: ChimeReleaseManifest) async {
         let ver = manifest.version
         guard let url = URL(string: "https://github.com/tyrchen/chime/releases/download/v\(ver)/Chime-v\(ver)-macos-arm64.pkg") else {
             statusMessage = "无效的安装包地址。"
             return
         }
-        statusMessage = "正在下载 Chime v\(ver) 系统安装包 (.pkg)…"
-        let session = Self.makeZeroTelemetrySession()
+        let labelPrefix = "正在下载 Chime v\(ver) 系统安装包 (.pkg)"
+        downloadFraction = 0.0
+        statusMessage = "\(labelPrefix)…"
+        defer { downloadFraction = nil }
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("chime-pkg-\(UUID().uuidString)", isDirectory: true)
 
         do {
             try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
-            let (tmpFile, resp) = try await session.download(from: url)
+            let pkgURL = workDir.appendingPathComponent("Chime-v\(ver)-macos-arm64.pkg")
+            let resp = try await downloadWithLiveProgress(
+                from: url,
+                to: pkgURL,
+                labelPrefix: labelPrefix,
+                fallbackTotalBytes: nil,
+                timeoutSeconds: 600
+            )
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 try? FileManager.default.removeItem(at: workDir)
                 statusMessage = "下载安装包失败（HTTP 状态异常）。"
                 return
             }
 
-            let pkgURL = workDir.appendingPathComponent("Chime-v\(ver)-macos-arm64.pkg")
-            try FileManager.default.moveItem(at: tmpFile, to: pkgURL)
-
-            statusMessage = "正在校验 SHA-256 与 Apple 公证安装器签名…"
+            downloadFraction = nil
+            statusMessage = "下载完成，正在校验 SHA-256 与 Apple 公证安装器签名…"
             let actualHash = try Self.sha256Hex(of: pkgURL)
             guard actualHash == manifest.pkg_sha256.lowercased() else {
                 try? FileManager.default.removeItem(at: workDir)
@@ -518,7 +585,10 @@ public final class ChimeUpdateManager: ObservableObject {
         isUpdatingBaseModel = true
 
         Task { @MainActor in
-            defer { isUpdatingBaseModel = false }
+            defer {
+                isUpdatingBaseModel = false
+                downloadFraction = nil
+            }
             if latestManifest == nil {
                 await refreshManifest(userInitiated: true)
             }
@@ -533,24 +603,31 @@ public final class ChimeUpdateManager: ObservableObject {
             }
 
             let targetVer = manifest.effectiveBaseModelVersion
-            statusMessage = "正在下载基础神经模型 v\(targetVer)…"
-            let session = Self.makeZeroTelemetrySession()
+            let labelPrefix = "正在下载基础神经模型 v\(targetVer)"
+            downloadFraction = 0.0
+            statusMessage = "\(labelPrefix)…"
             let workDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("chime-base-model-\(UUID().uuidString)", isDirectory: true)
 
             do {
                 let fm = FileManager.default
                 try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
-                let (tmpFile, resp) = try await session.download(from: url)
+                let zipURL = workDir.appendingPathComponent("base-model.zip")
+                let resp = try await downloadWithLiveProgress(
+                    from: url,
+                    to: zipURL,
+                    labelPrefix: labelPrefix,
+                    fallbackTotalBytes: manifest.base_model_bytes,
+                    timeoutSeconds: 900
+                )
                 guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                     try? fm.removeItem(at: workDir)
                     statusMessage = "下载基础模型失败（HTTP 状态异常）。"
                     return
                 }
-                let zipURL = workDir.appendingPathComponent("base-model.zip")
-                try fm.moveItem(at: tmpFile, to: zipURL)
 
-                statusMessage = "正在校验基础模型 SHA-256…"
+                downloadFraction = nil
+                statusMessage = "下载完成，正在校验基础模型 SHA-256…"
                 let actualSha = try Self.sha256Hex(of: zipURL)
                 guard actualSha == expectedSha else {
                     try? fm.removeItem(at: workDir)
