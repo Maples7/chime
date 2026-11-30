@@ -90,6 +90,17 @@ public final class ChimeInputController: IMKInputController {
         autoCorrectItem.target = self
         menu.addItem(autoCorrectItem)
 
+        let lastVoice = MainActor.assumeIsolated { ChimeVoiceController.shared.lastCompletedTranscript }
+        if !lastVoice.isEmpty {
+            let copyVoiceItem = NSMenuItem(
+                title: "复制上次语音转写（\(lastVoice.count) 字）",
+                action: #selector(copyLastVoiceTranscript(_:)),
+                keyEquivalent: ""
+            )
+            copyVoiceItem.target = self
+            menu.addItem(copyVoiceItem)
+        }
+
         menu.addItem(NSMenuItem.separator())
 
         // InputMethodKit exposes this menu in other apps; ⌘, belongs to the host.
@@ -160,6 +171,15 @@ public final class ChimeInputController: IMKInputController {
         MainActor.assumeIsolated {
             let resp = ChimeEngineBridge.shared.togglePanguSpacing(controllerKey: key)
             ChimeEngineBridge.shared.applyResponseToStoredClient(controllerKey: key, resp: resp)
+        }
+    }
+
+    @objc public func copyLastVoiceTranscript(_ sender: Any?) {
+        MainActor.assumeIsolated {
+            let text = ChimeVoiceController.shared.lastCompletedTranscript
+            guard !text.isEmpty else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
         }
     }
 

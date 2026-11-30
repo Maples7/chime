@@ -76,6 +76,7 @@ struct VoiceSnapshotDTO: Decodable {
     let busy: Bool
     let error: String?
     let limit_reached: Bool
+    let commit_chunks: [String]?
 }
 
 /// Extracts mono `f32` PCM from any hardware audio format (1..N channels, float32/int16/int32,
@@ -407,6 +408,11 @@ public final class ChimeVoiceController {
     private var target: (key: ObjectIdentifier, client: IMKTextInput)?
     private var hasMarkedText = false
     private var lastText = ""
+    /// Rolling finalized segments already committed during the current long dictation session.
+    private var sessionCommittedText = ""
+    /// RAM-only copy of the most recent completed dictation transcript (never persisted to disk)
+    /// so users can recover text in 1 click if a third-party app ever ignores `insertText`.
+    public private(set) var lastCompletedTranscript = ""
 
     private init() {
         handle = chime_voice_new()
@@ -508,7 +514,11 @@ public final class ChimeVoiceController {
             }
             // Typing takes priority: commit the freshest recognized text immediately.
             let latest = handle.flatMap { snapshot($0) }
-            endSession(commit: latest?.state == "done" ? latest?.text : lastText, error: latest?.error)
+            if let chunks = latest?.commit_chunks, !chunks.isEmpty {
+                commitRollingChunks(chunks)
+            }
+            let tail = (latest?.state == "done" && !(latest?.text.isEmpty ?? true)) ? latest?.text : lastText
+            endSession(commit: tail, error: latest?.error, limitReached: latest?.limit_reached ?? false)
             return false
         }
     }
@@ -523,7 +533,16 @@ public final class ChimeVoiceController {
     public func controllerDeactivated(_ key: ObjectIdentifier) {
         cancelArming()
         if let target, target.key == key, phase != .idle {
-            cancelSession()
+            // Preserve recognized text on unexpected focus loss instead of silently dropping it.
+            let latest = handle.flatMap { snapshot($0) }
+            if let chunks = latest?.commit_chunks, !chunks.isEmpty {
+                commitRollingChunks(chunks)
+            }
+            let rescue = !(latest?.text.isEmpty ?? true) ? latest?.text : (lastText.isEmpty ? nil : lastText)
+            if let handle {
+                chime_voice_cancel(handle)
+            }
+            endSession(commit: rescue, error: nil, limitReached: latest?.limit_reached ?? false)
         }
     }
 
@@ -703,6 +722,7 @@ public final class ChimeVoiceController {
         activeSpec = spec
         hasMarkedText = false
         lastText = ""
+        sessionCommittedText = ""
         phase = .recording
         voiceLog.info("voice dictation recording started")
         VoiceInputPanel.shared.present(anchor: caret, hotkeyLabel: spec.label)
@@ -724,10 +744,79 @@ public final class ChimeVoiceController {
         if let handle {
             chime_voice_cancel(handle)
         }
-        endSession(commit: nil, error: nil)
+        endSession(commit: nil, error: nil, limitReached: false)
     }
 
-    private func endSession(commit text: String?, error: String?) {
+    /// Splits oversized transcripts into `<= 120`-character chunks (preferring punctuation bounds)
+    /// so no macOS IMK / Electron / Chromium / WebView client ever drops an oversized XPC `insertText`.
+    public nonisolated static func chunkTextForIMK(_ text: String, maxChars: Int = 120) -> [String] {
+        guard text.count > maxChars else {
+            return text.isEmpty ? [] : [text]
+        }
+        let chars = Array(text)
+        var chunks: [String] = []
+        var start = 0
+        let breaks: Set<Character> = ["。", "！", "？", "；", "，", ".", "!", "?", ";", ",", "\n", " "]
+        while start < chars.count {
+            let hardEnd = min(start + maxChars, chars.count)
+            if hardEnd == chars.count {
+                chunks.append(String(chars[start..<hardEnd]))
+                break
+            }
+            var split = hardEnd
+            let minSearch = start + maxChars / 2
+            var idx = hardEnd - 1
+            while idx >= minSearch {
+                if breaks.contains(chars[idx]) {
+                    split = idx + 1
+                    break
+                }
+                idx -= 1
+            }
+            chunks.append(String(chars[start..<split]))
+            start = split
+        }
+        return chunks
+    }
+
+    private func joinSegment(_ existing: String, _ segment: String) -> String {
+        guard !segment.isEmpty else { return existing }
+        guard !existing.isEmpty else { return segment }
+        let needsSpace = existing.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
+            && segment.first.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
+        return needsSpace ? "\(existing) \(segment)" : "\(existing)\(segment)"
+    }
+
+    private func insertTextSafely(_ text: String, into client: IMKTextInput) {
+        let pieces = Self.chunkTextForIMK(text)
+        for piece in pieces where !piece.isEmpty {
+            client.insertText(piece, replacementRange: NSRange(location: NSNotFound, length: 0))
+            hasMarkedText = false
+        }
+    }
+
+    private func commitRollingChunks(_ chunks: [String]) {
+        guard let target else { return }
+        let voiceCfg = ChimeEngineBridge.shared.currentConfig.voice
+        for rawChunk in chunks where !rawChunk.isEmpty {
+            let polished: String = if voiceCfg.output_style != "raw" {
+                ChimeEngineBridge.shared.polishVoiceTranscript(controllerKey: target.key, transcript: rawChunk)
+            } else {
+                rawChunk
+            }
+            guard !polished.isEmpty else { continue }
+            let needsLeadingSpace = !sessionCommittedText.isEmpty
+                && sessionCommittedText.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
+                && polished.first.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
+            let toInsert = needsLeadingSpace ? " \(polished)" : polished
+            insertTextSafely(toInsert, into: target.client)
+            sessionCommittedText = joinSegment(sessionCommittedText, polished)
+            lastCompletedTranscript = sessionCommittedText
+        }
+        lastText = ""
+    }
+
+    private func endSession(commit text: String?, error: String?, limitReached: Bool) {
         pollTask?.cancel()
         pollTask = nil
         capture.stop()
@@ -736,6 +825,7 @@ public final class ChimeVoiceController {
         }
         let targetKey = target?.key
         let client = target?.client
+        let priorCommitted = sessionCommittedText
         target = nil
         activeSpec = nil
         phase = .idle
@@ -747,9 +837,18 @@ public final class ChimeVoiceController {
         } else {
             rawCommitted
         }
+        let fullTranscript = joinSegment(priorCommitted, committed)
+        if !fullTranscript.isEmpty {
+            lastCompletedTranscript = fullTranscript
+        }
+
         if let client {
             if !committed.isEmpty {
-                client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+                let needsLeadingSpace = !priorCommitted.isEmpty
+                    && priorCommitted.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
+                    && committed.first.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
+                let toInsert = needsLeadingSpace ? " \(committed)" : committed
+                insertTextSafely(toInsert, into: client)
             } else if hasMarkedText {
                 client.setMarkedText(
                     "",
@@ -760,10 +859,18 @@ public final class ChimeVoiceController {
         }
         hasMarkedText = false
         lastText = ""
+        sessionCommittedText = ""
 
         if let error {
-            VoiceInputPanel.shared.flash(message: "语音识别出错：\(error)", anchor: nil, isError: true)
-        } else if text != nil && committed.isEmpty {
+            let suffix = fullTranscript.isEmpty ? "" : "（已识别内容已自动保留）"
+            VoiceInputPanel.shared.flash(message: "语音识别出错：\(error)\(suffix)", anchor: nil, isError: true)
+        } else if limitReached {
+            VoiceInputPanel.shared.flash(
+                message: fullTranscript.isEmpty ? "已达单次录音上限" : "已达单次录音上限，全部内容已自动上屏",
+                anchor: nil,
+                isError: false
+            )
+        } else if text != nil && fullTranscript.isEmpty {
             VoiceInputPanel.shared.flash(message: "未检测到清晰语音", anchor: nil, isError: false)
         } else {
             VoiceInputPanel.shared.dismiss()
@@ -789,8 +896,13 @@ public final class ChimeVoiceController {
             return false
         }
         guard let handle, let snap = snapshot(handle) else {
-            endSession(commit: nil, error: nil)
+            endSession(commit: lastText.isEmpty ? nil : lastText, error: nil, limitReached: false)
             return false
+        }
+        // Immediately commit any finalized rolling 12–16 s segments so long dictations never
+        // accumulate fragile giant `markedText` buffers and can never lose completed paragraphs.
+        if let chunks = snap.commit_chunks, !chunks.isEmpty {
+            commitRollingChunks(chunks)
         }
         // Safety net if key-up event was missed by client app.
         if phase == .recording, let spec = activeSpec {
@@ -809,10 +921,11 @@ public final class ChimeVoiceController {
 
         switch snap.state {
         case "done":
-            endSession(commit: snap.text, error: snap.error)
+            let finalTail = snap.text.isEmpty ? lastText : snap.text
+            endSession(commit: finalTail, error: snap.error, limitReached: snap.limit_reached)
             return false
         case "cancelled":
-            endSession(commit: nil, error: nil)
+            endSession(commit: nil, error: nil, limitReached: false)
             return false
         default:
             break
@@ -823,8 +936,9 @@ public final class ChimeVoiceController {
             showInlinePreview(snap.text)
         }
 
+        let hudText = joinSegment(sessionCommittedText, snap.text)
         VoiceInputPanel.shared.update(
-            text: snap.text,
+            text: hudText,
             level: snap.level,
             elapsedMs: snap.elapsed_ms,
             hotkeyLabel: activeSpec?.label ?? "右 ⌥",

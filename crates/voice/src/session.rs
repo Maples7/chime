@@ -54,6 +54,8 @@ pub struct VoiceSnapshot {
     pub error: Option<String>,
     /// True if `max_record_secs` automatically ended capture.
     pub limit_reached: bool,
+    /// Finalized rolling segments ready for immediate permanent commit (drained once per poll).
+    pub commit_chunks: Vec<String>,
 }
 
 impl Default for VoiceSnapshot {
@@ -66,6 +68,7 @@ impl Default for VoiceSnapshot {
             busy: false,
             error: None,
             limit_reached: false,
+            commit_chunks: Vec::new(),
         }
     }
 }
@@ -111,6 +114,9 @@ struct SharedState {
     snapshot: VoiceSnapshot,
     samples_accepted: usize,
     sample_limit: usize,
+    /// Guarantees `Flush` delivery even if the bounded PCM channel was temporarily full when
+    /// `stop()` or `max_record_secs` triggered.
+    pending_flush_sid: u64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -141,7 +147,8 @@ impl VoiceCoordinator {
             session_id: 0,
             snapshot: VoiceSnapshot::default(),
             samples_accepted: 0,
-            sample_limit: SAMPLE_RATE * 180,
+            sample_limit: SAMPLE_RATE * 600,
+            pending_flush_sid: 0,
         }));
         let bg_shared = Arc::clone(&shared);
         let _ = thread::Builder::new()
@@ -175,12 +182,13 @@ impl VoiceCoordinator {
             )));
         }
 
-        let max_secs = req.max_record_secs.clamp(10, 600);
+        let max_secs = req.max_record_secs.clamp(10, 1800);
         let sid = {
             let mut g = lock(&self.shared);
             g.session_id = g.session_id.wrapping_add(1).max(1);
             g.samples_accepted = 0;
-            g.sample_limit = usize::try_from(max_secs).unwrap_or(180) * SAMPLE_RATE;
+            g.sample_limit = usize::try_from(max_secs).unwrap_or(600) * SAMPLE_RATE;
+            g.pending_flush_sid = 0;
             g.snapshot = VoiceSnapshot {
                 state: VoiceState::Recording,
                 text: String::new(),
@@ -189,6 +197,7 @@ impl VoiceCoordinator {
                 busy: true,
                 error: None,
                 limit_reached: false,
+                commit_chunks: Vec::new(),
             };
             g.session_id
         };
@@ -222,6 +231,7 @@ impl VoiceCoordinator {
                 g.snapshot.state = VoiceState::Finishing;
                 g.snapshot.busy = true;
                 g.snapshot.level = 0.0;
+                g.pending_flush_sid = g.session_id;
             }
             (g.session_id, take, hit_limit)
         };
@@ -247,6 +257,7 @@ impl VoiceCoordinator {
             g.snapshot.state = VoiceState::Finishing;
             g.snapshot.busy = true;
             g.snapshot.level = 0.0;
+            g.pending_flush_sid = g.session_id;
             g.session_id
         };
         let _ = self.tx.try_send(OutboundCmd::Flush { session_id: sid });
@@ -281,10 +292,20 @@ impl VoiceCoordinator {
         let _ = self.tx.try_send(OutboundCmd::ShutdownWorker);
     }
 
-    /// Returns the latest UI snapshot.
+    /// Returns the latest UI snapshot without draining pending `commit_chunks`.
     #[must_use]
     pub fn snapshot(&self) -> VoiceSnapshot {
         lock(&self.shared).snapshot.clone()
+    }
+
+    /// Returns the latest UI snapshot and atomically drains any newly finalized rolling
+    /// `commit_chunks` so each committed paragraph is inserted into the host app exactly once.
+    #[must_use]
+    pub fn take_snapshot(&self) -> VoiceSnapshot {
+        let mut g = lock(&self.shared);
+        let mut snap = g.snapshot.clone();
+        snap.commit_chunks = std::mem::take(&mut g.snapshot.commit_chunks);
+        snap
     }
 }
 
@@ -372,6 +393,18 @@ fn drain_worker_replies(worker: &mut Option<LiveWorker>, shared: &Mutex<SharedSt
                         g.snapshot.text = text;
                     }
                 }
+                Ok(Some(WorkerMsg::CommitSegment { text })) => {
+                    let mut g = lock(shared);
+                    if matches!(
+                        g.snapshot.state,
+                        VoiceState::Recording | VoiceState::Finishing
+                    ) {
+                        if !text.is_empty() {
+                            g.snapshot.commit_chunks.push(text);
+                        }
+                        g.snapshot.text.clear();
+                    }
+                }
                 Ok(Some(WorkerMsg::Final { text })) => {
                     let mut g = lock(shared);
                     if matches!(
@@ -429,6 +462,37 @@ fn supervisor_loop(rx: &mpsc::Receiver<OutboundCmd>, shared: &Mutex<SharedState>
         let cmd = match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(c) => c,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Guaranteed delivery for `Flush` if `try_send` raced with a full PCM queue!
+                let pending_flush = {
+                    let mut g = lock(shared);
+                    if g.pending_flush_sid != 0 && g.pending_flush_sid == active_sid {
+                        g.pending_flush_sid = 0;
+                        Some(active_sid)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(flush_sid) = pending_flush {
+                    if let Some(w) = worker.as_mut() {
+                        if write_json_frame(&mut w.stdin, &HostMsg::Flush).is_err() {
+                            if let Some(dead) = worker.take() {
+                                dead.shutdown();
+                            }
+                            let mut g = lock(shared);
+                            if g.session_id == flush_sid {
+                                g.snapshot.state = VoiceState::Done;
+                                g.snapshot.busy = false;
+                            }
+                        }
+                    } else {
+                        let mut g = lock(shared);
+                        if g.session_id == flush_sid {
+                            g.snapshot.state = VoiceState::Done;
+                            g.snapshot.busy = false;
+                        }
+                    }
+                    continue;
+                }
                 // Reap worker cleanly if it exited on its own after the 120s idle timeout.
                 if let Some(w) = worker.as_mut()
                     && !w.is_alive()
@@ -513,6 +577,12 @@ fn supervisor_loop(rx: &mpsc::Receiver<OutboundCmd>, shared: &Mutex<SharedState>
             OutboundCmd::Flush { session_id } => {
                 if session_id != active_sid {
                     continue;
+                }
+                {
+                    let mut g = lock(shared);
+                    if g.pending_flush_sid == session_id {
+                        g.pending_flush_sid = 0;
+                    }
                 }
                 if let Some(w) = worker.as_mut() {
                     if write_json_frame(&mut w.stdin, &HostMsg::Flush).is_err() {

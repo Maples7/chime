@@ -205,7 +205,13 @@ final class ClientInputTests: XCTestCase {
         XCTAssertTrue(legacy.voice.live_preview)
         XCTAssertTrue(legacy.voice.context_biasing)
         XCTAssertEqual(legacy.voice.hotkey, "right_option")
-        XCTAssertEqual(legacy.voice.max_record_secs, 180)
+        XCTAssertEqual(legacy.voice.max_record_secs, 600)
+
+        let longText = String(repeating: "这是一段超过三分钟的长语音测试句子，用于验证安全分片上屏绝不丢字。", count: 25)
+        let chunks = ChimeVoiceController.chunkTextForIMK(longText, maxChars: 120)
+        XCTAssertGreaterThan(chunks.count, 5)
+        XCTAssertTrue(chunks.allSatisfy { $0.count <= 120 && !$0.isEmpty })
+        XCTAssertEqual(chunks.joined(), longText)
 
         let customJSON = """
         {"voice":{"enabled":true,"hotkey":"fn","live_preview":false,"context_biasing":false,"max_record_secs":90}}

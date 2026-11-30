@@ -675,10 +675,10 @@ struct ChimeSettingsView: View {
                 }
 
                 Stepper(
-                    "单次最长录音：\(config.voice.max_record_secs) 秒",
+                    "单次最长录音：\(config.voice.max_record_secs) 秒（约 \(max(1, config.voice.max_record_secs / 60)) 分钟，长录音自动分段实时上屏）",
                     value: $config.voice.max_record_secs,
-                    in: 10...600,
-                    step: 10
+                    in: 10...1800,
+                    step: 30
                 )
             }
         }

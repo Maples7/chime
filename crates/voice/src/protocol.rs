@@ -45,14 +45,20 @@ pub enum HostMsg {
 pub enum WorkerMsg {
     /// Worker loaded (or reused) the model and is ready for PCM frames.
     Ready,
-    /// Incremental streaming transcript while user is still holding the hotkey.
+    /// Incremental streaming transcript while user is still holding the hotkey (active tail).
     Partial {
-        /// Cumulative transcript so far.
+        /// Active uncommitted tail transcript so far.
         text: String,
     },
-    /// Final transcript after `Flush`.
+    /// Finalized rolling segment committed mid-utterance during long dictations so `markedText`
+    /// stays short and completed paragraphs can never be lost on cutoff or client XPC limits.
+    CommitSegment {
+        /// Finalized punctuated segment ready for immediate permanent `insertText`.
+        text: String,
+    },
+    /// Final trailing transcript after `Flush`.
     Final {
-        /// Final punctuated transcript.
+        /// Final punctuated tail transcript.
         text: String,
     },
     /// Non-fatal or fatal recognition error.

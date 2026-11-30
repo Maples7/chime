@@ -7,7 +7,7 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 LOG_FILE="/tmp/chime-install.log"
 
 {
-    echo "=== Chime postinstall v0.19.2 started at $(date) ==="
+    echo "=== Chime postinstall v0.19.3 started at $(date) ==="
 
     CONSOLE_USER="$(/usr/bin/stat -f "%Su" /dev/console 2>/dev/null || true)"
     CONSOLE_UID=""

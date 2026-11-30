@@ -167,7 +167,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         hotkey: "right_option",
         live_preview: true,
         context_biasing: true,
-        max_record_secs: 180,
+        max_record_secs: 600,
         output_style: "light_clean",
         custom_fillers: ""
     )
@@ -177,7 +177,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         hotkey: String = "right_option",
         live_preview: Bool = true,
         context_biasing: Bool = true,
-        max_record_secs: UInt64 = 180,
+        max_record_secs: UInt64 = 600,
         output_style: String = "light_clean",
         custom_fillers: String = ""
     ) {

@@ -207,6 +207,6 @@ pub unsafe extern "C" fn chime_voice_snapshot(voice: *mut ChimeVoiceHandle) -> *
         return std::ptr::null_mut();
     }
     // SAFETY: `voice` is valid.
-    let snap = unsafe { &*voice }.coordinator.snapshot();
+    let snap = unsafe { &*voice }.coordinator.take_snapshot();
     to_c_string(&serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()))
 }

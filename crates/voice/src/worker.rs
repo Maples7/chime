@@ -59,8 +59,8 @@ impl ActiveUtterance {
         output_style: VoiceOutputStyle,
         max_record_secs: u64,
     ) -> Self {
-        let clamped_secs = max_record_secs.clamp(10, 600);
-        let max_samples = usize::try_from(clamped_secs).unwrap_or(180) * SAMPLE_RATE;
+        let clamped_secs = max_record_secs.clamp(10, 1800);
+        let max_samples = usize::try_from(clamped_secs).unwrap_or(600) * SAMPLE_RATE;
         Self {
             system_prompt,
             live_preview,
@@ -250,7 +250,9 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                     utt.active_pcm.extend_from_slice(&samples[..take]);
                     utt.total_samples += take;
 
-                    // Keep active decode window bounded on long continuous dictations.
+                    // Keep active decode window bounded on long continuous dictations and
+                    // immediately emit finalized rolling segments for permanent commit so long
+                    // utterances never build a giant fragile `markedText` buffer.
                     if utt.active_pcm.len() >= MAX_ACTIVE_WINDOW_SAMPLES {
                         let split = find_low_energy_split(
                             &utt.active_pcm,
@@ -264,13 +266,17 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         if has_speech_energy(head)
                             && let Ok(seg_text) = eng.transcribe(head, &eff_prompt, 192)
                         {
-                            utt.committed_prefix = clean_transcript_with_style(
-                                &utt.join_with_prefix(&seg_text),
-                                eff_style,
-                            );
+                            let cleaned = clean_transcript_with_style(&seg_text, eff_style);
+                            if !cleaned.is_empty() {
+                                write_json_frame(
+                                    &mut stdout,
+                                    &WorkerMsg::CommitSegment { text: cleaned },
+                                )?;
+                            }
                         }
                         utt.active_pcm.drain(..split);
                         utt.last_preview_samples = 0;
+                        utt.last_emitted.clear();
                         utt.stream_cache.reset();
                     }
 
