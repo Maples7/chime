@@ -376,6 +376,55 @@ ios-build-device: ios-gen
 	@xcodebuild -project ios/Chime.xcodeproj -scheme Chime -sdk iphoneos \
 		-destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 
+IOS_BUILD_DIR := $(DIST_DIR)/ios
+IOS_ARCHIVE := $(IOS_BUILD_DIR)/Chime.xcarchive
+IOS_EXPORT_DIR := $(IOS_BUILD_DIR)/testflight
+IOS_BUILD_NUMBER ?= $(shell date -u +%Y%m%d%H%M)
+
+define with-asc-key
+@set -eu; item=$$(security find-generic-password -s "$(ASC_KEYCHAIN_SERVICE)" 2>/dev/null) || { echo "Missing App Store Connect key in login keychain ($(ASC_KEYCHAIN_SERVICE))"; exit 1; }; \
+key_id=$$(echo "$$item" | sed -n 's/.*"acct"<blob>="\(.*\)"/\1/p'); \
+issuer=$$(echo "$$item" | sed -n 's/.*"icmt"<blob>="\(.*\)"/\1/p'); \
+dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; umask 077; \
+security find-generic-password -s "$(ASC_KEYCHAIN_SERVICE)" -w | base64 -D > "$$dir/AuthKey_$$key_id.p8"; \
+$(1)
+endef
+
+ios-profiles:
+	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py profiles
+
+ios-profiles-refresh:
+	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py profiles --refresh
+
+ios-archive: ios-gen ios-profiles
+	@rm -rf "$(IOS_ARCHIVE)"
+	@mkdir -p "$(IOS_BUILD_DIR)"
+	@xcodebuild -project ios/Chime.xcodeproj -scheme Chime \
+		-configuration Release -destination 'generic/platform=iOS' \
+		-derivedDataPath "$(IOS_BUILD_DIR)/derived" -archivePath "$(IOS_ARCHIVE)" \
+		CURRENT_PROJECT_VERSION="$(IOS_BUILD_NUMBER)" archive
+
+ios-export-ipa: ios-archive
+	@rm -rf "$(IOS_EXPORT_DIR)"
+	@xcodebuild -exportArchive -archivePath "$(IOS_ARCHIVE)" \
+		-exportOptionsPlist ios/ExportOptions-TestFlight.plist \
+		-exportPath "$(IOS_EXPORT_DIR)"
+
+ios-testflight: ios-export-ipa
+	$(call with-asc-key,API_PRIVATE_KEYS_DIR="$$dir" xcrun altool --upload-app \
+		-f "$(IOS_EXPORT_DIR)/Chime.ipa" -t ios --apiKey "$$key_id" --apiIssuer "$$issuer")
+	@echo "Uploaded Chime iOS build $(IOS_BUILD_NUMBER) to TestFlight!"
+
+ios-builds:
+	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py builds
+
+ios-install: ios-gen
+	@test -n "$(IOS_DEVICE)" || { echo "Set IOS_DEVICE=<UDID> (run 'xcrun devicectl list devices')"; exit 1; }
+	@xcodebuild -project ios/Chime.xcodeproj -scheme Chime \
+		-configuration Debug -destination 'generic/platform=iOS' \
+		-derivedDataPath "$(IOS_BUILD_DIR)/device" -allowProvisioningUpdates build
+	@xcrun devicectl device install app --device "$(IOS_DEVICE)" "$(IOS_BUILD_DIR)/device/Build/Products/Debug-iphoneos/Chime.app"
+
 paper:
 	@typst compile paper/chime-paper.typ paper/chime-paper.pdf
 	@cp paper/chime-paper.pdf site/chime-paper.pdf

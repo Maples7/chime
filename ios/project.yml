@@ -31,9 +31,15 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: app.tyrchen.chime
         INFOPLIST_FILE: ChimeApp/Info.plist
         CODE_SIGN_ENTITLEMENTS: ChimeApp/ChimeApp.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lsqlite3"
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: "Apple Distribution"
+          PROVISIONING_PROFILE_SPECIFIER: "app.tyrchen.chime App Store"
     dependencies:
       - framework: Frameworks/ChimeIME.xcframework
         embed: false
@@ -59,6 +65,11 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lsqlite3"
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: "Apple Distribution"
+          PROVISIONING_PROFILE_SPECIFIER: "app.tyrchen.chime.keyboard App Store"
     dependencies:
       - framework: Frameworks/ChimeIME.xcframework
         embed: false
