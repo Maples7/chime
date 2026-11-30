@@ -272,8 +272,21 @@ public final class ChimeInputController: IMKInputController {
             return false
         }
 
+        let shouldQueryLeftContext: Bool = if secure || !input.shouldReadSurroundingContext {
+            false
+        } else {
+            MainActor.assumeIsolated {
+                // Only read surrounding document text at the start of a fresh composition.
+                // Mid-composition (`hadMarkedPreedit == true`) left context never changes, and
+                // inline English mode does not use Chinese left context — skipping avoids 2 slow
+                // synchronous cross-process IMK XPC round-trips on every keystroke!
+                !ChimeEngineBridge.shared.hadMarkedPreedit(for: key)
+                    && !ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key)
+            }
+        }
+
         let observedLeftContext: String? = {
-            if secure || !input.shouldReadSurroundingContext {
+            guard shouldQueryLeftContext else {
                 return nil
             }
             let sel = client.selectedRange()
@@ -352,7 +365,14 @@ public final class ChimeInputController: IMKInputController {
             }
         }
 
-        let validRect = applyClientOutput(controllerKey: key, resp: resp, client: client)
+        let needsToastAnchor = isModeToggleToast
+            || (resp.show_status_toast && (!resp.toast_override.isEmpty || isPunctToggleToast))
+        let validRect = applyClientOutput(
+            controllerKey: key,
+            resp: resp,
+            client: client,
+            needsToastAnchor: needsToastAnchor
+        )
 
         if isModeToggleToast {
             MainActor.assumeIsolated {
@@ -393,7 +413,8 @@ public final class ChimeInputController: IMKInputController {
     private func applyClientOutput(
         controllerKey: ObjectIdentifier,
         resp: ChimeResponse,
-        client: IMKTextInput
+        client: IMKTextInput,
+        needsToastAnchor: Bool = false
     ) -> NSRect? {
         if !resp.committed_text.isEmpty {
             if resp.replace_prev_chars > 0 {
@@ -415,10 +436,24 @@ public final class ChimeInputController: IMKInputController {
             ChimeEngineBridge.shared.nextMarkUpdate(controllerKey: controllerKey, resp: resp)
         }
         update.apply(to: client)
-        let rect = ChimeEngineBridge.queryValidatedCaretRect(from: client)
+
+        // Reuse the locked candidate-panel caret anchor mid-composition instead of making 3
+        // synchronous cross-process IMK caret XPC round-trips on every single letter!
+        let willShowPanel = !resp.preedit_text.isEmpty || !resp.ghost_text.isEmpty
+        let needsCaretQuery: Bool = MainActor.assumeIsolated {
+            if needsToastAnchor {
+                return true
+            }
+            if !willShowPanel {
+                return false
+            }
+            return CandidatePanel.shared.activeAnchorCaret == nil || !resp.committed_text.isEmpty
+        }
+        let rect = needsCaretQuery ? ChimeEngineBridge.queryValidatedCaretRect(from: client) : nil
+
         MainActor.assumeIsolated {
             let bridge = ChimeEngineBridge.shared
-            if resp.preedit_text.isEmpty && resp.ghost_text.isEmpty {
+            if !willShowPanel {
                 bridge.recordObservedCaretRect(controllerKey: controllerKey, rect: rect)
                 CandidatePanel.shared.hide()
             } else {

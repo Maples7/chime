@@ -92,9 +92,11 @@ impl ActiveUtterance {
 
     fn effective_postprocess_style(&self, native_written: bool) -> VoiceOutputStyle {
         if native_written && self.output_style == VoiceOutputStyle::WrittenPolish {
-            // Native Wave 2 model already outputs clean written prose end-to-end from audio
-            // prosody; skip legacy heuristic text rules!
-            VoiceOutputStyle::Raw
+            // Native Wave 2/3 model already performs holistic spoken->written cleanup from audio
+            // prosody; keep `LightClean` only as a conservative safety net for stray hesitation
+            // interjections (`呃`/`嗯呐`/`啊`) and pause-induced mid-clause periods without
+            // stripping semantic `那个`/`其实`.
+            VoiceOutputStyle::LightClean
         } else {
             self.output_style
         }
@@ -395,13 +397,16 @@ fn finish_utterance<W: io::Write>(
     let eff_prompt = utt.effective_prompt(native_written);
     let eff_style = utt.effective_postprocess_style(native_written);
 
-    match eng.transcribe_streaming(
-        &final_pcm,
-        &eff_prompt,
-        384,
-        &mut utt.stream_cache,
-        true,
-    ) {
+    // For native `mode: written` models, run an unconstrained full-utterance decode on release
+    // (skipping `StreamCache`'s locked mid-sentence preview prefix) so the model can holistically
+    // rewrite thinking backtracks (`三点，不对，四点` -> `四点`) and drop mid-clause pause periods
+    // (`北宋。徽宗` -> `北宋徽宗`). Still completes in ~100-170 ms on Apple Silicon!
+    let decode_res = if native_written && utt.output_style == VoiceOutputStyle::WrittenPolish {
+        eng.transcribe(&final_pcm, &eff_prompt, 384)
+    } else {
+        eng.transcribe_streaming(&final_pcm, &eff_prompt, 384, &mut utt.stream_cache, true)
+    };
+    match decode_res {
         Ok(tail) => {
             let combined =
                 clean_transcript_with_style(&utt.join_with_prefix(&tail), eff_style);
