@@ -1,5 +1,7 @@
-//! Narrow C-ABI hourglass waist bridging `chime-core` to Swift 6 (`@MainActor` `AppKit`/IMK).
+//! Narrow C-ABI hourglass waist bridging `chime-core` to Swift 6 (`@MainActor` `AppKit`/IMK
+//! on `macOS` and pure `UIKit` keyboard extension on `iOS`).
 
+#[cfg(feature = "voice-mlx")]
 mod voice;
 
 use std::{
@@ -8,7 +10,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use chime_core::{ChimeConfig, ChimeEngine, EngineResponse, KeyEvent};
+use chime_core::{ChimeConfig, ChimeEngine, EngineResponse, KeyEvent, TouchKeyAlt, TouchKeyHint};
+use serde::Deserialize;
+#[cfg(feature = "voice-mlx")]
 pub use voice::*;
 
 /// Opaque handle owned by Swift's `@MainActor final class ChimeEngineBridge`.
@@ -293,6 +297,109 @@ pub unsafe extern "C" fn chime_process_key(
         current_epoch_secs(),
     );
     encode_json(&resp)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JsonTouchKey {
+    Char(String),
+    Byte(u8),
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonTouchNeighbor {
+    key: JsonTouchKey,
+    cost: f32,
+}
+
+fn parse_touch_neighbors_json(raw: &str) -> TouchKeyHint {
+    let mut hint = TouchKeyHint::default();
+    let Ok(items) = serde_json::from_str::<Vec<JsonTouchNeighbor>>(raw) else {
+        return hint;
+    };
+    for item in items {
+        if hint.neighbors.len() >= 3 || !item.cost.is_finite() || item.cost < 0.0 {
+            continue;
+        }
+        let key_byte = match item.key {
+            JsonTouchKey::Byte(b) => b.to_ascii_lowercase(),
+            JsonTouchKey::Char(s) => {
+                let bytes = s.as_bytes();
+                if bytes.len() == 1 {
+                    bytes[0].to_ascii_lowercase()
+                } else {
+                    continue;
+                }
+            }
+        };
+        if key_byte.is_ascii_lowercase() {
+            hint.neighbors.push(TouchKeyAlt {
+                key: key_byte,
+                cost: item.cost,
+            });
+        }
+    }
+    hint
+}
+
+/// Processes a single key event with optional 2D touchscreen neighbor hints encoded as a JSON
+/// array of `[{"key": "i", "cost": 0.25}, ...]` (`DES-359 §4.2`).
+///
+/// # Safety
+///
+/// `engine` must be valid; `neighbors_json` may be null or a valid NUL-terminated UTF-8 JSON
+/// string. Returned string must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_key_with_neighbors_json(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    ascii_char: u8,
+    key_code: u16,
+    shift: bool,
+    has_command_or_ctrl: bool,
+    secure_input: bool,
+    neighbors_json: *const c_char,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let hint = if neighbors_json.is_null() {
+        TouchKeyHint::default()
+    } else {
+        // SAFETY: Caller guarantees valid NUL-terminated UTF-8 C string when non-null.
+        let raw = unsafe { CStr::from_ptr(neighbors_json) }.to_string_lossy();
+        parse_touch_neighbors_json(&raw)
+    };
+    // SAFETY: `engine` is valid and non-null.
+    let eng = unsafe { &mut *engine };
+    let resp = eng.inner.process_key_with_touch_hint(
+        session_id,
+        KeyEvent {
+            ascii_char,
+            key_code,
+            shift,
+            has_command_or_ctrl,
+            secure_input,
+        },
+        hint,
+        current_epoch_secs(),
+    );
+    encode_json(&resp)
+}
+
+/// Flushes transient caches and trims `SQLite` page caches on OS memory warnings (iOS Jetsam
+/// headroom safeguard).
+///
+/// # Safety
+///
+/// `engine` must be null or a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_memory_warning(engine: *mut ChimeEngineHandle) {
+    if !engine.is_null() {
+        // SAFETY: `engine` is valid and non-null.
+        let eng = unsafe { &mut *engine };
+        eng.inner.handle_memory_warning();
+    }
 }
 
 /// Selects candidate `index` (0-based on active page) and returns a newly allocated JSON snapshot.
@@ -611,5 +718,25 @@ pub unsafe extern "C" fn chime_string_free(ptr: *mut c_char) {
         unsafe {
             drop(CString::from_raw(ptr));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_parse_2d_touch_neighbors_json_safely() {
+        let hint = parse_touch_neighbors_json(
+            r#"[{"key":"i","cost":0.22},{"key":112,"cost":0.75},{"key":"invalid","cost":0.1}]"#,
+        );
+        assert_eq!(hint.neighbors.len(), 2);
+        assert_eq!(hint.neighbors[0].key, b'i');
+        assert!((hint.neighbors[0].cost - 0.22).abs() < 1e-4);
+        assert_eq!(hint.neighbors[1].key, b'p');
+        assert!((hint.neighbors[1].cost - 0.75).abs() < 1e-4);
+
+        let empty = parse_touch_neighbors_json("not-json");
+        assert!(empty.neighbors.is_empty());
     }
 }

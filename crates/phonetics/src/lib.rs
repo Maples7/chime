@@ -13,7 +13,10 @@ use smallvec::SmallVec;
 pub use crate::{
     shuangpin::{ShuangpinScheme, expand_shuangpin_initial, expand_shuangpin_pair},
     syllables::{SyllableId, canonical_syllable, is_valid_syllable, lookup_syllable},
-    typo::{TypoEdit, generate_typo_variants, keyboard_substitution_cost},
+    typo::{
+        TouchKeyAlt, TouchKeyHint, TypoEdit, generate_touch_typo_variants, generate_typo_variants,
+        keyboard_substitution_cost,
+    },
 };
 
 /// Configurable fuzzy Pinyin equivalence flags.

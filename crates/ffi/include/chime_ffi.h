@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct ChimeEngineHandle ChimeEngineHandle;
 typedef struct ChimeVoiceHandle ChimeVoiceHandle;
+typedef struct ChimeInProcessVoiceHandle ChimeInProcessVoiceHandle;
 
 ChimeEngineHandle *chime_engine_new(void);
 ChimeEngineHandle *chime_engine_new_with_dirs(
@@ -42,6 +43,17 @@ char *chime_process_key(
     bool has_command_or_ctrl,
     bool secure_input
 );
+char *chime_engine_key_with_neighbors_json(
+    ChimeEngineHandle *engine,
+    uint64_t session_id,
+    uint8_t ascii_char,
+    uint16_t key_code,
+    bool shift,
+    bool has_command_or_ctrl,
+    bool secure_input,
+    const char *neighbors_json
+);
+void chime_engine_memory_warning(ChimeEngineHandle *engine);
 char *chime_select_candidate(ChimeEngineHandle *engine, uint64_t session_id, size_t index);
 char *chime_poll_async_rerank(ChimeEngineHandle *engine, uint64_t session_id);
 
@@ -99,6 +111,20 @@ void chime_voice_cancel(ChimeVoiceHandle *voice);
 void chime_voice_end(ChimeVoiceHandle *voice);
 void chime_voice_shutdown_worker(ChimeVoiceHandle *voice);
 char *chime_voice_snapshot(ChimeVoiceHandle *voice);
+
+ChimeInProcessVoiceHandle *chime_voice_inprocess_create(const char *model_dir);
+void chime_voice_inprocess_push_pcm(
+    ChimeInProcessVoiceHandle *handle,
+    const float *samples,
+    size_t len
+);
+void chime_voice_inprocess_reset(ChimeInProcessVoiceHandle *handle);
+char *chime_voice_inprocess_flush(
+    ChimeInProcessVoiceHandle *handle,
+    const char *system_prompt,
+    const char *output_style
+);
+void chime_voice_inprocess_destroy(ChimeInProcessVoiceHandle *handle);
 
 void chime_string_free(char *ptr);
 

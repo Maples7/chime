@@ -1,0 +1,456 @@
+import UIKit
+
+/// Pure UIKit `UIInputViewController` for `ChimeKeyboard.appex` (`DES-359 §4`).
+///
+/// Architectural invariants:
+/// - **Strictly zero SwiftUI** (keeps Dirty RSS <= 28 MB, well below the 60 MB iOS Jetsam cliff).
+/// - **Works 100% offline WITHOUT Allow Full Access** (bundled `core.imedict` + pure Rust
+///   `ChimeIME.xcframework` with zero MLX/Metal).
+/// - **Secure-field protection**: hides/disables mic and bypasses learning whenever
+///   `textDocumentProxy.isSecureTextEntry == true`.
+/// - **Atomic voice handoff**: consumes `voice-handoff.json` from `group.app.tyrchen.chime` on
+///   `viewWillAppear` and Darwin Notification `group.app.tyrchen.chime.voiceReady`.
+@MainActor
+final class KeyboardViewController: UIInputViewController {
+    private var engineBridge: ChimeEngineBridge?
+    private var settings: ChimeSharedSettings = ChimeSharedSettings.load()
+    private var lastResponse: ChimeEngineResponse = .empty
+    private var isGridExpanded: Bool = false
+
+    private let candidateBar = CandidateBarView()
+    private let qwertyView = QwertyKeyboardView()
+    private let gridOverlay = CandidateGridOverlayView()
+    private var heightConstraint: NSLayoutConstraint?
+
+    private var voiceReadyObserver: ChimeDarwinNotifier?
+    private var settingsObserver: ChimeDarwinNotifier?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        setupKeyboardHierarchy()
+        wireCallbacks()
+        installDarwinObservers()
+
+        let bundleID = textDocumentProxy.documentIdentifier.uuidString
+        engineBridge = ChimeEngineBridge(appBundleID: "ios.\(bundleID.prefix(8))")
+        applyCurrentSettings()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        refreshSettingsFromSharedContainer()
+        qwertyView.needsGlobeKey = needsInputModeSwitchKey
+        syncSurroundingContext()
+        updateReturnKeyAppearance()
+        consumePendingVoiceHandoffIfSafe()
+        refreshUI()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        flushMarkedPreeditIfNeeded()
+    }
+
+    override func textDidChange(_ textInput: UITextInput?) {
+        super.textDidChange(textInput)
+        updateReturnKeyAppearance()
+        if isSecureTextField {
+            engineBridge?.resetSession()
+            lastResponse = .empty
+            isGridExpanded = false
+            gridOverlay.isHidden = true
+        } else {
+            syncSurroundingContext()
+        }
+        refreshUI()
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        // Immediately drop transient caches & trim SQLite page cache to stay well under Jetsam.
+        engineBridge?.handleMemoryWarning()
+        candidateBar.trimTransientCaches()
+        if isGridExpanded {
+            isGridExpanded = false
+            gridOverlay.isHidden = true
+        }
+    }
+
+    private var isSecureTextField: Bool {
+        textDocumentProxy.isSecureTextEntry == true
+    }
+
+    private func setupKeyboardHierarchy() {
+        guard let root = inputView ?? view else { return }
+
+        let totalHeight: CGFloat = 268
+        let hc = root.heightAnchor.constraint(equalToConstant: totalHeight)
+        hc.priority = .defaultHigh
+        hc.isActive = true
+        heightConstraint = hc
+
+        candidateBar.translatesAutoresizingMaskIntoConstraints = false
+        qwertyView.translatesAutoresizingMaskIntoConstraints = false
+        gridOverlay.translatesAutoresizingMaskIntoConstraints = false
+        gridOverlay.isHidden = true
+
+        root.addSubview(candidateBar)
+        root.addSubview(qwertyView)
+        root.addSubview(gridOverlay)
+
+        NSLayoutConstraint.activate([
+            candidateBar.topAnchor.constraint(equalTo: root.topAnchor),
+            candidateBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            candidateBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            candidateBar.heightAnchor.constraint(equalToConstant: 46),
+
+            qwertyView.topAnchor.constraint(equalTo: candidateBar.bottomAnchor),
+            qwertyView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            qwertyView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            qwertyView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+
+            gridOverlay.topAnchor.constraint(equalTo: candidateBar.bottomAnchor),
+            gridOverlay.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            gridOverlay.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            gridOverlay.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+    }
+
+    private func wireCallbacks() {
+        candidateBar.onSelectCandidate = { [weak self] idx in
+            self?.selectCandidate(at: idx)
+        }
+        candidateBar.onAcceptGhost = { [weak self] in
+            self?.acceptGhostSuggestion()
+        }
+        candidateBar.onToggleExpandGrid = { [weak self] in
+            self?.toggleCandidateGrid()
+        }
+        candidateBar.onToggleEnglish = { [weak self] in
+            self?.toggleEnglishMode()
+        }
+        candidateBar.onTogglePunctuation = { [weak self] in
+            self?.togglePunctuation()
+        }
+        candidateBar.onRequestVoiceDictation = { [weak self] in
+            self?.launchHostVoiceDictation()
+        }
+        candidateBar.onDismissKeyboard = { [weak self] in
+            self?.dismissKeyboard()
+        }
+
+        gridOverlay.onSelectCandidate = { [weak self] idx in
+            self?.selectCandidate(at: idx)
+        }
+        gridOverlay.onLoadMore = { [weak self] in
+            self?.advanceCandidatePage()
+        }
+        gridOverlay.onCollapse = { [weak self] in
+            self?.setGridExpanded(false)
+        }
+
+        qwertyView.onLetterTap = { [weak self] ascii, shifted, neighbors in
+            self?.handleLetterTap(ascii: ascii, shifted: shifted, neighbors: neighbors)
+        }
+        qwertyView.onSymbolTap = { [weak self] text in
+            self?.handleSymbolTap(text)
+        }
+        qwertyView.onSpaceTap = { [weak self] in
+            self?.handleSpaceTap()
+        }
+        qwertyView.onReturnTap = { [weak self] in
+            self?.handleReturnTap()
+        }
+        qwertyView.onBackspaceTap = { [weak self] deleteWord in
+            self?.handleBackspaceTap(deleteWord: deleteWord)
+        }
+        qwertyView.onGlobeTap = { [weak self] in
+            self?.advanceToNextInputMode()
+        }
+        qwertyView.onToggleChineseEnglish = { [weak self] in
+            self?.toggleEnglishMode()
+        }
+        qwertyView.onCursorSlide = { [weak self] offset in
+            guard let self else { return }
+            self.flushMarkedPreeditIfNeeded()
+            self.textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+        }
+    }
+
+    private func installDarwinObservers() {
+        voiceReadyObserver = ChimeDarwinNotifier(name: ChimeAppGroup.voiceReadyNotificationName) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.consumePendingVoiceHandoffIfSafe()
+            }
+        }
+        settingsObserver = ChimeDarwinNotifier(name: ChimeAppGroup.settingsChangedNotificationName) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshSettingsFromSharedContainer()
+                self?.refreshUI()
+            }
+        }
+    }
+
+    private func refreshSettingsFromSharedContainer() {
+        settings = ChimeSharedSettings.load()
+        applyCurrentSettings()
+    }
+
+    private func applyCurrentSettings() {
+        qwertyView.hapticsEnabled = settings.hapticsEnabled
+        qwertyView.isChinesePunctuation = settings.chinesePunctuation
+        engineBridge?.applySharedSettings(settings)
+    }
+
+    private func syncSurroundingContext() {
+        guard !isSecureTextField else { return }
+        if let left = textDocumentProxy.documentContextBeforeInput, !left.isEmpty {
+            engineBridge?.syncContext(String(left.suffix(64)))
+        }
+    }
+
+    private func updateReturnKeyAppearance() {
+        switch textDocumentProxy.returnKeyType {
+        case .search, .google, .yahoo:
+            qwertyView.returnKeyTitle = "搜索"
+        case .send:
+            qwertyView.returnKeyTitle = "发送"
+        case .go:
+            qwertyView.returnKeyTitle = "前往"
+        case .done:
+            qwertyView.returnKeyTitle = "完成"
+        case .next:
+            qwertyView.returnKeyTitle = "下一项"
+        default:
+            qwertyView.returnKeyTitle = "换行"
+        }
+    }
+
+    // MARK: - Key Processing
+
+    private func handleLetterTap(ascii: UInt8, shifted: Bool, neighbors: [ChimeTouchNeighbor]) {
+        if isSecureTextField {
+            let scalar = UnicodeScalar(ascii)
+            textDocumentProxy.insertText(String(scalar))
+            return
+        }
+        guard let bridge = engineBridge else { return }
+        let resp = bridge.processKey(
+            asciiChar: ascii,
+            keyCode: 0,
+            shift: shifted,
+            secureInput: false,
+            touchNeighbors: neighbors
+        )
+        applyEngineResponse(resp, fallbackInsert: resp.handled ? nil : String(UnicodeScalar(ascii)))
+    }
+
+    private func handleSymbolTap(_ text: String) {
+        if isSecureTextField {
+            textDocumentProxy.insertText(text)
+            return
+        }
+        // Single ASCII punctuation routes through engine for smart punctuation & preedit auto-commit.
+        if text.utf8.count == 1, let byte = text.utf8.first, let bridge = engineBridge {
+            let resp = bridge.processKey(asciiChar: byte, keyCode: 0, shift: false, secureInput: false)
+            applyEngineResponse(resp, fallbackInsert: resp.handled ? nil : text)
+            return
+        }
+        flushMarkedPreeditIfNeeded()
+        textDocumentProxy.insertText(text)
+        syncSurroundingContext()
+    }
+
+    private func handleSpaceTap() {
+        if isSecureTextField {
+            textDocumentProxy.insertText(" ")
+            return
+        }
+        guard let bridge = engineBridge else {
+            textDocumentProxy.insertText(" ")
+            return
+        }
+        let resp = bridge.processKey(asciiChar: 0x20, keyCode: 0x31, shift: false, secureInput: false)
+        applyEngineResponse(resp, fallbackInsert: resp.handled ? nil : " ")
+    }
+
+    private func handleReturnTap() {
+        if isSecureTextField {
+            textDocumentProxy.insertText("\n")
+            return
+        }
+        guard let bridge = engineBridge else {
+            textDocumentProxy.insertText("\n")
+            return
+        }
+        let resp = bridge.processKey(asciiChar: 0x0D, keyCode: 0x24, shift: false, secureInput: false)
+        applyEngineResponse(resp, fallbackInsert: resp.handled ? nil : "\n")
+    }
+
+    private func handleBackspaceTap(deleteWord: Bool) {
+        if isSecureTextField {
+            textDocumentProxy.deleteBackward()
+            return
+        }
+        if !lastResponse.preeditText.isEmpty, let bridge = engineBridge {
+            let resp = bridge.processKey(asciiChar: 0, keyCode: 0x33, shift: false, secureInput: false)
+            applyEngineResponse(resp, fallbackInsert: nil)
+            return
+        }
+        if deleteWord, let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty {
+            let charsToDelete = countTrailingWordCharacters(in: before)
+            for _ in 0..<max(1, charsToDelete) {
+                textDocumentProxy.deleteBackward()
+            }
+        } else {
+            textDocumentProxy.deleteBackward()
+        }
+        if let bridge = engineBridge {
+            let _ = bridge.processKey(asciiChar: 0, keyCode: 0x33, shift: false, secureInput: false)
+        }
+    }
+
+    private func countTrailingWordCharacters(in text: String) -> Int {
+        var count = 0
+        var seenNonSpace = false
+        for ch in text.reversed() {
+            if ch.isWhitespace {
+                if seenNonSpace { break }
+                count += 1
+            } else {
+                seenNonSpace = true
+                count += 1
+                // Stop after 4 CJK chars per burst so long-press delete stays controllable.
+                if count >= 4 && !ch.isASCII { break }
+            }
+        }
+        return max(1, count)
+    }
+
+    private func selectCandidate(at index: Int) {
+        guard let bridge = engineBridge else { return }
+        let resp = bridge.selectCandidate(at: index)
+        setGridExpanded(false)
+        applyEngineResponse(resp, fallbackInsert: nil)
+    }
+
+    private func acceptGhostSuggestion() {
+        guard let bridge = engineBridge else { return }
+        let resp = bridge.processKey(asciiChar: 0x09, keyCode: 0x30, shift: false, secureInput: false)
+        applyEngineResponse(resp, fallbackInsert: nil)
+    }
+
+    private func toggleEnglishMode() {
+        guard let bridge = engineBridge else { return }
+        let resp = bridge.toggleEnglishMode()
+        setGridExpanded(false)
+        applyEngineResponse(resp, fallbackInsert: nil)
+    }
+
+    private func togglePunctuation() {
+        guard let bridge = engineBridge else { return }
+        let resp = bridge.togglePunctuation()
+        qwertyView.isChinesePunctuation = resp.chinesePunctuation
+        applyEngineResponse(resp, fallbackInsert: nil)
+    }
+
+    private func toggleCandidateGrid() {
+        setGridExpanded(!isGridExpanded)
+    }
+
+    private func setGridExpanded(_ expanded: Bool) {
+        isGridExpanded = expanded && !lastResponse.candidates.isEmpty
+        gridOverlay.isHidden = !isGridExpanded
+        if isGridExpanded {
+            gridOverlay.update(
+                candidates: lastResponse.candidates,
+                hasMorePages: lastResponse.totalPages > 1
+            )
+        }
+        refreshUI()
+    }
+
+    private func advanceCandidatePage() {
+        guard let bridge = engineBridge else { return }
+        let resp = bridge.nextCandidatePage()
+        lastResponse = resp
+        gridOverlay.update(
+            candidates: resp.candidates,
+            hasMorePages: resp.totalPages > 1
+        )
+        refreshUI()
+    }
+
+    private func applyEngineResponse(_ resp: ChimeEngineResponse, fallbackInsert: String?) {
+        if resp.replacePrevChars > 0 {
+            for _ in 0..<resp.replacePrevChars {
+                textDocumentProxy.deleteBackward()
+            }
+        }
+        if !resp.committedText.isEmpty {
+            textDocumentProxy.insertText(resp.committedText)
+        } else if let fallback = fallbackInsert, !fallback.isEmpty {
+            textDocumentProxy.insertText(fallback)
+        }
+        lastResponse = resp
+        if resp.candidates.isEmpty && isGridExpanded {
+            isGridExpanded = false
+            gridOverlay.isHidden = true
+        }
+        refreshUI()
+    }
+
+    private func flushMarkedPreeditIfNeeded() {
+        guard !lastResponse.preeditText.isEmpty, let bridge = engineBridge else { return }
+        let resp = bridge.commitCompositionIfActive()
+        if !resp.committedText.isEmpty {
+            textDocumentProxy.insertText(resp.committedText)
+        }
+        lastResponse = .empty
+        setGridExpanded(false)
+    }
+
+    private func refreshUI() {
+        qwertyView.isEnglishMode = lastResponse.inlineEnglishMode
+        candidateBar.update(
+            response: lastResponse,
+            settings: settings,
+            isSecureEntry: isSecureTextField,
+            isGridExpanded: isGridExpanded
+        )
+    }
+
+    // MARK: - Cross-Process Offline Voice Handoff (Mode A: DES-359 §5.2)
+
+    private func launchHostVoiceDictation() {
+        guard !isSecureTextField else { return }
+        guard hasFullAccess else {
+            candidateBar.showTransientHint("离线语音需在「设置 → 键盘 → Chime」开启允许完全访问")
+            return
+        }
+        flushMarkedPreeditIfNeeded()
+        openURLViaResponderChain(ChimeAppGroup.dictateURL)
+    }
+
+    private func consumePendingVoiceHandoffIfSafe() {
+        guard !isSecureTextField, hasFullAccess else { return }
+        guard let payload = VoiceHandoffStore.consumePending() else { return }
+        textDocumentProxy.insertText(payload.finalText)
+        engineBridge?.recordVoiceCommit(payload.finalText)
+        syncSurroundingContext()
+    }
+
+    /// Standard documented iOS App Extension responder-chain URL handoff to open `chime://dictate`
+    /// inside host `Chime.app` without referencing unavailable `UIApplication.shared`.
+    private func openURLViaResponderChain(_ url: URL) {
+        var responder: UIResponder? = self
+        let selector = NSSelectorFromString("openURL:")
+        while let current = responder {
+            if current.responds(to: selector) {
+                _ = current.perform(selector, with: url)
+                return
+            }
+            responder = current.next
+        }
+    }
+}

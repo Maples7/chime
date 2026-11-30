@@ -97,6 +97,12 @@ impl UserStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
+        #[cfg(target_os = "ios")]
+        {
+            // Strict Jetsam safeguard (`DES-359 §4.1`): cap SQLite page cache at 1 MiB inside
+            // iOS keyboard extensions.
+            let _ = conn.execute_batch("PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;");
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -821,6 +827,18 @@ impl UserStore {
     #[must_use]
     pub fn habit_count(&self) -> usize {
         self.habits.len()
+    }
+
+    /// Reclaims transient `SQLite` page-cache and WAL memory on low-memory warnings (critical for
+    /// staying well under the iOS keyboard extension Jetsam ceiling).
+    pub fn trim_memory(&self) {
+        if let Some(conn) = &self.conn {
+            let _ = conn.execute_batch(
+                "PRAGMA cache_size = -1024;
+                 PRAGMA shrink_memory;
+                 PRAGMA wal_checkpoint(PASSIVE);",
+            );
+        }
     }
 
     /// Clears all learned personal word habits, negative feedback overrides, per-app affinities,

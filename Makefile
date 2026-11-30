@@ -46,7 +46,7 @@ else \
 fi
 endef
 
-.PHONY: build test lint fmt build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos paper paper-arxiv clean
+.PHONY: build test lint fmt build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv clean
 
 build:
 	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --workspace --all-targets
@@ -346,6 +346,35 @@ install-macos: macos-bundle
 	@sleep 0.4
 	@/usr/bin/open -g -a "$(HOME)/Library/Input Methods/Chime.app"
 	@echo "Installed and restarted Chime 拼音 v$(VERSION) at ~/Library/Input Methods/Chime.app"
+
+ios-rust-ime:
+	@bash ios/Scripts/build_xcframework.sh ime
+
+ios-rust-voice:
+	@bash ios/Scripts/build_xcframework.sh voice
+
+ios-stage-dict:
+	@mkdir -p ios/Resources
+	@if [ -f "$(CORE_DICT)" ]; then \
+		cp "$(CORE_DICT)" ios/Resources/core.imedict; \
+		echo "Staged ios/Resources/core.imedict from $(CORE_DICT)"; \
+	elif [ -f "$(CURDIR)/../chime/dist/core.imedict" ]; then \
+		cp "$(CURDIR)/../chime/dist/core.imedict" ios/Resources/core.imedict; \
+		echo "Staged ios/Resources/core.imedict from sibling checkout ../chime/dist/core.imedict"; \
+	else \
+		echo "Notice: dist/core.imedict not found; iOS build will use built-in seed lexicon until 'make build-core-dict' is run."; \
+	fi
+
+ios-gen: ios-rust-ime ios-stage-dict
+	@cd ios && xcodegen generate
+
+ios-build-sim: ios-gen
+	@xcodebuild -project ios/Chime.xcodeproj -scheme Chime -sdk iphonesimulator \
+		-destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+
+ios-build-device: ios-gen
+	@xcodebuild -project ios/Chime.xcodeproj -scheme Chime -sdk iphoneos \
+		-destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 
 paper:
 	@typst compile paper/chime-paper.typ paper/chime-paper.pdf
