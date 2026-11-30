@@ -92,12 +92,12 @@
     text(size: 10pt, weight: "bold", fill: violet)[$arrow.r$],
     arch-box(
       "4. Unified Metal Runtime",
-      "Text + Opt. ASR",
+      "Text + Voice Deliver",
       [
         • Single-actor GPU execution\
         • Keystroke preemption\
-        • Opt. `Qwen3-ASR` (`a4e8d4`)\
-        • Batched AuT + `async_eval`\
+        • `Qwen3-ASR` (`a4e8d4`, 470 MB)\
+        • Two-Pass Self-Deliver (`0 MB`)\
         • 100% offline execution
       ],
       emerald-soft,
@@ -114,7 +114,7 @@
   )[
     #set par(justify: true, leading: 0.42em)
     #text(size: 6.95pt, fill: ink)[
-      *Unified Mixed-Precision & Representation-Sharing Principle*: Across both 12-layer Tier-1 (`e8_l4`, 139.6 MB) and optional `Qwen3-ASR-0.6B` (`a4e8d4`, 526.9 MB), protecting tied `embed_tokens/lm_head` at 8-bit while quantizing transformer blocks to 4-bit preserves rare-token fidelity. Reusing Tier-1's final hidden state $h_t$ powers `EAGLE-1L` and `SmartPunct` with zero keystroke-path overhead, while margin-gated `14B-BI-16L` QAT escalates only 14.5% of uncertain queries.
+      *Unified Mixed-Precision & Representation-Sharing Principle*: Across both 12-layer Tier-1 (`e8_l4`, 139.6 MB) and `Qwen3-ASR-0.6B` (`a4e8d4`, 470.0 MB after lossless 120K vocab pruning), protecting tied `embed_tokens/lm_head` at 8-bit while quantizing transformer blocks to 4-bit preserves rare-token fidelity. Reusing Tier-1's hidden state $h_t$ powers `EAGLE-1L` and `SmartPunct`, while reusing the resident 28L ASR decoder powers two-pass `mode: deliver` voice rewriting at *0 MB* extra RAM.
     ]
   ]
 ]
@@ -624,3 +624,76 @@
     ],
   )
 }
+
+// ─── Figure 5: Same-Model Two-Pass Self-Deliver (Chime Deliver Protocol v1) ───
+#let fig-voice-deliver() = block(
+  width: 100%,
+  stroke: 0.6pt + border-col,
+  radius: 6pt,
+  inset: 8.5pt,
+  fill: white,
+)[
+  #set par(justify: false, leading: 0.42em)
+  #show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.89em)
+  #grid(
+    columns: (1.28fr, 10pt, 1.38fr, 10pt, 1.34fr),
+    align: (left + horizon, center + horizon, left + horizon, center + horizon, left + horizon),
+    arch-box(
+      "Pass 1: Pure Acoustic Draft",
+      "18L AuT + 28L Dec · ~82 ms flush",
+      [
+        • Input: 16 kHz PCM + compact `terms:`\
+        • *Strictly isolated* from `prev:` / prose\
+        • Zero silence echo (`SilEcho = 0/10`)\
+        • `LocalAgreement-2` `StreamCache`\
+        • Reused on flush (`2.09×` speedup)\
+        • Emits raw spoken draft (incl. >16 s rolls)
+      ],
+      teal-soft,
+      teal,
+    ),
+    text(size: 10pt, weight: "bold", fill: teal)[$arrow.r$],
+    arch-box(
+      "Pass 2: Self-Deliver (mode: deliver)",
+      "Same 28L Dec · 0 MB RAM · 22–65 ms",
+      [
+        • *Skips `AuT`* (text-only prefill + decode)\
+        • Full global view: `(terms, prev, draft)`\
+        • `prev`: 1–3 intact sentences ($<= 160$ UTF-16)\
+        • Holistic written polish & pause smoothing\
+        • Implicit restatement & hedge collapse\
+        • Hard-negative disagreement protection
+      ],
+      violet-soft,
+      violet,
+    ),
+    text(size: 10pt, weight: "bold", fill: violet)[$arrow.r$],
+    arch-box(
+      "MECE 3-Action Client Commit",
+      "Zero-Flicker & Safety-Guarded",
+      [
+        • `[APPEND]`: insert polished written text\
+        • `[REWRITE]`: minimal UTF-16 suffix diff\
+        #h(6pt) (entity fix, slot edit, rollback, delete)\
+        • `[NOOP]`: silent abort; `prev` untouched\
+        • Guard: `allow_rewrite=false` $arrow.r$ Append\
+        • Feeds entity diffs back to local store
+      ],
+      emerald-soft,
+      emerald,
+    ),
+  )
+  #v(5.2pt)
+  #block(
+    width: 100%,
+    fill: amber-soft,
+    stroke: (thickness: 0.6pt, paint: amber, dash: "dashed"),
+    radius: 4pt,
+    inset: (x: 8pt, y: 4.2pt),
+  )[
+    #set par(justify: true, leading: 0.42em)
+    #text(size: 6.95pt, fill: ink)[
+      *Closed-Loop Offline Personal Voice Bias Memory*: Four zero-cloud signals continuously feed one local SQLite bias table (`terms:`): *(1)* `[REWRITE]` token-boundary entity diffs (`F1` $arrow.r$ `Fn`), *(2)* Selection-as-Replace overrides, *(3)* passive 20 s keyboard Backspace+retype phonetic repairs, and *(4)* pre-speech surrounding-document high-information entity extraction (`log P < -4.25` or OOV).
+    ]
+  ]
+]
