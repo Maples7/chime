@@ -67,6 +67,18 @@ public struct VoiceHotkeySpec: Sendable, Equatable {
     }
 }
 
+/// Decoded flight-recorder telemetry from `chime_voice_snapshot`.
+struct VoiceDebugTraceDTO: Decodable {
+    let pass1_draft: String?
+    let rag_terms: [String]?
+    let pass2_raw: String?
+    let noop_guarded: Bool?
+    let pass1_ms: UInt64?
+    let pass2_ms: UInt64?
+    let audio_ms: UInt64?
+    let wav_path: String?
+}
+
 /// Decoded JSON snapshot from `chime_voice_snapshot`.
 struct VoiceSnapshotDTO: Decodable {
     let state: String
@@ -80,6 +92,7 @@ struct VoiceSnapshotDTO: Decodable {
     let replace_prev: Bool?
     let noop: Bool?
     let native_written: Bool?
+    let debug: VoiceDebugTraceDTO?
 }
 
 /// Extracts mono `f32` PCM from any hardware audio format (1..N channels, float32/int16/int32,
@@ -462,6 +475,10 @@ public final class ChimeVoiceController {
     /// in `.finishing`, so the user never has to release and press `Fn` a second time.
     private var pendingReArmSpec: VoiceHotkeySpec?
     private var finishStartedAt: CFAbsoluteTime?
+    /// Counts consecutive 33 ms poll ticks where `CGEventSource` reports the hotkey up so a single
+    /// macOS `Fn` flag flicker never prematurely cuts off mid-sentence recording.
+    private var missedHoldPollCount = 0
+    private var currentStopReason = "fn_up"
     private var armTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private struct RecentVoiceCommit {
@@ -552,7 +569,7 @@ public final class ChimeVoiceController {
             }
         case .recording:
             if !down {
-                finishRecording()
+                finishRecording(reason: "fn_up")
             }
         case .finishing:
             if down && !otherHeld {
@@ -610,7 +627,18 @@ public final class ChimeVoiceController {
     public func controllerDeactivated(_ key: ObjectIdentifier) {
         cancelArming()
         if let target, target.key == key, phase != .idle {
-            // Preserve recognized text on unexpected focus loss instead of silently dropping it.
+            // Transient focus/popover redraws in Chromium/Electron/WebViews can fire
+            // `deactivateServer` while the user is STILL physically holding `Fn`. Never cut off
+            // active recording mid-sentence when the physical hotkey is still held!
+            if phase == .recording, let spec = activeSpec {
+                let cgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
+                let held = NSEvent.ModifierFlags(rawValue: cgRaw)
+                if spec.isDown(keyCode: 0, flags: held, hardwareRawFlags: cgRaw, previousDown: true) {
+                    voiceLog.info("ignoring transient controllerDeactivated while hotkey still held")
+                    return
+                }
+            }
+            // Preserve recognized text on genuine focus loss instead of silently dropping it.
             let latest = handle.flatMap { snapshot($0) }
             if let chunks = latest?.commit_chunks, !chunks.isEmpty {
                 commitRollingChunks(chunks)
@@ -619,7 +647,13 @@ public final class ChimeVoiceController {
             if let handle {
                 chime_voice_cancel(handle)
             }
-            endSession(commit: rescue, error: nil, limitReached: latest?.limit_reached ?? false)
+            currentStopReason = "focus_lost"
+            endSession(
+                commit: rescue,
+                error: nil,
+                limitReached: latest?.limit_reached ?? false,
+                debugTrace: latest?.debug
+            )
         }
     }
 
@@ -899,8 +933,10 @@ public final class ChimeVoiceController {
         return preceding == recent.text
     }
 
-    private func finishRecording() {
+    private func finishRecording(reason: String = "fn_up") {
         guard phase == .recording else { return }
+        currentStopReason = reason
+        missedHoldPollCount = 0
         finishStartedAt = CFAbsoluteTimeGetCurrent()
         capture.stop()
         if let handle {
@@ -915,6 +951,7 @@ public final class ChimeVoiceController {
         if let handle {
             chime_voice_cancel(handle)
         }
+        currentStopReason = "esc_cancel"
         endSession(commit: nil, error: nil, limitReached: false)
     }
 
@@ -1016,12 +1053,43 @@ public final class ChimeVoiceController {
         return (dropUtf16, insertSuffix)
     }
 
+    private func emitFlightRecorderLog(
+        controllerKey: ObjectIdentifier?,
+        stopReason: String,
+        prevCommit: String,
+        finalText: String,
+        debugTrace: VoiceDebugTraceDTO?
+    ) {
+        let payload: [String: Any] = [
+            "stop_reason": stopReason,
+            "audio_ms": debugTrace?.audio_ms ?? 0,
+            "pass1_ms": debugTrace?.pass1_ms ?? 0,
+            "pass2_ms": debugTrace?.pass2_ms ?? 0,
+            "pass1_draft": debugTrace?.pass1_draft ?? "",
+            "rag_terms": (debugTrace?.rag_terms ?? []).joined(separator: ", "),
+            "prev_commit": prevCommit,
+            "pass2_raw": debugTrace?.pass2_raw ?? "",
+            "final_text": finalText,
+            "noop_guarded": debugTrace?.noop_guarded ?? false,
+            "wav_path": debugTrace?.wav_path ?? "",
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let json = String(data: data, encoding: .utf8)
+        {
+            ChimeEngineBridge.shared.recordVoiceDebugEvent(
+                controllerKey: controllerKey,
+                payloadJSON: json
+            )
+        }
+    }
+
     private func endSession(
         commit text: String?,
         replacePrev: Bool = false,
         noop: Bool = false,
         error: String?,
-        limitReached: Bool
+        limitReached: Bool,
+        debugTrace: VoiceDebugTraceDTO? = nil
     ) {
         pollTask?.cancel()
         pollTask = nil
@@ -1037,8 +1105,11 @@ public final class ChimeVoiceController {
         let nativeWritten = activeNativeWritten
         let pendingSpec = pendingReArmSpec
         let finishStart = finishStartedAt
+        let stopReason = limitReached ? "limit_reached" : (error != nil ? "audio_error" : (noop ? "noop" : currentStopReason))
         pendingReArmSpec = nil
         finishStartedAt = nil
+        missedHoldPollCount = 0
+        currentStopReason = "fn_up"
         target = nil
         activeSpec = nil
         activePrevCommit = nil
@@ -1047,13 +1118,20 @@ public final class ChimeVoiceController {
         phase = .idle
         if let finishStart {
             let ms = Int(((CFAbsoluteTimeGetCurrent() - finishStart) * 1000.0).rounded())
-            voiceLog.info("voice dictation finalized in \(ms, privacy: .public) ms")
+            voiceLog.info("voice dictation finalized in \(ms, privacy: .public) ms (reason=\(stopReason, privacy: .public))")
         }
 
         // `[NOOP]`: user explicitly aborted the current draft (`算了没事` / `不用写了`).
         // Clear any temporary marked preview without inserting anything and keep `lastVoiceCommit`
         // completely intact!
         if noop && priorCommitted.isEmpty {
+            emitFlightRecorderLog(
+                controllerKey: targetKey,
+                stopReason: "noop",
+                prevCommit: prevCommit?.text ?? "",
+                finalText: "",
+                debugTrace: debugTrace
+            )
             if let client, hasMarkedText {
                 client.setMarkedText(
                     "",
@@ -1083,6 +1161,14 @@ public final class ChimeVoiceController {
         } else {
             rawCommitted
         }
+        let loggedFinal = joinSegment(priorCommitted, committed)
+        emitFlightRecorderLog(
+            controllerKey: targetKey,
+            stopReason: stopReason,
+            prevCommit: prevCommit?.text ?? "",
+            finalText: loggedFinal,
+            debugTrace: debugTrace
+        )
 
         let isInPlaceReplace = replacePrev && prevCommit != nil && priorCommitted.isEmpty
         var deletedPrevious = false
@@ -1255,14 +1341,21 @@ public final class ChimeVoiceController {
         if let chunks = snap.commit_chunks, !chunks.isEmpty {
             commitRollingChunks(chunks)
         }
-        // Safety net if key-up event was missed by client app.
+        // Safety net if key-up event was missed by client app — require 3 consecutive missed
+        // 33 ms polls (~100 ms) so a single macOS `Fn`/Globe modifier flag flicker never cuts off
+        // recording mid-sentence while the user is still holding `Fn`.
         if phase == .recording, let spec = activeSpec {
             let cgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
             let held = NSEvent.ModifierFlags(rawValue: cgRaw)
-            if !spec.isDown(keyCode: 0, flags: held, hardwareRawFlags: cgRaw, previousDown: true) {
-                hotkeyDown = false
-                holdDisarmed = false
-                finishRecording()
+            if spec.isDown(keyCode: 0, flags: held, hardwareRawFlags: cgRaw, previousDown: true) {
+                missedHoldPollCount = 0
+            } else {
+                missedHoldPollCount += 1
+                if missedHoldPollCount >= 3 {
+                    hotkeyDown = false
+                    holdDisarmed = false
+                    finishRecording(reason: "poll_fn_up")
+                }
             }
         }
         if phase == .recording && snap.state == "finishing" {
@@ -1284,7 +1377,8 @@ public final class ChimeVoiceController {
                 replacePrev: isReplace,
                 noop: isNoop,
                 error: snap.error,
-                limitReached: snap.limit_reached
+                limitReached: snap.limit_reached,
+                debugTrace: snap.debug
             )
             return false
         case "cancelled":

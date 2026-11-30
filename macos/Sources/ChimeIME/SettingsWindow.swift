@@ -601,6 +601,7 @@ struct ChimeSettingsView: View {
 
                 Toggle("边说边流式出字（录音时实时预览，松键输出完整标点稿）", isOn: $config.voice.live_preview)
                 Toggle("个人词库与语境偏置（注入本地常用实体与近期上下文，提升专名识别）", isOn: $config.voice.context_biasing)
+                Toggle("Debug 飞行记录模式（本地留存最近 200 条 WAV 与转写全链路日志，用于打分与微调）", isOn: $config.voice.debug_mode)
 
                 Text("按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；空闲 2 分钟自动退出推理子进程，100% 释放统一内存。")
                     .font(.caption)

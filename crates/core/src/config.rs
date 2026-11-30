@@ -69,6 +69,7 @@ pub enum ShiftCommitMode {
 /// reclaim 100% of downloaded voice storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VoiceConfig {
     /// Master switch for hold-to-talk offline voice dictation (default `false`).
     pub enabled: bool,
@@ -86,6 +87,9 @@ pub struct VoiceConfig {
     /// Optional user-defined spoken filler words/phrases (comma/newline separated) evaluated under
     /// `written_polish` via resident `BI-12L` semantic scoring.
     pub custom_fillers: String,
+    /// Local flight-recorder debug mode: persists per-utterance 16 kHz WAV audio + full Pass 1 /
+    /// RAG / Pass 2 traces in local SQLite (`user_store.db`) for offline scoring and fine-tuning.
+    pub debug_mode: bool,
 }
 
 impl Default for VoiceConfig {
@@ -98,6 +102,7 @@ impl Default for VoiceConfig {
             max_record_secs: 600,
             output_style: "light_clean".to_string(),
             custom_fillers: String::new(),
+            debug_mode: false,
         }
     }
 }

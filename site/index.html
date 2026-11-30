@@ -13,7 +13,7 @@
       <a class="brand" href="#">
         <span class="brand-badge">中</span>
         <span class="brand-text">Chime <span class="brand-sub">拼音</span></span>
-        <span class="version-pill">v0.18.2</span>
+        <span class="version-pill" id="version-pill">v0.20.0</span>
       </a>
       <nav class="nav-links">
         <a href="#demo" data-i18n="nav.demo">交互演示</a>
@@ -35,12 +35,12 @@
           <p class="eyebrow" data-i18n="hero.eyebrow">macOS 14+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0</p>
           <h1 data-i18n="hero.title">139.6 MB 十二层 SNLM 单模型破 94%，+481 MB Tier-2 盲测冲上 94.55%。</h1>
           <p class="lead" data-i18n="hero.lead">
-            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法（Rust + Swift 6）。<code>v0.18.0</code> 在 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>基础上新增<strong>动态个人实体直注 <code>Route A</code></strong>、<strong>半简拼解码</strong>与<strong>中英混输纠错</strong>，纯单模型盲测首次突破 <strong>94.06%</strong>（<code>code_switch_mixed +5.08%</code>）；挂载 <strong>481 MB <code>14B-BI-16L</code></strong> 可选 Tier-2 后，盲测刷新历史新高 <strong>94.55%</strong>（<code>MRR 0.9560</code>）。
+            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法与离线语音听写引擎（Rust + Swift 6）。键盘侧基于 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>实现纯单模型盲测 <strong>94.06%</strong>，挂载 <strong>481 MB <code>14B-BI-16L</code></strong> Tier-2 达 <strong>94.55%</strong>（<code>MRR 0.9560</code>）；<code>v0.20.0</code> 全新引入 <strong>Chime Deliver Protocol v1</strong> 离线双语语音（<code>Qwen3-ASR-0.6B</code> 同模型两阶段自交付，<strong>0 MB</strong> 额外内存、零静音回声、闭环个人词库偏置与 <code>1.91×</code> 投机解码加速）。
           </p>
           <div class="cta-row">
             <a class="btn btn-primary" id="dl-pkg" href="https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg">
               <span class="btn-main" data-i18n="hero.dlPkg">下载 macOS 安装包 (.pkg)</span>
-              <span class="btn-meta">Chime v0.18.2 · Apple Notarized · 154 MB · macOS 14+ 全兼容</span>
+              <span class="btn-meta" id="dl-pkg-meta">Chime v0.20.0 · Apple Notarized · macOS 14+ 全兼容</span>
             </a>
             <a class="btn btn-secondary" id="dl-zip" href="https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip">
               <span class="btn-main" data-i18n="hero.dlZip">便携版 Chime.app (.zip)</span>
@@ -364,7 +364,7 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
 
   <footer class="footer">
     <div class="container footer-inner">
-      <p>Chime 拼音 v0.18.2 · Dual-licensed under MIT OR Apache-2.0 · Built with Rust, Swift 6 &amp; MLX Metal.</p>
+      <p><span id="footer-version">Chime 拼音 v0.20.0</span> · Dual-licensed under MIT OR Apache-2.0 · Built with Rust, Swift 6 &amp; MLX Metal.</p>
       <p class="footer-links">
         <a href="https://github.com/tyrchen/chime/releases" target="_blank" rel="noopener">GitHub Releases</a>
         <span>·</span>

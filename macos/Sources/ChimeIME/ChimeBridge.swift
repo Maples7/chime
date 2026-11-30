@@ -162,6 +162,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
     public var max_record_secs: UInt64
     public var output_style: String
     public var custom_fillers: String
+    public var debug_mode: Bool
 
     public static let `default` = ChimeVoiceConfigDTO(
         enabled: false,
@@ -170,7 +171,8 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         context_biasing: true,
         max_record_secs: 600,
         output_style: "light_clean",
-        custom_fillers: ""
+        custom_fillers: "",
+        debug_mode: false
     )
 
     public init(
@@ -180,7 +182,8 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         context_biasing: Bool = true,
         max_record_secs: UInt64 = 600,
         output_style: String = "light_clean",
-        custom_fillers: String = ""
+        custom_fillers: String = "",
+        debug_mode: Bool = false
     ) {
         self.enabled = enabled
         self.hotkey = hotkey
@@ -189,6 +192,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         self.max_record_secs = max_record_secs
         self.output_style = output_style
         self.custom_fillers = custom_fillers
+        self.debug_mode = debug_mode
     }
 
     public init(from decoder: Decoder) throws {
@@ -201,6 +205,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         self.max_record_secs = try c.decodeIfPresent(UInt64.self, forKey: .max_record_secs) ?? d.max_record_secs
         self.output_style = try c.decodeIfPresent(String.self, forKey: .output_style) ?? d.output_style
         self.custom_fillers = try c.decodeIfPresent(String.self, forKey: .custom_fillers) ?? d.custom_fillers
+        self.debug_mode = try c.decodeIfPresent(Bool.self, forKey: .debug_mode) ?? d.debug_mode
     }
 }
 
@@ -947,6 +952,19 @@ public final class ChimeEngineBridge {
             newText.withCString { newC in
                 chime_voice_record_correction(handle, sid, oldC, newC)
             }
+        }
+    }
+
+    /// Persists a structured flight-recorder voice debug event (`voice_debug_log` +
+    /// `input_timeline`) into local SQLite (`user_store.db`).
+    public func recordVoiceDebugEvent(
+        controllerKey: ObjectIdentifier?,
+        payloadJSON: String
+    ) {
+        guard let handle, !payloadJSON.isEmpty else { return }
+        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        payloadJSON.withCString { cStr in
+            chime_voice_record_debug_event(handle, sid, cStr)
         }
     }
 

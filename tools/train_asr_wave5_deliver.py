@@ -182,6 +182,10 @@ def main() -> None:
     parser.add_argument("--soup-paths", type=str, default="")
     parser.add_argument("--force-soup", action="store_true")
     parser.add_argument("--extra-audio-manifest", type=Path, default=None)
+    parser.add_argument("--extra-deliver-jsonl", type=Path, default=None)
+    parser.add_argument("--extra-deliver-repeat", type=int, default=1)
+    parser.add_argument("--unfreeze-audio-qat", action="store_true")
+    parser.add_argument("--audio-qat-lr-scale", type=float, default=0.3)
     args = parser.parse_args()
 
     device = torch.device("cuda")
@@ -251,6 +255,18 @@ def main() -> None:
         for ln in (args.deliver_data / "train_deliver.jsonl").read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
+    if args.extra_deliver_jsonl is not None and args.extra_deliver_jsonl.is_file():
+        extra_deliv = [
+            json.loads(ln)
+            for ln in args.extra_deliver_jsonl.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        rep = max(1, int(args.extra_deliver_repeat))
+        deliver_train.extend(extra_deliv * rep)
+        print(
+            f"[Wave5 Data] Mixed {len(extra_deliv)} x {rep} = {len(extra_deliv) * rep} extra deliver rows from {args.extra_deliver_jsonl}",
+            flush=True,
+        )
     deliver_eval = [
         json.loads(ln)
         for ln in (args.deliver_data / "eval_deliver.jsonl").read_text(encoding="utf-8").splitlines()
@@ -719,15 +735,38 @@ def main() -> None:
             copy_into_qat_wrapped(best_sd_cpu)
 
     audio_ids = {id(p) for p in student.thinker.audio_tower.parameters()}
-    qat_params = []
+    audio_qat_params = []
+    dec_qat_params = []
     for p in student.thinker.parameters():
         if id(p) in audio_ids:
-            p.requires_grad_(False)
+            if args.unfreeze_audio_qat:
+                p.requires_grad_(True)
+                audio_qat_params.append(p)
+            else:
+                p.requires_grad_(False)
         else:
             p.requires_grad_(True)
-            qat_params.append(p)
+            dec_qat_params.append(p)
 
-    opt_qat = torch.optim.AdamW(qat_params, lr=args.qat_lr, weight_decay=0.01, betas=(0.9, 0.95))
+    qat_params = dec_qat_params + audio_qat_params
+    if args.unfreeze_audio_qat:
+        audio_lr = args.qat_lr * float(args.audio_qat_lr_scale)
+        print(
+            f"[Wave5 Phase 2] Joint Encoder-Decoder QAT ENABLED: "
+            f"decoder={sum(p.numel() for p in dec_qat_params)/1e6:.2f}M (lr={args.qat_lr:.2e}), "
+            f"audio_tower={sum(p.numel() for p in audio_qat_params)/1e6:.2f}M (lr={audio_lr:.2e})",
+            flush=True,
+        )
+        opt_qat = torch.optim.AdamW(
+            [
+                {"params": dec_qat_params, "lr": args.qat_lr},
+                {"params": audio_qat_params, "lr": audio_lr},
+            ],
+            weight_decay=0.01,
+            betas=(0.9, 0.95),
+        )
+    else:
+        opt_qat = torch.optim.AdamW(dec_qat_params, lr=args.qat_lr, weight_decay=0.01, betas=(0.9, 0.95))
     def qat_lr_fn(s: int) -> float:
         prog = float(s) / float(max(1, args.qat_steps))
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))

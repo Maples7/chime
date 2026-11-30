@@ -573,6 +573,32 @@ pub unsafe extern "C" fn chime_voice_record_correction(
         .record_voice_correction(session_id, &old_s, &new_s, current_epoch_secs());
 }
 
+/// Records a structured voice flight-recorder debug event (`voice_debug_log` + `input_timeline`)
+/// in local `SQLite` (`user_store.db`).
+///
+/// # Safety
+///
+/// `engine` must be valid; `payload_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_record_debug_event(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    payload_json: *const c_char,
+) {
+    if engine.is_null() || payload_json.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees valid NUL-terminated C string.
+    let json_s = unsafe { CStr::from_ptr(payload_json) }.to_string_lossy();
+    // SAFETY: `engine` is valid and exclusively accessed on main thread.
+    let eng = unsafe { &mut *engine };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    eng.inner
+        .record_voice_debug_event_json(session_id, &json_s, now_ms);
+}
+
 /// Frees a C string returned by any `chime_*` FFI function.
 ///
 /// # Safety

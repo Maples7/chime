@@ -244,6 +244,7 @@ name = "chime-voice"
 version = "0.20.0"
 dependencies = [
  "mlx-rs",
+ "pinyin",
  "serde",
  "serde_json",
  "tempfile",

@@ -135,6 +135,32 @@ impl UserStore {
                  committed_surface TEXT NOT NULL,
                  app_bundle_id TEXT NOT NULL,
                  created_secs INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS voice_debug_log (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 created_ms INTEGER NOT NULL,
+                 app_bundle_id TEXT NOT NULL,
+                 stop_reason TEXT NOT NULL,
+                 audio_ms INTEGER NOT NULL,
+                 pass1_ms INTEGER NOT NULL,
+                 pass2_ms INTEGER NOT NULL,
+                 pass1_draft TEXT NOT NULL,
+                 rag_terms TEXT NOT NULL,
+                 prev_commit TEXT NOT NULL,
+                 pass2_raw TEXT NOT NULL,
+                 final_text TEXT NOT NULL,
+                 noop_guarded INTEGER NOT NULL DEFAULT 0,
+                 wav_path TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS input_timeline (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 created_ms INTEGER NOT NULL,
+                 modality TEXT NOT NULL,
+                 app_bundle_id TEXT NOT NULL,
+                 text TEXT NOT NULL,
+                 diff_old TEXT NOT NULL DEFAULT '',
+                 diff_new TEXT NOT NULL DEFAULT '',
+                 voice_log_id INTEGER NOT NULL DEFAULT 0
              );",
         )?;
 
@@ -599,15 +625,19 @@ impl UserStore {
             .collect()
     }
 
-    /// Returns the top active personal entities (both CJK and ASCII/bilingual such as `基座`,
-    /// `瘦金体`, `Fn`, `Chime`, `MLX`) ranked by recency-decayed habit weight for voice ASR
-    /// context biasing.
+    /// Returns active personal entities (both CJK and ASCII/bilingual such as `基座`, `瘦金体`,
+    /// `Fn`, `Chime`, `MLX`) aggregated by `surface` across all Pinyin readings and ranked by
+    /// recency-decayed habit weight for voice ASR context biasing.
     #[must_use]
-    pub fn active_voice_bias_entities(&self, now_secs: u64, limit: usize) -> Vec<String> {
+    pub fn active_voice_bias_entities_scored(
+        &self,
+        now_secs: u64,
+        limit: usize,
+    ) -> Vec<(String, f32)> {
         if limit == 0 || self.habits.is_empty() {
             return Vec::new();
         }
-        let mut ranked: Vec<(f32, String)> = Vec::new();
+        let mut by_surface: HashMap<&str, f32> = HashMap::new();
         for ((_reading, surface), habit) in &self.habits {
             let char_cnt = surface.chars().count();
             if !(2..=24).contains(&char_cnt) {
@@ -617,19 +647,156 @@ impl UserStore {
             if w <= 0.15 {
                 continue;
             }
-            ranked.push((w, surface.clone()));
+            *by_surface.entry(surface.as_str()).or_insert(0.0) += w;
         }
+        let mut ranked: Vec<(f32, String)> = by_surface
+            .into_iter()
+            .map(|(surf, w)| (w, surf.to_string()))
+            .collect();
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut out = Vec::with_capacity(limit.min(ranked.len()));
-        for (_, surf) in ranked {
-            if !out.contains(&surf) {
-                out.push(surf);
-                if out.len() >= limit {
-                    break;
+        ranked.truncate(limit);
+        ranked.into_iter().map(|(w, surf)| (surf, w)).collect()
+    }
+
+    /// Returns the top active personal entity surfaces ranked by aggregated recency-decayed weight.
+    #[must_use]
+    pub fn active_voice_bias_entities(&self, now_secs: u64, limit: usize) -> Vec<String> {
+        self.active_voice_bias_entities_scored(now_secs, limit)
+            .into_iter()
+            .map(|(surf, _)| surf)
+            .collect()
+    }
+
+    /// Returns lifetime personal entities across ALL stored typing habits and custom words (with
+    /// NO recency decay cutoff) aggregated by `surface`, enabling long-distance phonetic recall
+    /// (`受精体 -> 瘦金体`, `圣下门 -> 上下文`) even for terms typed or spoken months earlier.
+    #[must_use]
+    pub fn all_lifetime_personal_entities(&self, limit: usize) -> Vec<(String, f32)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut by_surface: HashMap<&str, f32> = HashMap::new();
+        for ((_reading, surface), habit) in &self.habits {
+            let char_cnt = surface.chars().count();
+            if !(2..=12).contains(&char_cnt) {
+                continue;
+            }
+            // Combine historical weight and commit count so terms typed many times weeks/months
+            // ago never vanish from phonetic recall.
+            #[allow(clippy::cast_precision_loss)]
+            let lifetime_score = habit.weight.max(habit.commit_count as f32);
+            *by_surface.entry(surface.as_str()).or_insert(0.0) += lifetime_score;
+        }
+        for entries in self.custom_words.values() {
+            for (surface, weight) in entries {
+                let char_cnt = surface.chars().count();
+                if !(2..=12).contains(&char_cnt) {
+                    continue;
+                }
+                let entry = by_surface.entry(surface.as_str()).or_insert(0.0);
+                if *entry < *weight {
+                    *entry = *weight;
                 }
             }
         }
-        out
+        let mut ranked: Vec<(f32, String)> = by_surface
+            .into_iter()
+            .map(|(surf, w)| (w, surf.to_string()))
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.truncate(limit);
+        ranked.into_iter().map(|(w, surf)| (surf, w)).collect()
+    }
+
+    /// Persists a voice flight-recorder debug row into `voice_debug_log` (auto-pruned to latest
+    /// `2,000` rows) and returns the inserted `row_id`.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_wrap)]
+    pub fn record_voice_debug_event(
+        &self,
+        created_ms: u64,
+        app_bundle_id: &str,
+        stop_reason: &str,
+        audio_ms: u64,
+        pass1_ms: u64,
+        pass2_ms: u64,
+        pass1_draft: &str,
+        rag_terms: &str,
+        prev_commit: &str,
+        pass2_raw: &str,
+        final_text: &str,
+        noop_guarded: bool,
+        wav_path: &str,
+    ) -> i64 {
+        let Some(conn) = &self.conn else {
+            return 0;
+        };
+        let res = conn.execute(
+            "INSERT INTO voice_debug_log (
+                 created_ms, app_bundle_id, stop_reason, audio_ms, pass1_ms, pass2_ms,
+                 pass1_draft, rag_terms, prev_commit, pass2_raw, final_text, noop_guarded, wav_path
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                created_ms as i64,
+                app_bundle_id,
+                stop_reason,
+                audio_ms as i64,
+                pass1_ms as i64,
+                pass2_ms as i64,
+                pass1_draft,
+                rag_terms,
+                prev_commit,
+                pass2_raw,
+                final_text,
+                i64::from(noop_guarded),
+                wav_path,
+            ],
+        );
+        if res.is_err() {
+            return 0;
+        }
+        let row_id = conn.last_insert_rowid();
+        let _ = conn.execute(
+            "DELETE FROM voice_debug_log WHERE id <= (SELECT MAX(id) - 2000 FROM voice_debug_log)",
+            [],
+        );
+        row_id
+    }
+
+    /// Appends a unified millisecond-precision input timeline event (`keyboard`, `voice`,
+    /// `keyboard_repair`, `voice_repair`) to `input_timeline` (auto-pruned to latest `10,000` rows)
+    /// for offline quality scoring and cross-modal edit-feedback summarization.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_wrap)]
+    pub fn record_timeline_event(
+        &self,
+        created_ms: u64,
+        modality: &str,
+        app_bundle_id: &str,
+        text: &str,
+        diff_old: &str,
+        diff_new: &str,
+        voice_log_id: i64,
+    ) {
+        let Some(conn) = &self.conn else {
+            return;
+        };
+        let _ = conn.execute(
+            "INSERT INTO input_timeline (
+                 created_ms, modality, app_bundle_id, text, diff_old, diff_new, voice_log_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                created_ms as i64,
+                modality,
+                app_bundle_id,
+                text,
+                diff_old,
+                diff_new,
+                voice_log_id,
+            ],
+        );
+        let _ = conn.execute(
+            "DELETE FROM input_timeline WHERE id <= (SELECT MAX(id) - 10000 FROM input_timeline)",
+            [],
+        );
     }
 
     /// Returns the number of learned `(reading, surface)` habits in RAM.

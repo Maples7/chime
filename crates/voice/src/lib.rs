@@ -13,6 +13,7 @@
 mod error;
 mod mel;
 mod model;
+mod phonetic_rag;
 mod postprocess;
 mod protocol;
 mod session;
@@ -29,8 +30,9 @@ pub use crate::{
         AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, VoiceModelConfig,
         VoiceQuantConfig,
     },
+    phonetic_rag::{PhoneticMemoryIndex, normalize_fuzzy_syllable},
     postprocess::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style},
-    protocol::{HostMsg, WorkerMsg},
+    protocol::{HostMsg, VoiceDebugTrace, WorkerMsg},
     session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},
     worker::{DEFAULT_IDLE_EXIT_SECS, run_stdio_worker},

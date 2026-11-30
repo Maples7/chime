@@ -22,7 +22,9 @@ use serde::Serialize;
 use crate::{
     VoiceError, VoiceOutputStyle,
     mel::{SAMPLE_RATE, compute_level},
-    protocol::{HostMsg, WorkerMsg, read_worker_msg, write_json_frame, write_pcm_frame},
+    protocol::{
+        HostMsg, VoiceDebugTrace, WorkerMsg, read_worker_msg, write_json_frame, write_pcm_frame,
+    },
 };
 
 /// Lifecycle state of a dictation session.
@@ -70,6 +72,8 @@ pub struct VoiceSnapshot {
     /// True when the active voice model natively supports `mode: written` or `mode: deliver`
     /// prosodic rewriting (so host-side heuristic filler rules are bypassed).
     pub native_written: bool,
+    /// Structured per-utterance flight-recorder telemetry populated on `Done`.
+    pub debug: Option<VoiceDebugTrace>,
 }
 
 impl Default for VoiceSnapshot {
@@ -86,6 +90,7 @@ impl Default for VoiceSnapshot {
             replace_prev: false,
             noop: false,
             native_written: false,
+            debug: None,
         }
     }
 }
@@ -220,6 +225,7 @@ impl VoiceCoordinator {
                 replace_prev: false,
                 noop: false,
                 native_written: false,
+                debug: None,
             };
             g.session_id
         };
@@ -441,6 +447,7 @@ fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
             text,
             replace_prev,
             noop,
+            debug,
         } => {
             let mut g = lock(shared);
             if matches!(
@@ -450,6 +457,7 @@ fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
                 g.snapshot.text = text;
                 g.snapshot.replace_prev = replace_prev;
                 g.snapshot.noop = noop;
+                g.snapshot.debug = debug;
                 g.snapshot.state = VoiceState::Done;
                 g.snapshot.busy = false;
                 g.snapshot.level = 0.0;

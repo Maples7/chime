@@ -44,6 +44,39 @@ pub enum HostMsg {
     Shutdown,
 }
 
+/// Structured per-utterance flight-recorder telemetry emitted by `--voice-worker` on `Final`.
+///
+/// Always carries lightweight text/timing diagnostics (`0` disk I/O); when `debug_mode` is enabled
+/// via `debug_dir:`, `wav_path` also records the exact 16 kHz mono WAV file saved locally for
+/// offline replay and scoring.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceDebugTrace {
+    /// Raw Pass 1 acoustic transcript before Pass 2 delivery.
+    #[serde(default)]
+    pub pass1_draft: String,
+    /// Lifetime personal entities dynamically recalled by `< 0.5 ms` Phonetic RAG.
+    #[serde(default)]
+    pub rag_terms: Vec<String>,
+    /// Unparsed Pass 2 raw output (`[APPEND]...` / `[REWRITE]...` / `[NOOP]`).
+    #[serde(default)]
+    pub pass2_raw: String,
+    /// True if the host `[NOOP]` anti-swallow guard overrode a stray `[NOOP]` on a real sentence.
+    #[serde(default)]
+    pub noop_guarded: bool,
+    /// Pass 1 acoustic decode duration in milliseconds.
+    #[serde(default)]
+    pub pass1_ms: u64,
+    /// Pass 2 text-only delivery duration in milliseconds.
+    #[serde(default)]
+    pub pass2_ms: u64,
+    /// Recorded audio duration in milliseconds.
+    #[serde(default)]
+    pub audio_ms: u64,
+    /// Optional local 16 kHz WAV file path when `voice.debug_mode` is enabled.
+    #[serde(default)]
+    pub wav_path: Option<String>,
+}
+
 /// Messages sent from `--voice-worker` back to the host IME.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -81,6 +114,10 @@ pub enum WorkerMsg {
         /// inserts nothing and leaves `prev_commit` intact.
         #[serde(default)]
         noop: bool,
+        /// Structured per-utterance flight-recorder trace (Pass 1 draft, RAG terms, Pass 2 raw,
+        /// timings, and optional local WAV path in debug mode).
+        #[serde(default)]
+        debug: Option<VoiceDebugTrace>,
     },
     /// Non-fatal or fatal recognition error.
     Error {

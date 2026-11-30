@@ -74,6 +74,11 @@ void chime_voice_record_correction(
     const char *old_text,
     const char *new_text
 );
+void chime_voice_record_debug_event(
+    ChimeEngineHandle *engine,
+    uint64_t session_id,
+    const char *payload_json
+);
 
 int32_t chime_voice_worker_main(uint64_t idle_timeout_secs);
 ChimeVoiceHandle *chime_voice_new(void);

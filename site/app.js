@@ -96,7 +96,7 @@ const I18N_EN = {
   "nav.diy": "Private LoRA",
   "hero.eyebrow": "macOS 14+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0",
   "hero.title": "139.6 MB 12-Layer SNLM breaks 94% solo — up to 94.55% blind holdout with 481 MB Tier-2.",
-  "hero.lead": "Chime is a 100% offline neural Chinese Pinyin IME for Apple Silicon written in Rust and Swift 6. Chime v0.18.0 adds direct Route A dynamic personal entity injection, mixed Jianpin decoding, and code-switching recovery on top of our BI-12L SOUP-50 + SNLM backbone (139.6 MB, 13.1 ms/keystroke p50) — hitting 94.06% solo blind holdout (+5.08% on code_switch_mixed) and a new record 94.55% (MRR 0.9560) with our compact 481 MB 14B-BI-16L optional Tier-2.",
+  "hero.lead": "Chime is a 100% offline neural Chinese Pinyin IME and offline bilingual voice engine for Apple Silicon written in Rust and Swift 6. On keyboard input, our 139.6 MB BI-12L SOUP-50 + SNLM backbone (13.1 ms/keystroke p50) reaches 94.06% solo blind holdout and 94.55% (MRR 0.9560) with our 481 MB 14B-BI-16L Tier-2. Chime v0.20.0 introduces Chime Deliver Protocol v1 for on-device Qwen3-ASR-0.6B voice dictation (same-model two-pass self-deliver at 0 MB extra RAM, 0/10 silence echoes, closed-loop personal bias memory, and 1.91x speculative decoding).",
   "hero.dlPkg": "Download macOS Installer (.pkg)",
   "hero.dlZip": "Portable Chime.app (.zip)",
   "hero.dlZipSub": "Unzip into ~/Library/Input Methods",
@@ -279,11 +279,27 @@ document.getElementById("lang-toggle").addEventListener("click", (ev) => {
   renderDemo();
 });
 
-// Load optional build-time SHA-256 manifest if present
-fetch("releases-manifest.json")
+// Dynamically hydrate version badges, download metadata & SHA-256 digests from
+// `releases-manifest.json` so GitHub Pages always reflects every new release automatically.
+fetch("releases-manifest.json?ts=" + Date.now())
   .then((r) => (r.ok ? r.json() : null))
   .then((manifest) => {
     if (!manifest) return;
+    if (manifest.version) {
+      const vTag = manifest.version.startsWith("v") ? manifest.version : "v" + manifest.version;
+      const pill = document.getElementById("version-pill");
+      if (pill) pill.textContent = vTag;
+      const pkgMeta = document.getElementById("dl-pkg-meta");
+      if (pkgMeta) {
+        pkgMeta.textContent = `Chime ${vTag} · Apple Notarized · macOS 14+ 全兼容`;
+      }
+      const footerVer = document.getElementById("footer-version");
+      if (footerVer) footerVer.textContent = `Chime 拼音 ${vTag}`;
+    }
+    if (manifest.app_zip_url) {
+      const dlZip = document.getElementById("dl-zip");
+      if (dlZip) dlZip.href = manifest.app_zip_url;
+    }
     if (manifest.classics_sha256) {
       document.getElementById("sha-classics").textContent = manifest.classics_sha256.slice(0, 16) + "…";
       document.getElementById("sha-classics").title = manifest.classics_sha256;
