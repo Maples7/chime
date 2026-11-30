@@ -133,6 +133,40 @@ fn build_deliver_system_prompt_with_rag(
     lines.join("\n")
 }
 
+/// Counts substantive content characters (excluding hesitation fillers and punctuation) for
+/// anti-truncation and anti-swallow guards.
+fn count_substantive_chars(text: &str) -> usize {
+    text.chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '，' | '。'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '；'
+                        | '：'
+                        | '…'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | ';'
+                        | ':'
+                        | '呃'
+                        | '嗯'
+                        | '啊'
+                        | '哦'
+                        | '噢'
+                        | '哎'
+                        | '唉'
+                        | '哼'
+                )
+        })
+        .count()
+}
+
 /// Hard safety guard against Pass 2 accidentally swallowing a meaningful utterance with `[NOOP]`.
 ///
 /// Only permits `[NOOP]` when the draft is very short after stripping hesitation fillers &
@@ -162,42 +196,136 @@ fn should_allow_noop(draft: &str) -> bool {
     if ABORT_CUES.iter().any(|cue| trimmed.contains(cue)) {
         return true;
     }
-    let substantive_chars = trimmed
+    count_substantive_chars(trimmed) <= 4
+}
+
+/// Returns `true` when Pass 2 `[APPEND]` dropped an implausibly large fraction (`> 42%`) of a
+/// substantive draft (`>= 12` content chars), indicating premature EOS truncation (e.g. live
+/// flight-recorder #5 / #8). Note: a genuine mid-utterance self-restart keeps the *trailing*
+/// clause and discards the false start, whereas premature EOS keeps a short *leading* prefix;
+/// therefore we only allow a short output when an explicit reset cue appears AND the output is
+/// NOT merely a truncated leading prefix of `draft`.
+fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
+    const FULL_RESTART_CUES: &[&str] = &["重新说，", "重说一遍，", "删掉重写", "算了重新"];
+    let d_cnt = count_substantive_chars(draft);
+    if d_cnt < 12 {
+        return false;
+    }
+    let b_cnt = count_substantive_chars(body);
+    if b_cnt.saturating_mul(100) >= d_cnt.saturating_mul(58) {
+        return false;
+    }
+    let lead_prefix: String = body.trim().chars().take(6).collect();
+    let is_leading_truncation =
+        !lead_prefix.is_empty() && draft.trim_start().starts_with(&lead_prefix);
+    if is_leading_truncation {
+        return true;
+    }
+    !FULL_RESTART_CUES.iter().any(|c| draft.contains(c))
+}
+
+/// Validates whether a Pass 2 `[REWRITE]` output is a genuine edit of `prev` rather than a false
+/// rewrite that silently swallows `draft` (`body == prev`, flight-recorder #9) or erases `prev`
+/// on a normal continuation (`#6`).
+fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
+    const DELETE_CUES: &[&str] = &[
+        "删掉",
+        "去掉",
+        "撤回",
+        "清空",
+        "不要了",
+        "写错了",
+        "刚才那句不要",
+        "划掉",
+    ];
+    const REPAIR_CUES: &[&str] = &[
+        "不对",
+        "不是",
+        "改成",
+        "换成",
+        "改一下",
+        "应该是",
+        "写错了",
+        "刚才那个",
+        "重说",
+        "删掉",
+        "去掉",
+        "撤回",
+    ];
+    let prev_t = prev.trim();
+    let body_t = body.trim();
+    if prev_t.is_empty() {
+        return false;
+    }
+    // Never accept a `[REWRITE]` that reproduces `prev` verbatim — that silently drops `draft`!
+    if body_t == prev_t && count_substantive_chars(draft) >= 4 {
+        return false;
+    }
+    // Empty deletion requires an explicit delete cue.
+    if body_t.is_empty() {
+        return DELETE_CUES.iter().any(|c| draft.contains(c));
+    }
+    // Compute character overlap ratio with `prev`.
+    let prev_chars: Vec<char> = prev_t
         .chars()
-        .filter(|&c| {
-            !c.is_whitespace()
-                && !matches!(
-                    c,
-                    '，' | '。'
-                        | '！'
-                        | '？'
-                        | '、'
-                        | '；'
-                        | '：'
-                        | '…'
-                        | ','
-                        | '.'
-                        | '!'
-                        | '?'
-                        | ';'
-                        | ':'
-                        | '呃'
-                        | '嗯'
-                        | '啊'
-                        | '哦'
-                        | '噢'
-                        | '哎'
-                        | '唉'
-                        | '哼'
-                )
-        })
-        .count();
-    substantive_chars <= 4
+        .filter(|&c| !c.is_whitespace() && !matches!(c, '，' | '。' | '！' | '？' | ',' | '.'))
+        .collect();
+    if prev_chars.is_empty() {
+        return false;
+    }
+    let shared = prev_chars.iter().filter(|&&c| body_t.contains(c)).count();
+    let overlap_pct = shared.saturating_mul(100) / prev_chars.len();
+    // If `< 35%` of `prev` survives in `body` AND the user gave no explicit delete/repair cue,
+    // treat it as a normal `[APPEND]` continuation rather than erasing `prev`!
+    if overlap_pct < 35 && !REPAIR_CUES.iter().any(|c| draft.contains(c)) {
+        return false;
+    }
+    // Even with a repair cue like `"错了"`, if `< 25%` of `prev` survives AND no explicit delete
+    // cue was spoken, it is usually a comment *about* `prev` (`但是后面的这个句号是错的。`), not
+    // an instruction to wipe out `prev`.
+    if overlap_pct < 25 && !DELETE_CUES.iter().any(|c| draft.contains(c)) {
+        return false;
+    }
+    true
+}
+
+/// Repairs a rare 4-bit decoder stutter hallucination where Pass 2 duplicates a CJK character
+/// (`XX`, e.g. `大相径径`) that appeared as a distinct bigram `XY` (`大相径庭`) in the Pass 1
+/// draft.
+fn repair_doubled_char_hallucination(draft: &str, body: &str) -> String {
+    let b_chars: Vec<char> = body.chars().collect();
+    if b_chars.len() < 3 {
+        return body.to_string();
+    }
+    let mut out = b_chars.clone();
+    for i in 1..(b_chars.len() - 1) {
+        let ch = b_chars[i];
+        if !('\u{4E00}'..='\u{9FFF}').contains(&ch) || b_chars[i + 1] != ch {
+            continue;
+        }
+        // Check if `b_chars[i-1] + ch + ch` does NOT appear in `draft`, whereas `b_chars[i-1] +
+        // ch + orig_next` DOES appear in `draft` (e.g. `相径庭` in draft vs `相径径` in body).
+        let dup_tri: String = [b_chars[i - 1], ch, ch].iter().collect();
+        if draft.contains(&dup_tri) {
+            continue;
+        }
+        let prefix: String = [b_chars[i - 1], ch].iter().collect();
+        if let Some(pos) = draft.find(&prefix) {
+            let after = &draft[pos + prefix.len()..];
+            if let Some(orig_next) = after.chars().next()
+                && ('\u{4E00}'..='\u{9FFF}').contains(&orig_next)
+                && orig_next != ch
+            {
+                out[i + 1] = orig_next;
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Lightweight deterministic hygiene pass after Pass 2 `deliver_text` that repairs only
 /// indisputable residual artifacts (stray hesitation clusters `,嗯,` / `,呃,` and weak-pause fake
-/// periods directly before coordinating conjunctions like `。或者` / `。但是` / `。而且` /
+/// periods around coordinating conjunctions like `但是。` / `。或者` / `。但是` / `。而且` /
 /// `。包括`) without altering substantive wording.
 fn clean_deliver_residual_artifacts(text: &str) -> String {
     let mut out = text.trim().to_string();
@@ -218,10 +346,20 @@ fn clean_deliver_residual_artifacts(text: &str) -> String {
         ("。然后", "，然后"),
         ("。同时", "，同时"),
         ("。尤其是", "，尤其是"),
+        ("但是。", "但是，"),
+        ("而且。", "而且，"),
+        ("不过。", "不过，"),
+        ("因为。", "因为，"),
+        ("所以。", "所以，"),
+        ("如果。", "如果，"),
     ] {
         if out.contains(pat) {
             out = out.replace(pat, rep);
         }
+    }
+    // Never leave a dangling comma at the very end if a conjunction period was the final char.
+    if let Some(stem) = out.strip_suffix("但是，") {
+        out = format!("{stem}但是。");
     }
     // Strip isolated leading hesitation filler if one ever leaks past Pass 2.
     for lead in ["嗯，", "呃，", "嗯,", "呃,"] {
@@ -626,7 +764,16 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                     match parse_deliver_output(&deliv_raw, false) {
                                         DeliverAction::Append(body)
                                         | DeliverAction::Rewrite(body) => {
-                                            clean_deliver_residual_artifacts(body)
+                                            let safe_body =
+                                                if is_severe_append_truncation(draft, body) {
+                                                    clean_transcript_with_style(
+                                                        draft,
+                                                        VoiceOutputStyle::LightClean,
+                                                    )
+                                                } else {
+                                                    repair_doubled_char_hallucination(draft, body)
+                                                };
+                                            clean_deliver_residual_artifacts(&safe_body)
                                         }
                                         DeliverAction::Noop if should_allow_noop(draft) => {
                                             String::new()
@@ -870,15 +1017,58 @@ fn finish_utterance<W: io::Write>(
                 let (text, replace_prev, noop) =
                     match parse_deliver_output(&deliv_raw, allow_replace) {
                         DeliverAction::Append(body) => {
-                            (clean_deliver_residual_artifacts(body), false, false)
+                            if is_severe_append_truncation(&draft, body) {
+                                noop_guarded = true;
+                                (
+                                    clean_deliver_residual_artifacts(&clean_transcript_with_style(
+                                        &draft,
+                                        VoiceOutputStyle::LightClean,
+                                    )),
+                                    false,
+                                    false,
+                                )
+                            } else {
+                                let fixed = repair_doubled_char_hallucination(&draft, body);
+                                (clean_deliver_residual_artifacts(&fixed), false, false)
+                            }
                         }
                         DeliverAction::Rewrite(body) => {
-                            let cleaned = if body.trim().is_empty() {
-                                String::new()
+                            if is_valid_rewrite_action(&utt.prev_commit, &draft, body) {
+                                let cleaned = if body.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    let fixed = repair_doubled_char_hallucination(&draft, body);
+                                    clean_deliver_residual_artifacts(&fixed)
+                                };
+                                (cleaned, true, false)
                             } else {
-                                clean_deliver_residual_artifacts(body)
-                            };
-                            (cleaned, true, false)
+                                // False `[REWRITE]` rejected (e.g. `body == prev` swallowing
+                                // `draft`, or erasing `prev` on a normal continuation): retry
+                                // cleanly with `prev = ""` so the user's new utterance appends
+                                // intact while `prev` remains untouched!
+                                noop_guarded = true;
+                                let retry_sys = build_deliver_system_prompt_with_rag(
+                                    &utt.system_prompt,
+                                    &rag_hits,
+                                    "",
+                                );
+                                let retry_raw = eng
+                                    .deliver_text(&retry_sys, &draft, 384)
+                                    .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
+                                let fallback = match parse_deliver_output(&retry_raw, false) {
+                                    DeliverAction::Append(b) | DeliverAction::Rewrite(b)
+                                        if !is_severe_append_truncation(&draft, b)
+                                            && !b.trim().is_empty() =>
+                                    {
+                                        repair_doubled_char_hallucination(&draft, b)
+                                    }
+                                    _ => clean_transcript_with_style(
+                                        &draft,
+                                        VoiceOutputStyle::LightClean,
+                                    ),
+                                };
+                                (clean_deliver_residual_artifacts(&fallback), false, false)
+                            }
                         }
                         DeliverAction::Noop if should_allow_noop(&draft) => {
                             (String::new(), false, true)
@@ -1059,9 +1249,53 @@ mod tests {
         // Residual hesitation clusters and obvious weak-pause conjunction periods are cleaned.
         assert_eq!(
             clean_deliver_residual_artifacts(
-                "我觉得一个是，嗯，就是不必要的文字，就像瘦金体。或者写了很多。但是没召回。"
+                "我觉得一个是，嗯，就是不必要的文字，就像瘦金体。或者写了很多。但是。没召回。"
             ),
-            "我觉得一个是，就是不必要的文字，就像瘦金体，或者写了很多，但是没召回。"
+            "我觉得一个是，就是不必要的文字，就像瘦金体，或者写了很多，但是，没召回。"
+        );
+
+        // Live flight-recorder regression guards (#4, #5, #6, #8, #9):
+        // 1. Anti-truncation guard catches Pass 2 dropping 80% of #8 and 60% of #5.
+        assert!(is_severe_append_truncation(
+            "你也看一下飞行记录仪，呃，就是我后面说的这句话，呃，他是被吞掉了，呃，那个，\
+             但是最后的这句，呃，然后我又重说了一遍。",
+            "你也看一下飞行记录仪。"
+        ));
+        assert!(is_severe_append_truncation(
+            "呃，是，整错了，呃，中间有这个虽然质量很高，但是，呃，就这个但是，\
+             后面的这个逗句号是错的。",
+            "中间有这个虽然质量很高但是。"
+        ));
+        assert!(!is_severe_append_truncation(
+            "呃，我觉得这个方案整体非常合理。",
+            "我觉得这个方案整体非常合理。"
+        ));
+
+        // 2. Anti-false-`[REWRITE]` guard rejects #9 (`body == prev`) & #6 (comment about `prev`),
+        //    while allowing genuine homophone/slot rewrites (`F1 -> Fn`).
+        assert!(!is_valid_rewrite_action(
+            "你也看一下飞行记录仪。",
+            "这几句都有严重的被吞掉的情况。",
+            "你也看一下飞行记录仪。"
+        ));
+        assert!(!is_valid_rewrite_action(
+            "中间有这个虽然质量很高但是。",
+            "但是后面的这个句号是错的。",
+            "但是后面的这个句号是错的。"
+        ));
+        assert!(is_valid_rewrite_action(
+            "因为我们在说话的时候是一直摁住F1的。",
+            "不对，是Fn。",
+            "因为我们在说话的时候是一直摁住Fn的。"
+        ));
+
+        // 3. Doubled-character 4-bit hallucination guard (#4: `大相径径` -> `大相径庭`).
+        assert_eq!(
+            repair_doubled_char_hallucination(
+                "跟原有的形态已经大相径庭了。",
+                "跟原有的形态已经大相径径了。"
+            ),
+            "跟原有的形态已经大相径庭了。"
         );
 
         // `split_bias_and_memory` isolates lifetime `memory:` and `debug_dir:` from Pass 1 prompt.

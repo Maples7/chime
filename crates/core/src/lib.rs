@@ -3161,7 +3161,7 @@ fn lexicon_cjk_unigram_log_prob(lexicon: &Lexicon, surface: &str) -> Option<f32>
 }
 
 fn is_common_cjk_discourse_stopword(s: &str) -> bool {
-    matches!(
+    if matches!(
         s,
         "你看看"
             | "是不是"
@@ -3187,7 +3187,30 @@ fn is_common_cjk_discourse_stopword(s: &str) -> bool {
             | "我觉得"
             | "看一下"
             | "试一下"
-    )
+            | "这一版"
+            | "上一版"
+            | "用这个"
+            | "像一个"
+            | "免得"
+            | "咋样"
+            | "质量更高"
+    ) {
+        return true;
+    }
+    // Reject compositional 3-char pronoun/demonstrative spoken fragments (`你不要`, `你如果`,
+    // `你记得`, `我之前`, `这一个`, `那个词`) that are OOV in the base lexicon solely because
+    // they combine two everyday words.
+    let char_count = s.chars().count();
+    if char_count == 3
+        && let Some(first) = s.chars().next()
+        && matches!(
+            first,
+            '你' | '我' | '他' | '她' | '这' | '那' | '像' | '用' | '不' | '没'
+        )
+    {
+        return true;
+    }
+    false
 }
 
 fn entity_information_score(lexicon: &Lexicon, surface: &str) -> f32 {
