@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import CChimeFFI
+import Darwin
 import InputMethodKit
 
 enum ChimeInputSourceRegistrar {
@@ -266,8 +267,16 @@ enum ChimeInputSourceRegistrar {
 @MainActor
 enum ChimeBootstrap {
     static var server: IMKServer?
+    private static var latencyActivity: NSObjectProtocol?
+    private static var sleepObserver: NSObjectProtocol?
+    private static var wakeObserver: NSObjectProtocol?
 
     static func run() {
+        // Swift binaries do not inherit Rust's default `SIGPIPE -> SIG_IGN`. Without this,
+        // writing to a freshly exited `--voice-worker` stdin pipe kills the entire IME daemon
+        // silently with `exitStatus(13)` (`SIGPIPE`) and zero `.ips` crash report!
+        signal(SIGPIPE, SIG_IGN)
+
         let args = CommandLine.arguments
         // Isolated offline MLX voice worker subprocess: never initialize NSApplication or IMKServer.
         if args.contains("--voice-worker") {
@@ -299,6 +308,14 @@ enum ChimeBootstrap {
             ChimeInputSourceRegistrar.performOneShotUpgradeSelfHealIfNeeded()
         }
 
+        let procInfo = ProcessInfo.processInfo
+        procInfo.disableAutomaticTermination("Active macOS Input Method")
+        procInfo.disableSuddenTermination()
+        latencyActivity = procInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Real-time macOS Input Method (prevent App Nap throttling and IMK XPC timeouts)"
+        )
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         // imklaunchagent discovers the endpoint from the bundle before a sandboxed
@@ -312,6 +329,29 @@ enum ChimeBootstrap {
         server = IMKServer(name: connectionName, bundleIdentifier: bundleId)
         ChimeInputSourceRegistrar.scheduleDaemonRegistration(tryAutoEnable: tryAutoEnable)
         ChimeUpdateManager.shared.startBackgroundScheduler()
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        sleepObserver = wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                ChimeVoiceController.shared.shutdownWorker()
+                CandidatePanel.shared.hide()
+                StatusToastPanel.shared.hide()
+            }
+        }
+        wakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                ChimeEngineBridge.shared.syncMenuBarEnBadge()
+            }
+        }
+
         app.run()
     }
 }

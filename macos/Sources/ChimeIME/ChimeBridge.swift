@@ -550,7 +550,7 @@ public final class ChimeEngineBridge {
         textClient.overrideKeyboard(withKeyboardNamed: preferredAsciiKeyboardLayoutID())
     }
 
-    private func syncMenuBarEnBadge() {
+    public func syncMenuBarEnBadge() {
         let shouldShow = inlineEnglishModeGlobal && Self.isChimeSelectedInTIS()
         if shouldShow {
             if enStatusItem == nil {

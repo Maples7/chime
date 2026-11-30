@@ -173,6 +173,7 @@ pub struct AsyncRerankHandle {
     has_constrained_decoder: bool,
     has_neural_ghost: bool,
     tier2_active: Arc<AtomicBool>,
+    worker_busy: Arc<AtomicBool>,
 }
 
 impl AsyncRerankHandle {
@@ -206,6 +207,8 @@ impl AsyncRerankHandle {
         let (ghost_result_tx, ghost_result_rx) = flume::bounded::<GhostResult>(8);
         let tier2_active = Arc::new(AtomicBool::new(false));
         let tier2_flag = Arc::clone(&tier2_active);
+        let worker_busy = Arc::new(AtomicBool::new(false));
+        let busy_flag = Arc::clone(&worker_busy);
 
         std::thread::spawn(move || {
             let mut reranker = match SafetensorsReranker::load_dir_with_loras(&dir_owned, &loras) {
@@ -253,7 +256,16 @@ impl AsyncRerankHandle {
                 } else {
                     break;
                 };
-                match cmd {
+                struct BusyGuard<'a>(&'a AtomicBool);
+                impl Drop for BusyGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                busy_flag.store(true, Ordering::Release);
+                let _busy_guard = BusyGuard(&busy_flag);
+                let step_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match cmd {
                     ActorCmd::Async(mut job) => {
                         // Coalesce burst async keystrokes to the newest queued job!
                         while let Ok(ActorCmd::Async(newer)) = cmd_rx.try_recv() {
@@ -600,7 +612,7 @@ impl AsyncRerankHandle {
                                         });
                                     }
                                 }
-                                Err(flume::RecvTimeoutError::Disconnected) => break,
+                                Err(flume::RecvTimeoutError::Disconnected) => return true,
                             }
                         }
                     }
@@ -648,6 +660,15 @@ impl AsyncRerankHandle {
                         );
                     }
                 }
+                false
+                }));
+                match step_result {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(_) => {
+                        eprintln!("chime-neural: recovered from panic inside MLX GPU worker step");
+                    }
+                }
             }
         });
 
@@ -665,7 +686,14 @@ impl AsyncRerankHandle {
             has_constrained_decoder,
             has_neural_ghost,
             tier2_active,
+            worker_busy,
         })
+    }
+
+    /// Returns `true` while the dedicated Metal GPU worker thread is actively executing a command.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.worker_busy.load(Ordering::Acquire)
     }
 
     /// Returns `true` when either `SmartPunctHead` or `EagleGhostHead` is loaded on the worker.
@@ -886,24 +914,24 @@ impl AsyncRerankHandle {
         timeout: Option<Duration>,
     ) -> Vec<f32> {
         let (reply_tx, reply_rx) = flume::bounded(1);
-        if self
-            .cmd_tx
-            .send(ActorCmd::Sync {
-                left_context: left_context.to_string(),
-                app_bundle_id: app_bundle_id.to_string(),
-                candidate_texts: candidate_texts.to_vec(),
-                scoring_mode,
-                reply_tx,
-            })
-            .is_err()
-        {
-            return vec![0.0; candidate_texts.len()];
-        }
+        let cmd = ActorCmd::Sync {
+            left_context: left_context.to_string(),
+            app_bundle_id: app_bundle_id.to_string(),
+            candidate_texts: candidate_texts.to_vec(),
+            scoring_mode,
+            reply_tx,
+        };
         if let Some(dur) = timeout {
+            if self.cmd_tx.try_send(cmd).is_err() {
+                return vec![0.0; candidate_texts.len()];
+            }
             reply_rx
                 .recv_timeout(dur)
                 .unwrap_or_else(|_| vec![0.0; candidate_texts.len()])
         } else {
+            if self.cmd_tx.send(cmd).is_err() {
+                return vec![0.0; candidate_texts.len()];
+            }
             reply_rx
                 .recv()
                 .unwrap_or_else(|_| vec![0.0; candidate_texts.len()])
@@ -923,22 +951,22 @@ impl AsyncRerankHandle {
             return Vec::new();
         }
         let (reply_tx, reply_rx) = flume::bounded(1);
-        if self
-            .cmd_tx
-            .send(ActorCmd::MeanCharLogProb {
-                left_context: left_context.to_string(),
-                candidate_texts: candidate_texts.to_vec(),
-                reply_tx,
-            })
-            .is_err()
-        {
-            return vec![None; candidate_texts.len()];
-        }
+        let cmd = ActorCmd::MeanCharLogProb {
+            left_context: left_context.to_string(),
+            candidate_texts: candidate_texts.to_vec(),
+            reply_tx,
+        };
         if let Some(dur) = timeout {
+            if self.cmd_tx.try_send(cmd).is_err() {
+                return vec![None; candidate_texts.len()];
+            }
             reply_rx
                 .recv_timeout(dur)
                 .unwrap_or_else(|_| vec![None; candidate_texts.len()])
         } else {
+            if self.cmd_tx.send(cmd).is_err() {
+                return vec![None; candidate_texts.len()];
+            }
             reply_rx
                 .recv()
                 .unwrap_or_else(|_| vec![None; candidate_texts.len()])

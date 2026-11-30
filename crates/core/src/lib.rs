@@ -1641,10 +1641,10 @@ impl ChimeEngine {
                 RouteADispatch::Sync(route_a_cands) => {
                     cands = route_a_cands;
                 }
-                RouteADispatch::PendingAsync => {
+                RouteADispatch::PendingAsync | RouteADispatch::SkipMidSyllable => {
                     // Frame-0 fast return: render Stage-1 immediately without blocking the macOS
-                    // main thread, and let `poll_async_rerank` seamlessly swap in Route A ~15ms
-                    // later (NEVER fall through to a second synchronous Stage-2 block!).
+                    // main thread (either Route A will swap in asynchronously, or the user is
+                    // mid-syllable on a trailing consonant that will be superseded in ~40ms).
                 }
                 RouteADispatch::NotEligible => {
                     cands = Self::rerank_candidates_with_budget(
@@ -1761,7 +1761,7 @@ impl ChimeEngine {
                     && matches!(&lower_raw[lower_raw.len() - 2..], "zh" | "ch" | "sh")
                     && chime_phonetics::can_segment_exact(&lower_raw[..lower_raw.len() - 2])));
         if prev_is_canonical {
-            return RouteADispatch::NotEligible;
+            return RouteADispatch::SkipMidSyllable;
         }
 
         let sync_budget = if is_mid_syllable_partial {
@@ -2740,6 +2740,7 @@ fn is_terminal_app(app_bundle_id: &str) -> bool {
 enum RouteADispatch {
     Sync(Vec<Candidate>),
     PendingAsync,
+    SkipMidSyllable,
     NotEligible,
 }
 
@@ -2764,6 +2765,11 @@ impl chime_decoder::NeuralReranker for MidpointPrefixAdapter {
         app_bundle_id: &str,
         candidates: &[Candidate],
     ) -> Vec<f32> {
+        // Never stall Stage-1 on the UI thread when the dedicated Metal GPU worker is already
+        // executing a previous Route-A beam search or rerank!
+        if self.worker.is_busy() {
+            return vec![0.0; candidates.len()];
+        }
         let texts: Vec<String> = candidates.iter().map(|c| c.text.clone()).collect();
         self.worker.score_sync_mode_with_timeout(
             left_context,
