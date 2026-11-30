@@ -75,6 +75,14 @@ pub struct VoiceDebugTrace {
     /// Optional local 16 kHz WAV file path when `voice.debug_mode` is enabled.
     #[serde(default)]
     pub wav_path: Option<String>,
+    /// Loaded voice model pack version stamp (e.g. `wave9-a8e8d4@fb1977f5` + any attached
+    /// `LoRA`s).
+    #[serde(default)]
+    pub model_version: String,
+    /// Structured JSON snapshot of per-stage intermediate outputs (`post_guard`, `post_scaffold`,
+    /// `guard_reason`, `scaffold_changed`, `worker_final`) for offline debugging & graduation.
+    #[serde(default)]
+    pub stage_trace: String,
 }
 
 /// Messages sent from `--voice-worker` back to the host IME.

@@ -272,25 +272,144 @@ pub fn has_speech_energy(pcm: &[f32]) -> bool {
 
 /// Finds a low-energy split index inside `[min_sample, max_sample]` for long-utterance chunking.
 #[must_use]
+/// Computes 20 ms (`320`-sample) frame RMS energies across `pcm`.
+fn frame_rms_20ms(pcm: &[f32]) -> Vec<f32> {
+    const FRAME: usize = 320;
+    let n_frames = pcm.len() / FRAME;
+    let mut rms = Vec::with_capacity(n_frames);
+    for f in 0..n_frames {
+        let slice = &pcm[f * FRAME..(f + 1) * FRAME];
+        #[allow(clippy::cast_precision_loss)]
+        let mean_sq = slice.iter().map(|&s| s * s).sum::<f32>() / (FRAME as f32);
+        rms.push(mean_sq.sqrt());
+    }
+    rms
+}
+
+/// WhisperX-inspired Hysteresis VAD Min-Cut split selector:
+/// prefers the midpoint of the **longest genuine pause valley** (`>= 240 ms`) inside
+/// `[min_sample..max_sample]` over brief `< 120 ms` consonant stops / micro-breaths, preventing
+/// mid-word rolling chunk cuts on 35–60 s continuous monologues.
+#[must_use]
 pub fn find_low_energy_split(pcm: &[f32], min_sample: usize, max_sample: usize) -> usize {
-    let win = 1600; // 100 ms window
+    const FRAME: usize = 320; // 20 ms
     let start = min_sample.min(pcm.len());
     let end = max_sample.min(pcm.len());
-    if end <= start + win {
+    if end <= start + FRAME * 6 {
         return end;
     }
+    let slice = &pcm[start..end];
+    let rms = frame_rms_20ms(slice);
+    if rms.len() < 12 {
+        return end;
+    }
+    let mut sorted = rms.clone();
+    sorted.sort_by(f32::total_cmp);
+    let noise_floor = sorted[sorted.len() / 6];
+    let peak = sorted[sorted.len().saturating_sub(1)];
+    // Adaptive hysteresis silence threshold anchored between ambient floor and active speech peak.
+    let quiet_thresh = (noise_floor * 2.2).max(0.004).min((peak * 0.22).max(0.004));
+
+    // Find the longest contiguous quiet valley (WhisperX min-cut pause preference).
+    let mut best_run_len = 0usize;
+    let mut best_run_mid = 0usize;
+    let mut best_run_energy = f32::INFINITY;
+    let mut i = 0usize;
+    while i < rms.len() {
+        if rms[i] <= quiet_thresh {
+            let run_start = i;
+            let mut sum_e = 0.0_f32;
+            while i < rms.len() && rms[i] <= quiet_thresh {
+                sum_e += rms[i];
+                i += 1;
+            }
+            let run_len = i - run_start;
+            #[allow(clippy::cast_precision_loss)]
+            let avg_e = sum_e / (run_len as f32);
+            if run_len > best_run_len || (run_len == best_run_len && avg_e < best_run_energy) {
+                best_run_len = run_len;
+                best_run_mid = run_start + run_len / 2;
+                best_run_energy = avg_e;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    // Accept any genuine pause >= 200 ms (10 frames).
+    if best_run_len >= 10 {
+        return start + best_run_mid * FRAME + FRAME / 2;
+    }
+
+    // Fallback for non-stop rapid speech: minimum-energy 240 ms sliding window.
+    let win_frames = 12usize;
     let mut best_pos = end;
     let mut best_energy = f32::INFINITY;
-    let mut pos = start;
-    while pos + win <= end {
-        let e: f32 = pcm[pos..pos + win].iter().map(|&s| s * s).sum();
+    for w_start in 0..=(rms.len() - win_frames) {
+        let e: f32 = rms[w_start..w_start + win_frames].iter().sum();
         if e < best_energy {
             best_energy = e;
-            best_pos = pos + win / 2;
+            best_pos = start + (w_start + win_frames / 2) * FRAME;
         }
-        pos += 320; // 20 ms stride
     }
     best_pos
+}
+
+/// WhisperX-inspired VAD silence compression: trims excessive leading/trailing dead air (`> 200
+/// ms`) and compresses long internal thinking pauses (`> 900 ms`) down to a crisp `460 ms` natural
+/// gap before Pass 1 decoding — cutting encoder frames and preventing long-silence
+/// hallucination/EOS.
+#[must_use]
+pub fn compress_long_silences(pcm: &[f32]) -> Vec<f32> {
+    const FRAME: usize = 320; // 20 ms
+    const MAX_EDGE_SIL_FRAMES: usize = 10; // 200 ms
+    const LONG_PAUSE_TRIGGER_FRAMES: usize = 45; // 900 ms
+    const COMPRESSED_PAUSE_FRAMES: usize = 23; // 460 ms
+    let rms = frame_rms_20ms(pcm);
+    if rms.len() < LONG_PAUSE_TRIGGER_FRAMES {
+        return pcm.to_vec();
+    }
+    let mut sorted = rms.clone();
+    sorted.sort_by(f32::total_cmp);
+    let noise_floor = sorted[sorted.len() / 6];
+    let peak = sorted[sorted.len().saturating_sub(1)];
+    if peak < 0.008 {
+        return pcm.to_vec();
+    }
+    let quiet_thresh = (noise_floor * 2.0)
+        .max(0.0035)
+        .min((peak * 0.16).max(0.0035));
+
+    let first_speech = rms.iter().position(|&e| e > quiet_thresh);
+    let last_speech = rms.iter().rposition(|&e| e > quiet_thresh);
+    let (Some(fs), Some(ls)) = (first_speech, last_speech) else {
+        return pcm.to_vec();
+    };
+    let trim_start = fs.saturating_sub(MAX_EDGE_SIL_FRAMES);
+    let trim_end = (ls + 1 + MAX_EDGE_SIL_FRAMES).min(rms.len());
+
+    let mut out = Vec::with_capacity((trim_end - trim_start) * FRAME);
+    let mut i = trim_start;
+    while i < trim_end {
+        if rms[i] <= quiet_thresh {
+            let run_start = i;
+            while i < trim_end && rms[i] <= quiet_thresh {
+                i += 1;
+            }
+            let run_len = i - run_start;
+            if run_len > LONG_PAUSE_TRIGGER_FRAMES {
+                let head = COMPRESSED_PAUSE_FRAMES / 2;
+                let tail = COMPRESSED_PAUSE_FRAMES - head;
+                out.extend_from_slice(&pcm[run_start * FRAME..(run_start + head) * FRAME]);
+                out.extend_from_slice(&pcm[(i - tail) * FRAME..i * FRAME]);
+            } else {
+                out.extend_from_slice(&pcm[run_start * FRAME..i * FRAME]);
+            }
+        } else {
+            out.extend_from_slice(&pcm[i * FRAME..(i + 1) * FRAME]);
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -321,5 +440,45 @@ mod tests {
                 assert_eq!(mel.shape(), &[128, 100]);
             }
         }
+    }
+
+    #[test]
+    fn min_cut_vad_prefers_long_pause_and_compresses_dead_air() {
+        let mut pcm = Vec::with_capacity(SAMPLE_RATE * 6);
+        let push_tone = |buf: &mut Vec<f32>, len: usize| {
+            for i in 0..len {
+                #[allow(clippy::cast_precision_loss)]
+                let x = (2.0 * std::f32::consts::PI * 300.0 * (i as f32) / 16_000.0).sin() * 0.2;
+                buf.push(x);
+            }
+        };
+        push_tone(&mut pcm, SAMPLE_RATE * 3 / 2);
+        pcm.resize(pcm.len() + 1280, 0.0); // 80 ms brief dip
+        push_tone(&mut pcm, SAMPLE_RATE * 3 / 2);
+        let pause_start = pcm.len();
+        pcm.resize(pcm.len() + SAMPLE_RATE / 2, 0.0005); // 500 ms real clause pause
+        let pause_end = pcm.len();
+        push_tone(&mut pcm, SAMPLE_RATE * 2);
+
+        let split = find_low_energy_split(&pcm, SAMPLE_RATE, SAMPLE_RATE * 5);
+        assert!(
+            (pause_start..=pause_end).contains(&split),
+            "expected split in 500ms pause [{pause_start}..{pause_end}], got {split}"
+        );
+
+        let mut gap_pcm = Vec::new();
+        gap_pcm.resize(SAMPLE_RATE, 0.0); // 1 s leading dead air
+        push_tone(&mut gap_pcm, SAMPLE_RATE);
+        gap_pcm.resize(gap_pcm.len() + SAMPLE_RATE * 3, 0.0); // 3 s internal thinking gap
+        push_tone(&mut gap_pcm, SAMPLE_RATE);
+        gap_pcm.resize(gap_pcm.len() + SAMPLE_RATE, 0.0); // 1 s trailing dead air
+
+        let compressed = compress_long_silences(&gap_pcm);
+        assert!(
+            compressed.len() < SAMPLE_RATE * 3 + SAMPLE_RATE / 2
+                && compressed.len() > SAMPLE_RATE * 2,
+            "unexpected compressed length: {} samples",
+            compressed.len()
+        );
     }
 }

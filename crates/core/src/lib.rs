@@ -811,14 +811,19 @@ impl ChimeEngine {
         //    entities from the user's entire typing + voice history (NO recency decay cutoff).
         //    `--voice-worker` strips this line from Pass 1 (zero prompt bloat / silence-echo risk)
         //    and indexes it in `< 0.5 ms` for Pass 1 -> Pass 2 Phonetic RAG (`受精体 -> 瘦金体`).
+        //    Require repeated usage (`weight >= 1.8`) for 2-char CJK entries so one-off bigram
+        //    segmentation noise never pollutes Phonetic RAG.
         let mut memory_terms: Vec<String> = Vec::new();
-        for (surface, _weight) in self.user_store.all_lifetime_personal_entities(1200) {
+        for (surface, weight) in self.user_store.all_lifetime_personal_entities(1200) {
             let char_cnt = surface.chars().count();
             if !(2..=6).contains(&char_cnt)
                 || !surface
                     .chars()
                     .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
             {
+                continue;
+            }
+            if char_cnt == 2 && weight < 1.8 {
                 continue;
             }
             if !is_high_information_entity(&self.lexicon, &surface) {
@@ -854,6 +859,7 @@ impl ChimeEngine {
     /// Records a flight-recorder voice utterance trace + unified input timeline row into local
     /// `SQLite` (`voice_debug_log` & `input_timeline`), and detects cross-modal voice-after-delete
     /// repairs within a 60-second window.
+    #[allow(clippy::too_many_lines)]
     pub fn record_voice_debug_event_json(
         &mut self,
         session_id: u64,
@@ -884,6 +890,10 @@ impl ChimeEngine {
             noop_guarded: bool,
             #[serde(default)]
             wav_path: String,
+            #[serde(default)]
+            model_version: String,
+            #[serde(default)]
+            stage_trace: String,
         }
 
         let Ok(p) = serde_json::from_str::<VoiceDebugPayload>(payload_json) else {
@@ -909,6 +919,9 @@ impl ChimeEngine {
             &p.final_text,
             p.noop_guarded,
             &p.wav_path,
+            env!("CHIME_BUILD_VERSION"),
+            &p.model_version,
+            &p.stage_trace,
         );
 
         let now_secs = now_ms / 1000;
@@ -3194,19 +3207,36 @@ fn is_common_cjk_discourse_stopword(s: &str) -> bool {
             | "免得"
             | "咋样"
             | "质量更高"
+            | "什么时候"
+            | "先试试"
     ) {
         return true;
     }
-    // Reject compositional 3-char pronoun/demonstrative spoken fragments (`你不要`, `你如果`,
-    // `你记得`, `我之前`, `这一个`, `那个词`) that are OOV in the base lexicon solely because
-    // they combine two everyday words.
-    let char_count = s.chars().count();
-    if char_count == 3
-        && let Some(first) = s.chars().next()
+    // Structural linguistic filter (first principles — no whack-a-mole wordlists):
+    // Reject compositional 2..=3 char pronoun, demonstrative, auxiliary, or modal-particle
+    // fragments (`你不要`, `要这么`, `做这个`, `可行么`, `俺呢`, `使其`, `将其`, `也能`, `以一`)
+    // that carry zero domain-entity identity.
+    let chars: Vec<char> = s.chars().collect();
+    let char_count = chars.len();
+    if let Some(&last) = chars.last()
+        && (2..=3).contains(&char_count)
+        && matches!(last, '么' | '呢' | '吗' | '吧' | '啊' | '呀')
+    {
+        return true;
+    }
+    if char_count == 2
         && matches!(
-            first,
-            '你' | '我' | '他' | '她' | '这' | '那' | '像' | '用' | '不' | '没'
+            chars[0],
+            '以' | '使' | '将' | '也' | '俺' | '你' | '我' | '他' | '她' | '这' | '那'
         )
+    {
+        return true;
+    }
+    if char_count == 3
+        && (matches!(
+            chars[0],
+            '你' | '我' | '他' | '她' | '这' | '那' | '像' | '用' | '不' | '没' | '也'
+        ) || chars.iter().any(|&c| matches!(c, '这' | '那' | '个')))
     {
         return true;
     }
@@ -3290,27 +3320,63 @@ fn extract_surrounding_entities(
         }
     }
 
-    // 2. Rare 2..=4 char CJK domain terms present in the loaded lexicon/packs (`log_prob < -4.5`).
+    // 2. Rare 2..=4 char CJK domain terms extracted ONLY along DP-segmented word boundaries so
+    //    cross-boundary slices (e.g. `以一` straddling `可以` + `一目了然`) are never minted.
     let chars: Vec<char> = surrounding.chars().collect();
     let n = chars.len();
-    for span_len in [4usize, 3, 2] {
-        if n < span_len {
+    let mut pos = 0usize;
+    while pos < n {
+        if !('\u{4E00}'..='\u{9FFF}').contains(&chars[pos]) {
+            pos += 1;
             continue;
         }
-        for start in 0..=(n - span_len) {
-            if !chars[start..start + span_len]
-                .iter()
-                .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
-            {
+        let run_start = pos;
+        while pos < n && ('\u{4E00}'..='\u{9FFF}').contains(&chars[pos]) {
+            pos += 1;
+        }
+        let run = &chars[run_start..pos];
+        let m = run.len();
+        // Viterbi DP maximizing summed lexicon unigram log-probability over `[0..m]`.
+        let mut best_lp = vec![f32::NEG_INFINITY; m + 1];
+        let mut prev_idx = vec![0usize; m + 1];
+        best_lp[0] = 0.0;
+        for i in 0..m {
+            if !best_lp[i].is_finite() {
                 continue;
             }
-            let span: String = chars[start..start + span_len].iter().collect();
-            if let Some(lp) = lexicon_cjk_unigram_log_prob(lexicon, &span)
-                && lp < -4.5
-            {
-                let surprisal = (-lp).min(12.0);
-                *scores.entry(span).or_insert(0.0) += surprisal;
+            // Single-char fallback keeps DP connected even on OOV characters.
+            let single: String = run[i..=i].iter().collect();
+            let lp1 = lexicon_cjk_unigram_log_prob(lexicon, &single).unwrap_or(-9.5) - 0.5;
+            if best_lp[i] + lp1 > best_lp[i + 1] {
+                best_lp[i + 1] = best_lp[i] + lp1;
+                prev_idx[i + 1] = i;
             }
+            for span_len in 2..=4.min(m - i) {
+                let span: String = run[i..i + span_len].iter().collect();
+                if let Some(lp) = lexicon_cjk_unigram_log_prob(lexicon, &span) {
+                    let cand = best_lp[i] + lp;
+                    if cand > best_lp[i + span_len] {
+                        best_lp[i + span_len] = cand;
+                        prev_idx[i + span_len] = i;
+                    }
+                }
+            }
+        }
+        let mut cur = m;
+        while cur > 0 {
+            let start = prev_idx[cur];
+            let span_len = cur - start;
+            if (2..=4).contains(&span_len) {
+                let span: String = run[start..cur].iter().collect();
+                if is_high_information_entity(lexicon, &span)
+                    && let Some(lp) = lexicon_cjk_unigram_log_prob(lexicon, &span)
+                    && lp < -4.5
+                {
+                    let surprisal = (-lp).min(12.0);
+                    *scores.entry(span).or_insert(0.0) += surprisal;
+                }
+            }
+            cur = start;
         }
     }
 

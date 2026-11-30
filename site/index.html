@@ -13,7 +13,7 @@
       <a class="brand" href="#">
         <span class="brand-badge">中</span>
         <span class="brand-text">Chime <span class="brand-sub">拼音</span></span>
-        <span class="version-pill" id="version-pill">v0.20.0</span>
+        <span class="version-pill" id="version-pill">latest</span>
       </a>
       <nav class="nav-links">
         <a href="#demo" data-i18n="nav.demo">交互演示</a>
@@ -35,12 +35,12 @@
           <p class="eyebrow" data-i18n="hero.eyebrow">macOS 14+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0</p>
           <h1 data-i18n="hero.title">139.6 MB 十二层 SNLM 单模型破 94%，+481 MB Tier-2 盲测冲上 94.55%。</h1>
           <p class="lead" data-i18n="hero.lead">
-            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法与离线语音听写引擎（Rust + Swift 6）。键盘侧基于 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>实现纯单模型盲测 <strong>94.06%</strong>，挂载 <strong>481 MB <code>14B-BI-16L</code></strong> Tier-2 达 <strong>94.55%</strong>（<code>MRR 0.9560</code>）；<code>v0.20.0</code> 全新引入 <strong>Chime Deliver Protocol v1</strong> 离线双语语音（<code>Qwen3-ASR-0.6B</code> 同模型两阶段自交付，<strong>0 MB</strong> 额外内存、零静音回声、闭环个人词库偏置与 <code>1.91×</code> 投机解码加速）。
+            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法与离线语音听写引擎（Rust + Swift 6）。键盘侧基于 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>实现纯单模型盲测 <strong>94.06%</strong>，挂载 <strong>481 MB <code>14B-BI-16L</code></strong> Tier-2 达 <strong>94.55%</strong>（<code>MRR 0.9560</code>）；语音侧搭载 <strong>Chime Deliver Protocol v1（Wave 10 联合编解码 QAT）</strong>，双语技术词有偏置 CER 仅 <strong>0.85%</strong>，集成终身个人记忆 Phonetic RAG、中文拆字说明自动抹除、<code>1.93×</code> 投机解码加速与可热插拔外挂 MLX LoRA。
           </p>
           <div class="cta-row">
             <a class="btn btn-primary" id="dl-pkg" href="https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg">
               <span class="btn-main" data-i18n="hero.dlPkg">下载 macOS 安装包 (.pkg)</span>
-              <span class="btn-meta" id="dl-pkg-meta">Chime v0.20.0 · Apple Notarized · macOS 14+ 全兼容</span>
+              <span class="btn-meta" id="dl-pkg-meta">Apple Notarized · macOS 14+ 全兼容</span>
             </a>
             <a class="btn btn-secondary" id="dl-zip" href="https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip">
               <span class="btn-main" data-i18n="hero.dlZip">便携版 Chime.app (.zip)</span>
@@ -258,7 +258,7 @@
                 <h3>classics-poetry.imepack</h3>
                 <p class="pack-subtitle" data-i18n="p1.sub">古典诗词曲赋、四书古文与成语歇后语全库</p>
               </div>
-              <span class="pack-version">v0.17.1 · 15 MB</span>
+              <span class="pack-version" id="ver-classics">15 MB</span>
             </div>
             <p class="pack-body" data-i18n="p1.body">
               完整收录《唐诗三百首》《宋词三百首》、苏辛柳李词集、《诗经》《楚辞》《论语》《孟子》《庄子·逍遥游》《滕王阁序》《岳阳楼记》《赤壁赋》《将进酒》《琵琶行》《长恨歌》《春江花月夜》及 3 万条新华成语、1.4 万条歇后语。支持全篇逐句「一路 Tab」背诵续写与重首句上下文消歧。
@@ -269,7 +269,7 @@
               <li><strong>SHA-256</strong>: <code id="sha-classics">见发布页 SHA256SUMS.txt</code></li>
             </ul>
             <div class="pack-footer">
-              <a class="btn btn-primary btn-sm" href="https://github.com/tyrchen/chime/releases/download/v0.17.1/classics-poetry.imepack.zip" data-i18n="packs.dlClassics">
+              <a class="btn btn-primary btn-sm" id="dl-classics" href="https://github.com/tyrchen/chime/releases/latest/download/classics-poetry.imepack.zip" data-i18n="packs.dlClassics">
                 下载 classics-poetry.imepack.zip
               </a>
               <button class="copy-cmd-btn" data-cmd="chime pack install ~/Downloads/classics-poetry.imepack.zip" type="button">复制 CLI 安装命令</button>
@@ -283,7 +283,7 @@
                 <h3>tech-developer.imepack</h3>
                 <p class="pack-subtitle" data-i18n="p2.sub">系统编程、AI 推理与云原生中英双语增强包</p>
               </div>
-              <span class="pack-version">v0.17.1 · 3.8 MB</span>
+              <span class="pack-version" id="ver-tech">3.8 MB</span>
             </div>
             <p class="pack-body" data-i18n="p2.body">
               针对程序员日常输入调优：涵盖 Rust、Swift 6、Apple Silicon、MLX、CoreML、Kubernetes、分布式存储与大模型工程中英术语，强化精确驼峰大小写（<code>macOS</code>、<code>GitHub</code>、<code>ChatGPT</code>、<code>PostgreSQL</code>）与中英混输连贯度。在终端与 IDE 中自动满权激活，在聊天软件中自动收敛权重。
@@ -294,7 +294,7 @@
               <li><strong>SHA-256</strong>: <code id="sha-tech">见发布页 SHA256SUMS.txt</code></li>
             </ul>
             <div class="pack-footer">
-              <a class="btn btn-primary btn-sm" href="https://github.com/tyrchen/chime/releases/download/v0.17.1/tech-developer.imepack.zip" data-i18n="packs.dlTech">
+              <a class="btn btn-primary btn-sm" id="dl-tech" href="https://github.com/tyrchen/chime/releases/latest/download/tech-developer.imepack.zip" data-i18n="packs.dlTech">
                 下载 tech-developer.imepack.zip
               </a>
               <button class="copy-cmd-btn" data-cmd="chime pack install ~/Downloads/tech-developer.imepack.zip" type="button">复制 CLI 安装命令</button>
@@ -308,7 +308,7 @@
                 <h3>chime-tier2-bi16l-14b-e4l4</h3>
                 <p class="pack-subtitle" data-i18n="p3.sub">14B 蒸馏 BI-16L 4-bit QAT 超级本地重排器</p>
               </div>
-              <span class="pack-version">v0.17.0 · 481 MB</span>
+              <span class="pack-version" id="ver-tier2">481 MB</span>
             </div>
             <p class="pack-body" data-i18n="p3.body">
               由 <code>Qwen3-14B-Base</code> 在线蒸馏并经精确 Group-64 4-bit QAT（量化损仅 <code>0.0049 nats</code>）压缩至 481 MB，体积不到 4B 模型的 1/4 却在盲测上追平 <strong>94.36%</strong>（<code>dev_suite 96.26%</code>）。解压后在偏好设置「词库与 AI → 本地 Tier-2」指向解压目录即可启用，5 分钟空闲自动卸载释放内存。
@@ -319,8 +319,32 @@
               <li><strong>延迟开销</strong>: 盲测 <code>p50 = 93.4 ms</code>（几乎零额外延迟）</li>
             </ul>
             <div class="pack-footer">
-              <a class="btn btn-primary btn-sm" href="https://github.com/tyrchen/chime/releases/download/v0.17.1/chime-tier2-bi16l-14b-e4l4.zip" data-i18n="packs.dlTier2">
+              <a class="btn btn-primary btn-sm" id="dl-tier2" href="https://github.com/tyrchen/chime/releases/latest/download/chime-tier2-bi16l-14b-e4l4.zip" data-i18n="packs.dlTier2">
                 下载 chime-tier2-bi16l-14b-e4l4.zip
+              </a>
+            </div>
+          </article>
+
+          <article class="pack-card">
+            <div class="pack-top">
+              <div>
+                <span class="routing-tag routing-classical">Offline Voice · Wave 10 Joint QAT</span>
+                <h3>qwen3-asr-0.6b-a8e8d4-g64</h3>
+                <p class="pack-subtitle" data-i18n="p4.sub">同模型两阶段离线双语语音引擎（支持外挂 MLX LoRA）</p>
+              </div>
+              <span class="pack-version" id="ver-voice">556 MB</span>
+            </div>
+            <p class="pack-body" data-i18n="p4.body">
+              基于 <code>Qwen3-ASR-0.6B</code> 联合编解码 QAT 蒸馏（Wave 10），双语技术词有偏置 CER 仅 <strong>0.85%</strong>，内置 <strong>Chime Deliver Protocol v1</strong>、终身个人记忆 Phonetic RAG、中文拆字说明自动抹除（4/4）与 <code>1.93×</code> 投机解码。推荐在「偏好设置 → 语音输入」一键下载更新，亦可挂载外部 <code>adapters/*.safetensors</code> LoRA。
+            </p>
+            <ul class="pack-specs">
+              <li><strong>model.safetensors</strong>: Audio 8-bit · Embed 8-bit · Decoder 4-bit (G64)</li>
+              <li><strong>端侧实测</strong>: 加载 <code>64 ms</code> · <code>RTF 0.011</code> · 零静音回声 (<code>0/10</code>)</li>
+              <li><strong>SHA-256</strong>: <code id="sha-voice">见发布页 SHA256SUMS.txt</code></li>
+            </ul>
+            <div class="pack-footer">
+              <a class="btn btn-primary btn-sm" id="dl-voice" href="https://github.com/tyrchen/chime/releases/latest/download/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip" data-i18n="packs.dlVoice">
+                下载离线语音模型包 (.zip)
               </a>
             </div>
           </article>
@@ -364,7 +388,7 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
 
   <footer class="footer">
     <div class="container footer-inner">
-      <p><span id="footer-version">Chime 拼音 v0.20.0</span> · Dual-licensed under MIT OR Apache-2.0 · Built with Rust, Swift 6 &amp; MLX Metal.</p>
+      <p><span id="footer-version">Chime 拼音</span> · Dual-licensed under MIT OR Apache-2.0 · Built with Rust, Swift 6 &amp; MLX Metal.</p>
       <p class="footer-links">
         <a href="https://github.com/tyrchen/chime/releases" target="_blank" rel="noopener">GitHub Releases</a>
         <span>·</span>

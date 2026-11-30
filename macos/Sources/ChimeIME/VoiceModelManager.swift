@@ -426,9 +426,10 @@ public final class VoiceModelManager: ObservableObject {
     }
 
     public func availableUpdateVersion(manifest: ChimeReleaseManifest?) -> String? {
-        guard installed, let localVer = installedVersion, let remoteVer = manifest?.voice_model_version, !remoteVer.isEmpty else {
+        guard installed, let remoteVer = manifest?.voice_model_version, !remoteVer.isEmpty else {
             return nil
         }
+        let localVer = installedVersion ?? "0.19.0"
         return ChimeUpdateManager.isVersionNewer(remoteVer, than: localVer) ? remoteVer : nil
     }
 

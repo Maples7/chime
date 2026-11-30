@@ -382,13 +382,73 @@ def build_deterministic_gloss_and_rag_pairs(
         if try_add(draft, f"[APPEND]{body}", terms, "w10_phonetic_rag"):
             rag_added += 1
 
-    # 3. Mode J: Zero-false-NOOP contrast
+    # 3. Mode J: Zero-false-NOOP contrast + Multi-sentence additive preservation (`S1？呃，S2` MUST keep BOTH!)
+    #    + Mode M: Spoken symbols (`井号/警号十五 -> #15`, `Pass Two -> Pass 2`, `/plan`, `下面4条`, `16字`)
+    #      & Use-Mention punctuation contrast (`同意句号 -> “同意。”` vs `这个句号是错的` kept Chinese)
+    #      & single-char stutter cleanup (`继继续 -> 继续`).
     prevs = [
         "",
         "刚才把第一层方案敲定了。",
         "模型训练已经跑到一半了。",
         "评测集上的指标都比上一版更好。",
     ]
+    symbol_use_mention_pairs = [
+        ("飞行记录仪一秒抓出了警号十五的精确真凶。", "[APPEND]飞行记录仪一秒抓出了 #15 的精确真凶。"),
+        ("刚才加的护栏已经救回了井号十二。", "[APPEND]刚才加的护栏已经救回了 #12。"),
+        ("我们直接看警号八和警号九这两条日志。", "[APPEND]我们直接看 #8 和 #9 这两条日志。"),
+        ("把井号二十一这个PR合并到主分支。", "[APPEND]把 #21 这个PR合并到主分支。"),
+        ("Pass Two试图把十六字截成八个字。", "[APPEND]Pass 2试图把16字截成8个字。"),
+        ("Pass One负责声学听写，Pass Two负责全局润色。", "[APPEND]Pass 1负责声学听写，Pass 2负责全局润色。"),
+        ("Tier One是十二层模型，Tier Two是十六层模型。", "[APPEND]Tier 1是12层模型，Tier 2是16层模型。"),
+        ("Phase One跑八百步，Phase Two跑一千步。", "[APPEND]Phase 1跑800步，Phase 2跑1000步。"),
+        ("建议直接按下面四条微调即将启动的代码。", "[APPEND]建议直接按下面 4 条微调即将启动的代码。"),
+        ("这次一共整理了下面五条优化建议。", "[APPEND]这次一共整理了下面 5 条优化建议。"),
+        ("刚才把井号十二后面的这个句号改成了逗号。", "[APPEND]刚才把 #12 后面的这个句号改成了逗号。"),
+        ("这个标点符号确实有点乱，后面的这个句号是错的。", "[APPEND]这个标点符号确实有点乱，后面的这个句号是错的。"),
+        ("中间多了一个没有必要的逗号，应该去掉。", "[APPEND]中间多了一个没有必要的逗号，应该去掉。"),
+        ("我这里要说的是中文表达的标点符号和数字符号。", "[APPEND]我这里要说的是中文表达的标点符号和数字符号。"),
+        ("先报两个好消息，一秒就能定位到根因。", "[APPEND]先报两个好消息，一秒就能定位到根因。"),
+        ("被护栏完整救回同意逗号我觉得这是非常正确的方向。", "[APPEND]被护栏完整救回“同意，”我觉得这是非常正确的方向。"),
+        ("Pass Two把整句截成了同意句号。", "[APPEND]Pass 2把整句截成了“同意。”。"),
+        ("在终端里输入斜杠plan就可以进入规划模式。", "[APPEND]在终端里输入 /plan 就可以进入规划模式。"),
+        ("在原有模型的基础上，呃，继继续按照这个思路训练呢？", "[APPEND]在原有模型的基础上，继续按照这个思路训练呢？"),
+        ("我觉得可可以先把这三项指标跑完再决定。", "[APPEND]我觉得可以先把这3项指标跑完再决定。"),
+        ("四比特量化后体积更小，端侧加载只要六十毫秒。", "[APPEND]4-bit量化后体积更小，端侧加载只要60 ms。"),
+    ]
+    for _ in range(1200):
+        d_s, t_s = rng.choice(symbol_use_mention_pairs)
+        lead = rng.choice(lead_fillers)
+        try_add(f"{lead}{d_s}", t_s, [], "w10_symbol_use_mention", prev=rng.choice(prevs))
+
+    additive_s1 = [
+        "你觉得这个方向如何？",
+        "这个架构你觉得怎么样？",
+        "刚才那段日志你看过了吗？",
+        "这一版的效果还满意吗？",
+        "我们先把第一层上线行不行？",
+        "这两个方案你更倾向哪一个？",
+        "现在的速度是不是快了很多？",
+        "这个标点问题咱们怎么解决？",
+        "我觉得这个思路非常扎实。",
+        "目前整体方向已经非常清晰了。",
+    ]
+    additive_s2 = [
+        "好好点评一下目前打算做的事情。",
+        "顺便帮我看看还有哪些边界情况没覆盖。",
+        "把关键指标和后续计划一起整理一下。",
+        "如果有风险点可以直接指出来。",
+        "接下来咱们就按这个节奏继续推进。",
+        "也看看能不能把这部分写进论文里。",
+        "最好能给出一套可落地的工程方案。",
+        "另外记得把评测矩阵同步更新掉。",
+    ]
+    additive_bridges = ["呃，", "嗯，", "呃，就是", "嗯，然后", "那个，"]
+    for _ in range(1000):
+        s1 = rng.choice(additive_s1)
+        s2 = rng.choice(additive_s2)
+        br = rng.choice(additive_bridges)
+        try_add(f"{s1}{br}{s2}", f"[APPEND]{s1}{s2}", [], "w10_keep_both_sentences", prev=rng.choice(prevs))
+
     noop_added = 0
     attempts = 0
     while noop_added < n_noop_det and attempts < n_noop_det * 20:
@@ -491,7 +551,7 @@ def main() -> None:
     for i in range(0, len(h_prompts), args.batch_size):
         if h_count >= args.n_mode_h:
             break
-        outs = generate_batch(model, tok, h_sys, h_prompts[i : i + args.batch_size], max_new_tokens=360, temperature=0.85)
+        outs = generate_batch(model, tok, h_prompts[i : i + args.batch_size], h_sys, max_new_tokens=360, temperature=0.85)
         for raw in outs:
             if h_count >= args.n_mode_h:
                 break
@@ -534,7 +594,7 @@ def main() -> None:
         if i_count >= args.n_mode_i_llm:
             break
         batch_specs = i_specs[i : i + args.batch_size]
-        outs = generate_batch(model, tok, i_sys, i_prompts[i : i + args.batch_size], max_new_tokens=240, temperature=0.85)
+        outs = generate_batch(model, tok, i_prompts[i : i + args.batch_size], i_sys, max_new_tokens=240, temperature=0.85)
         for (ent, mis, _, dists), raw in zip(batch_specs, outs):
             if i_count >= args.n_mode_i_llm:
                 break
@@ -582,7 +642,7 @@ def main() -> None:
         if k_count >= args.n_mode_k_llm:
             break
         batch_specs = k_specs[i : i + args.batch_size]
-        outs = generate_batch(model, tok, k_sys, k_prompts[i : i + args.batch_size], max_new_tokens=220, temperature=0.85)
+        outs = generate_batch(model, tok, k_prompts[i : i + args.batch_size], k_sys, max_new_tokens=220, temperature=0.85)
         for (word, _, _), raw in zip(batch_specs, outs):
             if k_count >= args.n_mode_k_llm:
                 break

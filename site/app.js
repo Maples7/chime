@@ -96,7 +96,7 @@ const I18N_EN = {
   "nav.diy": "Private LoRA",
   "hero.eyebrow": "macOS 14+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0",
   "hero.title": "139.6 MB 12-Layer SNLM breaks 94% solo — up to 94.55% blind holdout with 481 MB Tier-2.",
-  "hero.lead": "Chime is a 100% offline neural Chinese Pinyin IME and offline bilingual voice engine for Apple Silicon written in Rust and Swift 6. On keyboard input, our 139.6 MB BI-12L SOUP-50 + SNLM backbone (13.1 ms/keystroke p50) reaches 94.06% solo blind holdout and 94.55% (MRR 0.9560) with our 481 MB 14B-BI-16L Tier-2. Chime v0.20.0 introduces Chime Deliver Protocol v1 for on-device Qwen3-ASR-0.6B voice dictation (same-model two-pass self-deliver at 0 MB extra RAM, 0/10 silence echoes, closed-loop personal bias memory, and 1.91x speculative decoding).",
+  "hero.lead": "Chime is a 100% offline neural Chinese Pinyin IME and offline bilingual voice engine for Apple Silicon written in Rust and Swift 6. On keyboard input, our 139.6 MB BI-12L SOUP-50 + SNLM backbone (13.1 ms/keystroke p50) reaches 94.06% solo blind holdout and 94.55% (MRR 0.9560) with our 481 MB 14B-BI-16L Tier-2. On voice input, Wave 10 Joint Encoder-Decoder QAT + Chime Deliver Protocol v1 achieves 0.85% bilingual tech CER with lifetime Phonetic RAG, Chinese character-gloss elision, 1.93x speculative decoding, and pluggable Dual-Path MLX LoRA.",
   "hero.dlPkg": "Download macOS Installer (.pkg)",
   "hero.dlZip": "Portable Chime.app (.zip)",
   "hero.dlZipSub": "Unzip into ~/Library/Input Methods",
@@ -300,6 +300,23 @@ fetch("releases-manifest.json?ts=" + Date.now())
       const dlZip = document.getElementById("dl-zip");
       if (dlZip) dlZip.href = manifest.app_zip_url;
     }
+    if (manifest.packs_release_tag) {
+      const pTag = manifest.packs_release_tag;
+      const pVer = manifest.packs_version ? "v" + manifest.packs_version.replace(/^v/, "") : pTag;
+      const baseDl = `https://github.com/tyrchen/chime/releases/download/${pTag}`;
+      const vc = document.getElementById("ver-classics");
+      if (vc) vc.textContent = `${pVer} · 15 MB`;
+      const dc = document.getElementById("dl-classics");
+      if (dc) dc.href = `${baseDl}/classics-poetry.imepack.zip`;
+      const vt = document.getElementById("ver-tech");
+      if (vt) vt.textContent = `${pVer} · 3.8 MB`;
+      const dt = document.getElementById("dl-tech");
+      if (dt) dt.href = `${baseDl}/tech-developer.imepack.zip`;
+      const vt2 = document.getElementById("ver-tier2");
+      if (vt2) vt2.textContent = `${pVer} · 481 MB`;
+      const dt2 = document.getElementById("dl-tier2");
+      if (dt2) dt2.href = `${baseDl}/chime-tier2-bi16l-14b-e4l4.zip`;
+    }
     if (manifest.classics_sha256) {
       document.getElementById("sha-classics").textContent = manifest.classics_sha256.slice(0, 16) + "…";
       document.getElementById("sha-classics").title = manifest.classics_sha256;
@@ -307,6 +324,25 @@ fetch("releases-manifest.json?ts=" + Date.now())
     if (manifest.tech_sha256) {
       document.getElementById("sha-tech").textContent = manifest.tech_sha256.slice(0, 16) + "…";
       document.getElementById("sha-tech").title = manifest.tech_sha256;
+    }
+    if (manifest.voice_pack_url) {
+      const dv = document.getElementById("dl-voice");
+      if (dv) dv.href = manifest.voice_pack_url;
+    }
+    if (manifest.voice_model_version || manifest.voice_pack_bytes) {
+      const vv = document.getElementById("ver-voice");
+      if (vv) {
+        const vStr = manifest.voice_model_version ? "v" + manifest.voice_model_version.replace(/^v/, "") : "";
+        const mbStr = manifest.voice_pack_bytes ? `${Math.round(manifest.voice_pack_bytes / (1024 * 1024))} MB` : "556 MB";
+        vv.textContent = vStr ? `${vStr} · ${mbStr}` : mbStr;
+      }
+    }
+    if (manifest.voice_pack_sha256) {
+      const sv = document.getElementById("sha-voice");
+      if (sv) {
+        sv.textContent = manifest.voice_pack_sha256.slice(0, 16) + "…";
+        sv.title = manifest.voice_pack_sha256;
+      }
     }
   })
   .catch(() => {});

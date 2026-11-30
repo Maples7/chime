@@ -258,9 +258,25 @@ public final class ChimeUpdateManager: ObservableObject {
             if userInitiated {
                 statusMessage = "当前已是最新版本（v\(currentVersion)）。"
             }
-            // Automatically hot-update any installed official `.imepack` cartridge whose version
-            // lags the active app release (e.g. migrating older LoRAs to the 28L/36K base).
+            // Automatically hot-update any installed official `.imepack` cartridge, base neural
+            // model, or already-installed offline voice pack whose version lags the active release
+            // so users never have to manually click a second model-update button after upgrading.
             await autoUpdateOutdatedOfficialPacks(manifest: manifest)
+            autoUpdateOutdatedInstalledModels(manifest: manifest)
+        }
+    }
+
+    private func autoUpdateOutdatedInstalledModels(manifest: ChimeReleaseManifest) {
+        if availableBaseModelUpdate != nil, !isUpdatingBaseModel {
+            installOrUpdateBaseModel()
+        }
+        let voiceMgr = VoiceModelManager.shared
+        voiceMgr.refresh()
+        if let remoteVoiceVer = voiceMgr.availableUpdateVersion(manifest: manifest),
+           voiceMgr.progressMessage == nil
+        {
+            statusMessage = "正在后台自动升级离线语音模型至 v\(remoteVoiceVer)…"
+            voiceMgr.downloadOfficialPack()
         }
     }
 

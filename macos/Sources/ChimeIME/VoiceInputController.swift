@@ -77,6 +77,8 @@ struct VoiceDebugTraceDTO: Decodable {
     let pass2_ms: UInt64?
     let audio_ms: UInt64?
     let wav_path: String?
+    let model_version: String?
+    let stage_trace: String?
 }
 
 /// Decoded JSON snapshot from `chime_voice_snapshot`.
@@ -1072,6 +1074,8 @@ public final class ChimeVoiceController {
             "final_text": finalText,
             "noop_guarded": debugTrace?.noop_guarded ?? false,
             "wav_path": debugTrace?.wav_path ?? "",
+            "model_version": debugTrace?.model_version ?? "",
+            "stage_trace": debugTrace?.stage_trace ?? "",
         ]
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let json = String(data: data, encoding: .utf8)

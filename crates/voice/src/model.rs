@@ -112,11 +112,32 @@ pub struct VoiceModelConfig {
     pub text: TextDecoderConfig,
 }
 
+/// Optional companion JSON metadata for an external MLX `LoRA` adapter (`lora_config.json` or
+/// `<adapter_stem>.json`), e.g. `{"alpha": 16.0, "rank": 8}` or `{"scale": 1.0}`.
+#[derive(Debug, Clone, Deserialize, Default)]
+struct LoraAdapterConfig {
+    scale: Option<f32>,
+    alpha: Option<f32>,
+    rank: Option<usize>,
+}
+
+/// Pre-transposed FP16 low-rank adapter overlay (`delta = (x @ a_t) @ b_t_scaled`) stacked
+/// dynamically on top of an immutable FP16 or 4-bit/8-bit quantized linear layer with zero
+/// duplication of the base model weights.
+#[derive(Debug)]
+struct LoraOverlay {
+    /// Transposed down-projection `[in_dim, rank]` in FP16.
+    a_t: Array,
+    /// Transposed & pre-scaled up-projection `[rank, out_dim]` in FP16 (`scale * B^T`).
+    b_t_scaled: Array,
+}
+
 #[derive(Debug)]
 enum LinearWeight {
     Dense {
         weight_t: Array,
         bias: Option<Array>,
+        loras: Vec<LoraOverlay>,
     },
     Quantized {
         weight: Array,
@@ -125,12 +146,14 @@ enum LinearWeight {
         bias: Option<Array>,
         group_size: i32,
         bits: i32,
+        loras: Vec<LoraOverlay>,
     },
 }
 
 impl LinearWeight {
     fn load(
         raw: &mut HashMap<String, Array>,
+        lora_map: &mut HashMap<String, Vec<LoraOverlay>>,
         prefix: &str,
         group_size: i32,
         quant_bits: i32,
@@ -138,6 +161,7 @@ impl LinearWeight {
         let w_key = format!("{prefix}.weight");
         let weight = take_tensor(raw, &w_key)?;
         let bias = raw.remove(&format!("{prefix}.bias"));
+        let loras = lora_map.remove(prefix).unwrap_or_default();
         let scales_key = format!("{prefix}.scales");
         if let Some(scales) = raw.remove(&scales_key) {
             let biases = take_tensor(raw, &format!("{prefix}.biases"))?;
@@ -148,17 +172,22 @@ impl LinearWeight {
                 bias,
                 group_size,
                 bits: quant_bits,
+                loras,
             })
         } else {
             let weight_t = weight
                 .transpose_axes(&[1, 0])
                 .map_err(|e| VoiceError::Mlx(format!("transpose {w_key} failed: {e}")))?;
-            Ok(Self::Dense { weight_t, bias })
+            Ok(Self::Dense {
+                weight_t,
+                bias,
+                loras,
+            })
         }
     }
 
     fn forward(&self, x: &Array) -> Result<Array, VoiceError> {
-        let out = match self {
+        let mut out = match self {
             Self::Dense { weight_t, .. } => x
                 .matmul(weight_t)
                 .map_err(|e| VoiceError::Mlx(format!("dense matmul failed: {e}")))?,
@@ -180,9 +209,22 @@ impl LinearWeight {
                     .map_err(|e| VoiceError::Mlx(format!("quantized_matmul failed: {e}")))?
             }
         };
-        let bias = match self {
-            Self::Dense { bias, .. } | Self::Quantized { bias, .. } => bias.as_ref(),
+        let (bias, loras) = match self {
+            Self::Dense { bias, loras, .. } | Self::Quantized { bias, loras, .. } => {
+                (bias.as_ref(), loras.as_slice())
+            }
         };
+        for lora in loras {
+            let low = x
+                .matmul(&lora.a_t)
+                .map_err(|e| VoiceError::Mlx(format!("lora A matmul failed: {e}")))?;
+            let delta = low
+                .matmul(&lora.b_t_scaled)
+                .map_err(|e| VoiceError::Mlx(format!("lora B matmul failed: {e}")))?;
+            out = out
+                .add(&delta)
+                .map_err(|e| VoiceError::Mlx(format!("lora residual add failed: {e}")))?;
+        }
         if let Some(b) = bias {
             out.add(b)
                 .map_err(|e| VoiceError::Mlx(format!("linear bias add failed: {e}")))
@@ -190,6 +232,189 @@ impl LinearWeight {
             Ok(out)
         }
     }
+}
+
+/// Normalizes PEFT / MLX `LoRA` tensor keys into `(layer_prefix, is_b)` pairs, accepting both
+/// `HuggingFace` PEFT (`base_model.model.thinker.<p>.lora_A.weight`) and compact MLX
+/// (`<p>.lora_a` / `<p>.lora_b`) conventions.
+fn parse_lora_tensor_key(key: &str) -> Option<(String, bool)> {
+    let mut k = key;
+    for strip in ["base_model.model.", "thinker."] {
+        if let Some(rest) = k.strip_prefix(strip) {
+            k = rest;
+        }
+    }
+    for (suffix, is_b) in [
+        (".lora_A.weight", false),
+        (".lora_B.weight", true),
+        (".lora_a.weight", false),
+        (".lora_b.weight", true),
+        (".lora_A", false),
+        (".lora_B", true),
+        (".lora_a", false),
+        (".lora_b", true),
+    ] {
+        if let Some(prefix) = k.strip_suffix(suffix) {
+            return Some((prefix.to_string(), is_b));
+        }
+    }
+    None
+}
+
+type LoraOverlayMap = HashMap<String, Vec<LoraOverlay>>;
+
+/// Loads all optional external `LoRA` overlays for a voice pack (`dir/lora.safetensors` plus any
+/// sorted `dir/adapters/*.safetensors`, e.g. accent packs, domain packs, and personal on-device
+/// MLX `LoRA`) without modifying the base quantized `model.safetensors`.
+#[allow(clippy::too_many_lines)]
+fn load_lora_overlays(dir: &Path) -> Result<(LoraOverlayMap, Vec<String>), VoiceError> {
+    let mut adapter_files: Vec<std::path::PathBuf> = Vec::new();
+    let single = dir.join("lora.safetensors");
+    if single.is_file() {
+        adapter_files.push(single);
+    }
+    let adapters_dir = dir.join("adapters");
+    if adapters_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&adapters_dir)
+    {
+        let mut found: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "safetensors"))
+            .collect();
+        found.sort();
+        adapter_files.extend(found);
+    }
+    if adapter_files.is_empty() {
+        return Ok((HashMap::new(), Vec::new()));
+    }
+
+    let mut overlays: HashMap<String, Vec<LoraOverlay>> = HashMap::new();
+    let mut loaded_names: Vec<String> = Vec::new();
+    for path in adapter_files {
+        let cfg_path = path.with_extension("json");
+        let fallback_cfg = dir.join("lora_config.json");
+        let cfg: LoraAdapterConfig = if cfg_path.is_file() {
+            fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else if fallback_cfg.is_file() {
+            fs::read_to_string(&fallback_cfg)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            LoraAdapterConfig::default()
+        };
+
+        let tensors = Array::load_safetensors(&path)
+            .map_err(|e| VoiceError::Mlx(format!("failed loading LoRA {}: {e}", path.display())))?;
+        let mut pairs: HashMap<String, (Option<Array>, Option<Array>)> = HashMap::new();
+        for (k, v) in tensors {
+            if let Some((prefix, is_b)) = parse_lora_tensor_key(&k) {
+                let entry = pairs.entry(prefix).or_insert((None, None));
+                if is_b {
+                    entry.1 = Some(v);
+                } else {
+                    entry.0 = Some(v);
+                }
+            }
+        }
+        let mut adapter_attached = false;
+        for (prefix, (a_opt, b_opt)) in pairs {
+            if let (Some(a), Some(b)) = (a_opt, b_opt) {
+                let rank = a.shape().first().copied().unwrap_or(1).max(1);
+                #[allow(clippy::cast_precision_loss)]
+                let scale = cfg.scale.unwrap_or_else(|| match (cfg.alpha, cfg.rank) {
+                    (Some(alpha), Some(r)) if r > 0 => alpha / (r as f32),
+                    (Some(alpha), None) => alpha / (rank as f32),
+                    _ => 1.0,
+                });
+                let a_t = a
+                    .as_dtype(Dtype::Float16)
+                    .map_err(|e| VoiceError::Mlx(format!("lora A cast failed: {e}")))?
+                    .transpose_axes(&[1, 0])
+                    .map_err(|e| VoiceError::Mlx(format!("lora A transpose failed: {e}")))?;
+                let b_f16 = b
+                    .as_dtype(Dtype::Float16)
+                    .map_err(|e| VoiceError::Mlx(format!("lora B cast failed: {e}")))?;
+                let b_scaled = if (scale - 1.0).abs() > 1e-6 {
+                    let s_arr = Array::from_f32(scale)
+                        .as_dtype(Dtype::Float16)
+                        .map_err(|e| VoiceError::Mlx(format!("lora scale cast failed: {e}")))?;
+                    b_f16
+                        .multiply(&s_arr)
+                        .map_err(|e| VoiceError::Mlx(format!("lora B scale failed: {e}")))?
+                } else {
+                    b_f16
+                };
+                let b_t_scaled = b_scaled
+                    .transpose_axes(&[1, 0])
+                    .map_err(|e| VoiceError::Mlx(format!("lora B transpose failed: {e}")))?;
+                eval([&a_t, &b_t_scaled])
+                    .map_err(|e| VoiceError::Mlx(format!("lora eval failed: {e}")))?;
+                overlays
+                    .entry(prefix)
+                    .or_default()
+                    .push(LoraOverlay { a_t, b_t_scaled });
+                adapter_attached = true;
+            }
+        }
+        if adapter_attached {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("lora")
+                .to_string();
+            loaded_names.push(name);
+        }
+    }
+    Ok((overlays, loaded_names))
+}
+
+/// Reads the human-readable voice model version stamp (`manifest.json`'s `model_version` or
+/// `pack_id@sha8`) and appends any attached external `LoRA` adapter names.
+fn resolve_model_version(dir: &Path, lora_names: &[String]) -> String {
+    let manifest_path = dir.join("manifest.json");
+    let mut base = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map_or_else(
+            || {
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown")
+                    .to_string()
+            },
+            |v| {
+                if let Some(mv) = v.get("model_version").and_then(|x| x.as_str())
+                    && !mv.trim().is_empty()
+                {
+                    return mv.trim().to_string();
+                }
+                let pid = v
+                    .get("pack_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("qwen3-asr");
+                let sha8 = v
+                    .get("files")
+                    .and_then(|x| x.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find(|item| {
+                            item.get("name").and_then(|n| n.as_str()) == Some("model.safetensors")
+                        })
+                    })
+                    .and_then(|item| item.get("sha256").and_then(|s| s.as_str()))
+                    .map_or("unknown", |s| &s[..s.len().min(8)]);
+                format!("{pid}@{sha8}")
+            },
+        );
+    if !lora_names.is_empty() {
+        base.push_str("+lora:");
+        base.push_str(&lora_names.join(","));
+    }
+    base
 }
 
 #[derive(Debug)]
@@ -368,6 +593,8 @@ pub struct Qwen3AsrEngine {
     embed: TiedEmbedding,
     decoder_layers: Vec<DecoderLayer>,
     final_norm: Array,
+    active_lora_count: usize,
+    model_version: String,
 }
 
 impl Qwen3AsrEngine {
@@ -400,6 +627,9 @@ impl Qwen3AsrEngine {
 
         let mut raw = Array::load_safetensors(&st_path)
             .map_err(|e| VoiceError::Mlx(format!("MLX load_safetensors failed: {e}")))?;
+        let (mut lora_map, lora_names) = load_lora_overlays(dir)?;
+        let active_lora_count = lora_names.len();
+        let model_version = resolve_model_version(dir, &lora_names);
 
         let gs = cfg.quantization.group_size;
         let abits = cfg.quantization.audio_bits;
@@ -416,7 +646,8 @@ impl Qwen3AsrEngine {
             take_tensor(&mut raw, "audio_tower.conv2d2.bias")?,
             take_tensor(&mut raw, "audio_tower.conv2d3.bias")?,
         ];
-        let conv_out = LinearWeight::load(&mut raw, "audio_tower.conv_out", gs, abits)?;
+        let conv_out =
+            LinearWeight::load(&mut raw, &mut lora_map, "audio_tower.conv_out", gs, abits)?;
 
         let mut audio_layers = Vec::with_capacity(cfg.audio.encoder_layers);
         for i in 0..cfg.audio.encoder_layers {
@@ -424,26 +655,45 @@ impl Qwen3AsrEngine {
             audio_layers.push(AudioLayer {
                 attn_ln_w: take_tensor(&mut raw, &format!("{p}.self_attn_layer_norm.weight"))?,
                 attn_ln_b: take_tensor(&mut raw, &format!("{p}.self_attn_layer_norm.bias"))?,
-                q_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.q_proj"), gs, abits)?,
-                k_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.k_proj"), gs, abits)?,
-                v_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.v_proj"), gs, abits)?,
+                q_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.self_attn.q_proj"),
+                    gs,
+                    abits,
+                )?,
+                k_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.self_attn.k_proj"),
+                    gs,
+                    abits,
+                )?,
+                v_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.self_attn.v_proj"),
+                    gs,
+                    abits,
+                )?,
                 out_proj: LinearWeight::load(
                     &mut raw,
+                    &mut lora_map,
                     &format!("{p}.self_attn.out_proj"),
                     gs,
                     abits,
                 )?,
                 final_ln_w: take_tensor(&mut raw, &format!("{p}.final_layer_norm.weight"))?,
                 final_ln_b: take_tensor(&mut raw, &format!("{p}.final_layer_norm.bias"))?,
-                fc1: LinearWeight::load(&mut raw, &format!("{p}.fc1"), gs, abits)?,
-                fc2: LinearWeight::load(&mut raw, &format!("{p}.fc2"), gs, abits)?,
+                fc1: LinearWeight::load(&mut raw, &mut lora_map, &format!("{p}.fc1"), gs, abits)?,
+                fc2: LinearWeight::load(&mut raw, &mut lora_map, &format!("{p}.fc2"), gs, abits)?,
             });
         }
 
         let ln_post_w = take_tensor(&mut raw, "audio_tower.ln_post.weight")?;
         let ln_post_b = take_tensor(&mut raw, "audio_tower.ln_post.bias")?;
-        let proj1 = LinearWeight::load(&mut raw, "audio_tower.proj1", gs, 16)?;
-        let proj2 = LinearWeight::load(&mut raw, "audio_tower.proj2", gs, 16)?;
+        let proj1 = LinearWeight::load(&mut raw, &mut lora_map, "audio_tower.proj1", gs, 16)?;
+        let proj2 = LinearWeight::load(&mut raw, &mut lora_map, "audio_tower.proj2", gs, 16)?;
 
         let embed = TiedEmbedding::load(&mut raw, gs, ebits)?;
 
@@ -452,16 +702,58 @@ impl Qwen3AsrEngine {
             let p = format!("model.layers.{i}");
             decoder_layers.push(DecoderLayer {
                 input_ln: take_tensor(&mut raw, &format!("{p}.input_layernorm.weight"))?,
-                q_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.q_proj"), gs, dbits)?,
-                k_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.k_proj"), gs, dbits)?,
-                v_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.v_proj"), gs, dbits)?,
-                o_proj: LinearWeight::load(&mut raw, &format!("{p}.self_attn.o_proj"), gs, dbits)?,
+                q_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.self_attn.q_proj"),
+                    gs,
+                    dbits,
+                )?,
+                k_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.self_attn.k_proj"),
+                    gs,
+                    dbits,
+                )?,
+                v_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.self_attn.v_proj"),
+                    gs,
+                    dbits,
+                )?,
+                o_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.self_attn.o_proj"),
+                    gs,
+                    dbits,
+                )?,
                 q_norm: take_tensor(&mut raw, &format!("{p}.self_attn.q_norm.weight"))?,
                 k_norm: take_tensor(&mut raw, &format!("{p}.self_attn.k_norm.weight"))?,
                 post_ln: take_tensor(&mut raw, &format!("{p}.post_attention_layernorm.weight"))?,
-                gate_proj: LinearWeight::load(&mut raw, &format!("{p}.mlp.gate_proj"), gs, dbits)?,
-                up_proj: LinearWeight::load(&mut raw, &format!("{p}.mlp.up_proj"), gs, dbits)?,
-                down_proj: LinearWeight::load(&mut raw, &format!("{p}.mlp.down_proj"), gs, dbits)?,
+                gate_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.mlp.gate_proj"),
+                    gs,
+                    dbits,
+                )?,
+                up_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.mlp.up_proj"),
+                    gs,
+                    dbits,
+                )?,
+                down_proj: LinearWeight::load(
+                    &mut raw,
+                    &mut lora_map,
+                    &format!("{p}.mlp.down_proj"),
+                    gs,
+                    dbits,
+                )?,
             });
         }
         let final_norm = take_tensor(&mut raw, "model.norm.weight")?;
@@ -484,7 +776,23 @@ impl Qwen3AsrEngine {
             embed,
             decoder_layers,
             final_norm,
+            active_lora_count,
+            model_version,
         })
+    }
+
+    /// Returns the loaded voice pack version stamp (e.g. `wave9-a8e8d4@fb1977f5`, plus any active
+    /// external `LoRA` adapters) for flight-recorder provenance logging.
+    #[must_use]
+    pub fn model_version(&self) -> &str {
+        &self.model_version
+    }
+
+    /// Returns the number of external pluggable MLX `LoRA` adapters (`lora.safetensors` and
+    /// `adapters/*.safetensors`) currently attached on top of the immutable quantized base pack.
+    #[must_use]
+    pub const fn active_lora_count(&self) -> usize {
+        self.active_lora_count
     }
 
     /// Returns `true` when this voice pack natively supports end-to-end `mode: written`
@@ -1742,5 +2050,55 @@ mod tests {
         let mut echo_ids = vec![151_704];
         echo_ids.extend(0..40);
         assert!(is_suspicious_asr_output(&echo_ids, false, 151_704, 8_000));
+    }
+
+    #[test]
+    fn test_parse_lora_tensor_key_supports_peft_and_mlx_conventions() {
+        assert_eq!(
+            parse_lora_tensor_key(
+                "base_model.model.thinker.model.layers.0.self_attn.q_proj.lora_A.weight"
+            ),
+            Some(("model.layers.0.self_attn.q_proj".to_string(), false))
+        );
+        assert_eq!(
+            parse_lora_tensor_key("thinker.audio_tower.layers.17.fc1.lora_B.weight"),
+            Some(("audio_tower.layers.17.fc1".to_string(), true))
+        );
+        assert_eq!(
+            parse_lora_tensor_key("model.layers.5.mlp.down_proj.lora_a"),
+            Some(("model.layers.5.mlp.down_proj".to_string(), false))
+        );
+        assert_eq!(
+            parse_lora_tensor_key("model.layers.5.mlp.down_proj.lora_b"),
+            Some(("model.layers.5.mlp.down_proj".to_string(), true))
+        );
+        assert_eq!(
+            parse_lora_tensor_key("model.layers.5.mlp.down_proj.weight"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_dual_path_lora_linear_matches_reference_sum() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Base W: [2, 3] = [[1, 0, 0], [0, 1, 0]]; x: [1, 3] = [2, 3, 4] -> base = [2, 3].
+        // LoRA: A: [1, 3] = [1, 1, 1], B: [2, 1] = [[0.5], [-0.5]], scale = 2.0
+        // -> (x @ A^T) = 9, delta = [9 * 1.0, 9 * -1.0] = [9, -9] -> total = [11, -6].
+        let w_t = Array::from_slice(&[1.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0], &[3, 2])
+            .as_dtype(Dtype::Float16)?;
+        let a_t = Array::from_slice(&[1.0_f32, 1.0, 1.0], &[3, 1]).as_dtype(Dtype::Float16)?;
+        let b_t_scaled = Array::from_slice(&[1.0_f32, -1.0], &[1, 2]).as_dtype(Dtype::Float16)?;
+        let lin = LinearWeight::Dense {
+            weight_t: w_t,
+            bias: None,
+            loras: vec![LoraOverlay { a_t, b_t_scaled }],
+        };
+        let x = Array::from_slice(&[2.0_f32, 3.0, 4.0], &[1, 3]).as_dtype(Dtype::Float16)?;
+        let out = lin.forward(&x)?.as_dtype(Dtype::Float32)?;
+        eval([&out])?;
+        let vals = out.as_slice::<f32>();
+        assert!((vals[0] - 11.0).abs() < 1e-2, "got {vals:?}");
+        assert!((vals[1] - (-6.0)).abs() < 1e-2, "got {vals:?}");
+        Ok(())
     }
 }

@@ -15,7 +15,7 @@ use std::{
 
 use crate::{
     VoiceError, VoiceOutputStyle,
-    mel::{SAMPLE_RATE, find_low_energy_split, has_speech_energy},
+    mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
     model::{Qwen3AsrEngine, StreamCache},
     phonetic_rag::PhoneticMemoryIndex,
     postprocess::clean_transcript_with_style,
@@ -35,13 +35,14 @@ const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 18) / 100;
 /// Minimum captured audio (`0.28 s`) before firing the very first preview (guarded by
 /// `has_speech_energy` and Wave 5+ `0/10` silence-echo training).
 const FIRST_PREVIEW_MIN_SAMPLES: usize = (SAMPLE_RATE * 28) / 100;
-/// Maximum active audio window (`22 s`) before committing a low-energy prefix chunk, keeping
-/// natural 15–21 s multi-clause dictations inside one cohesive Pass 2 global delivery pass.
-const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 22;
-/// Minimum prefix chunk length when rolling a long utterance (`14 s`).
-const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 14;
-/// Maximum split search point (`19 s`).
-const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 19;
+/// Maximum active audio window (`36 s`) before committing a low-energy prefix chunk, keeping
+/// virtually all natural 15–35 s multi-clause dictations inside one cohesive Pass 2 global
+/// delivery pass without mid-sentence chunk-boundary period breaks.
+const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 36;
+/// Minimum prefix chunk length when rolling a long utterance (`24 s`).
+const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 24;
+/// Maximum split search point (`32 s`).
+const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 32;
 
 /// Exact ASCII prefixes for Chime Deliver Protocol v1 (MECE 3-action algebra) and Wave 4
 /// single-pass `[REPLACE]` backwards compatibility.
@@ -97,8 +98,11 @@ fn build_deliver_system_prompt_with_rag(
     let mut lines = Vec::with_capacity(3);
     lines.push("mode: deliver".to_string());
 
-    // Merge phonetically retrieved lifetime personal terms FIRST (highest relevance to this
-    // specific Pass 1 draft), followed by pre-speech high-information bias entities from line 1.
+    // Merge phonetically retrieved lifetime personal CJK terms FIRST (guaranteed phonetic match
+    // against this exact Pass 1 draft), followed ONLY by ASCII / alphanumeric tech terms from line
+    // 1 (`Fn`, `Colab`, `worktree`, `A100`). Never inject unrelated pure-CJK global words into
+    // Pass 2 when `rag_terms` did not match `draft` — that caused prompt-echo `[REWRITE]`
+    // hallucinations on short utterances (flight-recorder #64: `瘦金体。似乎。全跑。越好。`).
     let mut merged: Vec<String> = Vec::with_capacity(14);
     for t in rag_terms {
         let trimmed = t.trim();
@@ -112,7 +116,8 @@ fn build_deliver_system_prompt_with_rag(
     {
         for part in first_line.split(',') {
             let trimmed = part.trim();
-            if !trimmed.is_empty() && !merged.iter().any(|x| x == trimmed) {
+            let has_ascii_alnum = trimmed.chars().any(|c| c.is_ascii_alphanumeric());
+            if has_ascii_alnum && !merged.iter().any(|x| x == trimmed) {
                 merged.push(trimmed.to_string());
                 if merged.len() >= 14 {
                     break;
@@ -199,19 +204,264 @@ fn should_allow_noop(draft: &str) -> bool {
     count_substantive_chars(trimmed) <= 4
 }
 
+/// Returns `true` when `draft` contains an explicit mid-sentence self-correction (`不对` /
+/// `说错了` / `应该是` / `改成` / `换成`) followed by `>= 4` substantive replacement chars (e.g.
+/// flight-recorder #29: `...吞数字，那接下来我会，呃，不对，呃，我不知道它会不会吞，呃，文字。`),
+/// yet Pass 2 kept the pre-correction clause and prematurely hit EOS before the correction tail.
+fn dropped_self_correction_tail(draft: &str, body: &str) -> bool {
+    const SELF_CORRECTION_CUES: &[&str] = &["不对", "说错了", "写错了", "应该是", "改成", "换成"];
+    let Some(cue_end) = SELF_CORRECTION_CUES
+        .iter()
+        .filter_map(|cue| draft.rfind(cue).map(|pos| pos + cue.len()))
+        .max()
+    else {
+        return false;
+    };
+    let post_chars: Vec<char> = draft[cue_end..]
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '，' | '。'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | '呃'
+                        | '嗯'
+                        | '啊'
+                        | '吧'
+                        | '呢'
+                        | '嘛'
+                )
+        })
+        .collect();
+    if post_chars.len() < 4 {
+        return false;
+    }
+    let body_tail: String = body
+        .chars()
+        .rev()
+        .take(post_chars.len().saturating_add(16))
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let tail_window: &[char] = &post_chars[post_chars.len().saturating_sub(4)..];
+    let tail_kept = tail_window
+        .iter()
+        .filter(|&&c| body_tail.contains(c))
+        .count();
+    if tail_kept.saturating_mul(100) < tail_window.len().saturating_mul(50) {
+        return true;
+    }
+    // Check contiguous final bigrams (`文字` / `吞文`) so a shared character from the
+    // pre-correction phrase (`数字` sharing `字`) cannot mask a swallowed self-correction tail.
+    // Skip when the final bigram is purely Chinese numerals that ITN legitimately rewrites to ASCII
+    // digits.
+    let is_zh_numeral = |c: char| "零一二两三四五六七八九十百千万点".contains(c);
+    let last_two: String = post_chars[post_chars.len() - 2..].iter().collect();
+    let prev_two: String = post_chars[post_chars.len() - 3..post_chars.len() - 1]
+        .iter()
+        .collect();
+    let last_is_numeral = last_two.chars().all(is_zh_numeral);
+    !last_is_numeral && !body_tail.contains(&last_two) && !body_tail.contains(&prev_two)
+}
+
+/// Permanent safety circuit breaker (#52): catches premature EOS right at a trailing hesitation
+/// (`...让 GPU 能够，呃，去干那些，有高价值的事情。` -> `...让 GPU 能够。`) where overall
+/// retention is high (`~88%`) yet the entire final substantive clause (`>= 6` content chars) was
+/// silently dropped. Explicitly exempts Mode-K spoken gloss endings (`骨头的骨、架子的架`,
+/// `工作的那个Work`) and numeral/ITN endings so native model polish is never blocked.
+fn dropped_trailing_clause(draft: &str, body: &str) -> bool {
+    const GLOSS_EXEMPT_CUES: &[&str] = &[
+        "的那个",
+        "那个",
+        "的骨",
+        "的架",
+        "的张",
+        "的李",
+        "的伟",
+        "的基",
+        "的座",
+        "的字",
+        "的帖",
+        "的贴",
+        "算了",
+        "不用了",
+        "没事",
+        "就是这样",
+        "对吧",
+        "好吧",
+    ];
+    let d_chars: Vec<char> = draft
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '，' | '。'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | '呃'
+                        | '嗯'
+                        | '啊'
+                        | '吧'
+                        | '呢'
+                        | '嘛'
+                        | '呀'
+                        | '哦'
+                )
+        })
+        .collect();
+    let b_chars: Vec<char> = body
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !matches!(c, '，' | '。' | '！' | '？' | '、' | ',' | '.' | '!' | '?')
+        })
+        .collect();
+    if d_chars.len() < 16 || b_chars.len() + 6 > d_chars.len() {
+        return false;
+    }
+    // Check if the trailing 18 chars of `draft` look like a Mode-K character/bilingual gloss
+    // (`X的Y，Z的W` or `工作的那个Work`), which Pass 2 is SUPPOSED to elide.
+    let draft_tail_str: String = draft
+        .chars()
+        .rev()
+        .take(20)
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let de_count = draft_tail_str.chars().filter(|&c| c == '的').count();
+    if de_count >= 2 || GLOSS_EXEMPT_CUES.iter().any(|c| draft_tail_str.contains(c)) {
+        return false;
+    }
+    let is_zh_numeral = |c: char| "零一二两三四五六七八九十百千万点".contains(c);
+    let last_two: String = d_chars[d_chars.len() - 2..].iter().collect();
+    let prev_two: String = d_chars[d_chars.len() - 3..d_chars.len() - 1]
+        .iter()
+        .collect();
+    let earlier_two: String = d_chars[d_chars.len() - 4..d_chars.len() - 2]
+        .iter()
+        .collect();
+    if last_two.chars().any(is_zh_numeral) || last_two.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let body_tail: String = b_chars
+        .iter()
+        .rev()
+        .take(18)
+        .copied()
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    !body_tail.contains(&last_two)
+        && !body_tail.contains(&prev_two)
+        && !body_tail.contains(&earlier_two)
+}
+
 /// Returns `true` when Pass 2 `[APPEND]` dropped an implausibly large fraction (`> 42%`) of a
-/// substantive draft (`>= 12` content chars), indicating premature EOS truncation (e.g. live
-/// flight-recorder #5 / #8). Note: a genuine mid-utterance self-restart keeps the *trailing*
-/// clause and discards the false start, whereas premature EOS keeps a short *leading* prefix;
-/// therefore we only allow a short output when an explicit reset cue appears AND the output is
-/// NOT merely a truncated leading prefix of `draft`.
+/// substantive draft (`>= 12` content chars) OR silently deleted an entire complete sentence
+/// (`>= 6` substantive chars ending in `？`/`！`/`。`, e.g. live flight-recorder #15:
+/// `"你觉得这个方向如何？呃，好好点评一下……"` -> `"好好点评一下……"`) without any explicit
+/// contradiction/restart cue.
 fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
-    const FULL_RESTART_CUES: &[&str] = &["重新说，", "重说一遍，", "删掉重写", "算了重新"];
+    const FULL_RESTART_CUES: &[&str] = &[
+        "重新说，",
+        "重说一遍，",
+        "删掉重写",
+        "算了重新",
+        "不对，",
+        "不是，",
+        "改成",
+        "换成",
+    ];
+    const CONTRADICTION_CUES: &[&str] = &[
+        "不对",
+        "不是",
+        "算了",
+        "重说",
+        "重新说",
+        "删掉",
+        "去掉",
+        "改成",
+        "换成",
+        "划掉",
+        "写错了",
+    ];
     let d_cnt = count_substantive_chars(draft);
     if d_cnt < 12 {
         return false;
     }
     let b_cnt = count_substantive_chars(body);
+
+    // 1. Whole-sentence deletion guard (#15): if `draft` has >= 2 sentences separated by
+    //    `？`/`！`/`。` and NO explicit contradiction cue, Pass 2 must never wipe out an entire
+    //    substantive sentence (>= 6 content chars) while keeping only the sibling sentence.
+    if !CONTRADICTION_CUES.iter().any(|c| draft.contains(c)) {
+        let mut sentences: Vec<&str> = Vec::new();
+        let mut start = 0usize;
+        for (idx, ch) in draft.char_indices() {
+            if matches!(ch, '？' | '！' | '。' | '?' | '!') {
+                let end = idx + ch.len_utf8();
+                let seg = draft[start..end].trim();
+                if count_substantive_chars(seg) >= 6 {
+                    sentences.push(seg);
+                }
+                start = end;
+            }
+        }
+        if start < draft.len() {
+            let tail = draft[start..].trim();
+            if count_substantive_chars(tail) >= 6 {
+                sentences.push(tail);
+            }
+        }
+        if sentences.len() >= 2 {
+            for seg in sentences {
+                let seg_chars: Vec<char> = seg
+                    .chars()
+                    .filter(|&c| {
+                        !c.is_whitespace()
+                            && !matches!(
+                                c,
+                                '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?' | '呃' | '嗯'
+                            )
+                    })
+                    .collect();
+                if seg_chars.len() >= 6 {
+                    let kept = seg_chars.iter().filter(|&&c| body.contains(c)).count();
+                    if kept.saturating_mul(100) < seg_chars.len().saturating_mul(30) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Self-correction tail swallow guard (#29).
+    if dropped_self_correction_tail(draft, body) {
+        return true;
+    }
+
+    // 3. Premature-EOS trailing-clause swallow guard (#52).
+    if dropped_trailing_clause(draft, body) {
+        return true;
+    }
+
+    // 4. Overall ratio truncation guard (#5, #8, #12).
     if b_cnt.saturating_mul(100) >= d_cnt.saturating_mul(58) {
         return false;
     }
@@ -286,6 +536,26 @@ fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
     if overlap_pct < 25 && !DELETE_CUES.iter().any(|c| draft.contains(c)) {
         return false;
     }
+    // Hallucination / prompt-echo grounding invariant (#64): a genuine `[REWRITE]` must be
+    // grounded in `prev ∪ draft`. Reject outputs where > 45% of substantive characters appear in
+    // NEITHER `prev` NOR `draft` (e.g. `prev="详细越好。"`, `draft="越详细越好。"` hallucinating
+    // `[REWRITE]瘦金体。似乎。全跑。越好。` from system prompt `terms:`).
+    let body_chars: Vec<char> = body_t
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !matches!(c, '，' | '。' | '！' | '？' | '、' | ',' | '.' | '!' | '?')
+        })
+        .collect();
+    if body_chars.len() >= 5 {
+        let grounded = body_chars
+            .iter()
+            .filter(|&&c| prev_t.contains(c) || draft.contains(c))
+            .count();
+        if grounded.saturating_mul(100) < body_chars.len().saturating_mul(55) {
+            return false;
+        }
+    }
     true
 }
 
@@ -323,12 +593,205 @@ fn repair_doubled_char_hallucination(draft: &str, body: &str) -> String {
     out.into_iter().collect()
 }
 
+/// Permanent systems stitch invariant: when a >36 s continuous dictation rolls an intermediate
+/// audio chunk mid-sentence, Qwen3-ASR often appends a synthetic period (`。`) because the cut
+/// audio ends abruptly. Strip that synthetic period when the chunk ends on an incomplete phrase
+/// modifier (`我其实并不。`, `然后再根据一款。`, `中文表达的。`) or downgrade trailing
+/// conjunctions (`但是。` -> `但是，`) so the next chunk stitches seamlessly.
+fn strip_rolling_chunk_mid_phrase_period(text: &str) -> String {
+    const TRAILING_CONJUNCTIONS: &[&str] = &[
+        "但是",
+        "而且",
+        "不过",
+        "因为",
+        "所以",
+        "如果",
+        "虽然",
+        "或者",
+        "包括",
+        "并且",
+        "以及",
+        "然后",
+        "同时",
+        "就是",
+        "尤其是",
+        "比如",
+        "例如",
+    ];
+    const INCOMPLETE_MODIFIERS: &[char] = &[
+        '的', '地', '得', '不', '很', '更', '最', '款', '个', '种', '把', '被', '将', '和', '与',
+        '跟', '从', '在', '对', '让', '给', '向', '用', '按', '为', '于', '这', '那',
+    ];
+    let trimmed = text.trim();
+    let Some(stem) = trimmed.strip_suffix('。') else {
+        return trimmed.to_string();
+    };
+    if TRAILING_CONJUNCTIONS.iter().any(|c| stem.ends_with(c)) {
+        return format!("{stem}，");
+    }
+    if stem
+        .chars()
+        .last()
+        .is_some_and(|c| INCOMPLETE_MODIFIERS.contains(&c))
+    {
+        return stem.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Parses a short Chinese cardinal numeral (`零`..`九千九百九十九`, e.g. `四`, `五`, `十`,
+/// `一百`, `两百`, `三点五`? integers only here) into its ASCII decimal string.
+fn parse_zh_cardinal_int(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let digit_val = |c: char| -> Option<u32> {
+        match c {
+            '零' | '〇' => Some(0),
+            '一' => Some(1),
+            '二' | '两' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        }
+    };
+    // Spoken digit-by-digit sequence (`四零九零` -> `4090`, `二零二六` -> `2026`).
+    if s.chars().all(|c| digit_val(c).is_some()) {
+        let mut acc = 0u32;
+        for c in s.chars() {
+            acc = acc.checked_mul(10)?.checked_add(digit_val(c)?)?;
+        }
+        return Some(acc);
+    }
+    // Standard Chinese positional cardinal (`十`, `十五`, `一百`, `两百`, `三百五十`).
+    let mut total = 0u32;
+    let mut cur = 0u32;
+    let mut saw_unit = false;
+    for c in s.chars() {
+        if let Some(d) = digit_val(c) {
+            cur = d;
+        } else {
+            let mult = match c {
+                '十' => 10,
+                '百' => 100,
+                '千' => 1000,
+                _ => return None,
+            };
+            let factor = if cur == 0 && mult == 10 && !saw_unit {
+                1
+            } else {
+                cur
+            };
+            total = total.checked_add(factor.checked_mul(mult)?)?;
+            cur = 0;
+            saw_unit = true;
+        }
+    }
+    total.checked_add(cur)
+}
+
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode M2]`
+/// Deterministically normalizes context-free alphanumeric hardware/model/version codes
+/// (`G四 -> G4`, `H一百 -> H100`, `A一百 -> A100`, `L四 -> L4`, `T四 -> T4`, `M五 -> M5`,
+/// `V十 -> V10`, `B两百 -> B200`, `Wave九 -> Wave 9`, `Lasso三 -> Lasso 3`, `Qwen三 -> Qwen3`)
+/// when Pass 2 leaves Chinese numerals attached to ASCII prefixes.
+///
+/// Retirement criterion: once Wave 10+ hits >=99% native accuracy on alphanumeric codes and
+/// `voice_debug_score.py` reports ~0% scaffold trigger rate across live utterances, delete this
+/// scaffold so the neural model owns ITN end-to-end.
+fn normalize_context_free_alphanumeric_codes(text: &str) -> String {
+    const ZH_NUM_CHARS: &str = "零〇一二两三四五六七八九十百千";
+    const CLASSIFIERS_AFTER_ONE: &[char] = &[
+        '个', '下', '次', '点', '些', '种', '条', '句', '遍', '样', '直', '起', '定', '般', '切',
+        '共', '致', '步', '套', '份', '张', '台', '把', '层',
+    ];
+    // 1. Named multi-letter product/model prefixes (`Wave九 -> Wave 9`, `Qwen三 -> Qwen3`).
+    const NAMED_PREFIXES: &[(&str, &str)] = &[
+        ("Wave", " "),
+        ("Lasso", " "),
+        ("Pass", " "),
+        ("Llama", " "),
+        ("Claude", " "),
+        ("Gemini", " "),
+        ("Qwen", ""),
+        ("GPT", "-"),
+    ];
+    let mut work = text.to_string();
+    for &(prefix, sep) in NAMED_PREFIXES {
+        let mut rebuilt = String::with_capacity(work.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = work[cursor..].find(prefix) {
+            let start = cursor + rel;
+            let after_idx = start + prefix.len();
+            rebuilt.push_str(&work[cursor..after_idx]);
+            let rest = &work[after_idx..];
+            let num_len: usize = rest
+                .chars()
+                .take_while(|&c| ZH_NUM_CHARS.contains(c))
+                .map(char::len_utf8)
+                .sum();
+            if num_len > 0
+                && let Some(val) = parse_zh_cardinal_int(&rest[..num_len])
+            {
+                let next_ch = rest[num_len..].chars().next();
+                let skip_one_cls = &rest[..num_len] == "一"
+                    && next_ch.is_some_and(|c| CLASSIFIERS_AFTER_ONE.contains(&c));
+                if !skip_one_cls {
+                    rebuilt.push_str(sep);
+                    rebuilt.push_str(&val.to_string());
+                    cursor = after_idx + num_len;
+                    continue;
+                }
+            }
+            cursor = after_idx;
+        }
+        rebuilt.push_str(&work[cursor..]);
+        work = rebuilt;
+    }
+
+    // 2. Single uppercase letter + Chinese numeral (`G四 -> G4`, `H一百 -> H100`, `A一百 -> A100`).
+    let chars: Vec<char> = work.chars().collect();
+    let mut out = String::with_capacity(work.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let prev_is_ascii_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+        if ch.is_ascii_uppercase() && !prev_is_ascii_alnum && i + 1 < chars.len() {
+            let mut j = i + 1;
+            while j < chars.len() && ZH_NUM_CHARS.contains(chars[j]) {
+                j += 1;
+            }
+            if j > i + 1 {
+                let zh_num: String = chars[i + 1..j].iter().collect();
+                let next_ch = chars.get(j).copied();
+                let skip_one_cls =
+                    zh_num == "一" && next_ch.is_some_and(|c| CLASSIFIERS_AFTER_ONE.contains(&c));
+                if !skip_one_cls && let Some(val) = parse_zh_cardinal_int(&zh_num) {
+                    out.push(ch);
+                    out.push_str(&val.to_string());
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode H / M]`
 /// Lightweight deterministic hygiene pass after Pass 2 `deliver_text` that repairs only
-/// indisputable residual artifacts (stray hesitation clusters `,嗯,` / `,呃,` and weak-pause fake
-/// periods around coordinating conjunctions like `但是。` / `。或者` / `。但是` / `。而且` /
-/// `。包括`) without altering substantive wording.
+/// indisputable residual artifacts (stray hesitation clusters `,嗯,` / `,呃,`, weak-pause fake
+/// periods around coordinating conjunctions, and context-free `[A-Z]+中文数字` codes) without
+/// altering substantive wording.
 fn clean_deliver_residual_artifacts(text: &str) -> String {
-    let mut out = text.trim().to_string();
+    let mut out = normalize_context_free_alphanumeric_codes(text.trim());
     if out.is_empty() {
         return out;
     }
@@ -790,6 +1253,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                 let (_, seg_body) = parse_replace_output(&seg_text, false);
                                 clean_transcript_with_style(seg_body, eff_style)
                             };
+                            let cleaned = strip_rolling_chunk_mid_phrase_period(&cleaned);
                             if !cleaned.is_empty() {
                                 write_json_frame(
                                     &mut stdout,
@@ -948,6 +1412,7 @@ fn finish_utterance<W: io::Write>(
                 debug: Some(VoiceDebugTrace {
                     audio_ms,
                     wav_path,
+                    model_version: eng.model_version().to_string(),
                     ..VoiceDebugTrace::default()
                 }),
             },
@@ -955,8 +1420,22 @@ fn finish_utterance<W: io::Write>(
         return Ok(());
     }
 
+    // WhisperX-inspired VAD silence compression: only rewrite `final_pcm` (and invalidate the
+    // streaming audio cache) when the utterance actually contained >= 1.0 s of dead room air /
+    // thinking pause, preserving 100% cache hit speed on snappy utterances.
+    let mut final_pcm = if utt.active_pcm.len() > SAMPLE_RATE * 5 {
+        let compressed = compress_long_silences(&utt.active_pcm);
+        if compressed.len() + SAMPLE_RATE <= utt.active_pcm.len() && has_speech_energy(&compressed)
+        {
+            utt.stream_cache.reset();
+            compressed
+        } else {
+            utt.active_pcm.clone()
+        }
+    } else {
+        utt.active_pcm.clone()
+    };
     // Pad 200 ms of trailing silence for clean end-of-utterance punctuation.
-    let mut final_pcm = utt.active_pcm.clone();
     final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
     let native_written = eng.supports_written_style();
     let deliver_mode = eng.supports_deliver_mode();
@@ -996,6 +1475,7 @@ fn finish_utterance<W: io::Write>(
                                 pass1_ms,
                                 audio_ms,
                                 wav_path,
+                                model_version: eng.model_version().to_string(),
                                 ..VoiceDebugTrace::default()
                             }),
                         },
@@ -1014,21 +1494,26 @@ fn finish_utterance<W: io::Write>(
                     .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
                 let pass2_ms = u64::try_from(t_p2.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let mut noop_guarded = false;
+                let mut guard_reason = "none";
+                let mut post_guard_text = String::new();
                 let (text, replace_prev, noop) =
                     match parse_deliver_output(&deliv_raw, allow_replace) {
                         DeliverAction::Append(body) => {
                             if is_severe_append_truncation(&draft, body) {
                                 noop_guarded = true;
-                                (
-                                    clean_deliver_residual_artifacts(&clean_transcript_with_style(
-                                        &draft,
-                                        VoiceOutputStyle::LightClean,
-                                    )),
-                                    false,
-                                    false,
-                                )
+                                guard_reason = "append_truncation";
+                                let pg = clean_transcript_with_style(
+                                    &draft,
+                                    VoiceOutputStyle::LightClean,
+                                );
+                                post_guard_text.clone_from(&pg);
+                                (clean_deliver_residual_artifacts(&pg), false, false)
                             } else {
                                 let fixed = repair_doubled_char_hallucination(&draft, body);
+                                if fixed != body {
+                                    guard_reason = "doubled_char_repair";
+                                }
+                                post_guard_text.clone_from(&fixed);
                                 (clean_deliver_residual_artifacts(&fixed), false, false)
                             }
                         }
@@ -1038,15 +1523,16 @@ fn finish_utterance<W: io::Write>(
                                     String::new()
                                 } else {
                                     let fixed = repair_doubled_char_hallucination(&draft, body);
+                                    if fixed != body {
+                                        guard_reason = "doubled_char_repair";
+                                    }
+                                    post_guard_text.clone_from(&fixed);
                                     clean_deliver_residual_artifacts(&fixed)
                                 };
                                 (cleaned, true, false)
                             } else {
-                                // False `[REWRITE]` rejected (e.g. `body == prev` swallowing
-                                // `draft`, or erasing `prev` on a normal continuation): retry
-                                // cleanly with `prev = ""` so the user's new utterance appends
-                                // intact while `prev` remains untouched!
                                 noop_guarded = true;
+                                guard_reason = "false_rewrite_retry";
                                 let retry_sys = build_deliver_system_prompt_with_rag(
                                     &utt.system_prompt,
                                     &rag_hits,
@@ -1067,6 +1553,7 @@ fn finish_utterance<W: io::Write>(
                                         VoiceOutputStyle::LightClean,
                                     ),
                                 };
+                                post_guard_text.clone_from(&fallback);
                                 (clean_deliver_residual_artifacts(&fallback), false, false)
                             }
                         }
@@ -1075,16 +1562,21 @@ fn finish_utterance<W: io::Write>(
                         }
                         DeliverAction::Noop => {
                             noop_guarded = true;
-                            (
-                                clean_deliver_residual_artifacts(&clean_transcript_with_style(
-                                    &draft,
-                                    VoiceOutputStyle::LightClean,
-                                )),
-                                false,
-                                false,
-                            )
+                            guard_reason = "stray_noop";
+                            let pg =
+                                clean_transcript_with_style(&draft, VoiceOutputStyle::LightClean);
+                            post_guard_text.clone_from(&pg);
+                            (clean_deliver_residual_artifacts(&pg), false, false)
                         }
                     };
+                let scaffold_changed = !post_guard_text.is_empty() && post_guard_text != text;
+                let stage_trace = serde_json::json!({
+                    "guard_reason": guard_reason,
+                    "post_guard": post_guard_text,
+                    "post_scaffold": text,
+                    "scaffold_changed": scaffold_changed,
+                })
+                .to_string();
                 write_json_frame(
                     stdout,
                     &WorkerMsg::Final {
@@ -1100,6 +1592,8 @@ fn finish_utterance<W: io::Write>(
                             pass2_ms,
                             audio_ms,
                             wav_path,
+                            model_version: eng.model_version().to_string(),
+                            stage_trace,
                         }),
                     },
                 )?;
@@ -1141,6 +1635,7 @@ fn finish_utterance<W: io::Write>(
                         pass1_ms,
                         audio_ms,
                         wav_path,
+                        model_version: eng.model_version().to_string(),
                         ..VoiceDebugTrace::default()
                     }),
                 },
@@ -1220,9 +1715,11 @@ mod tests {
             DeliverAction::Append("基座字体。")
         );
         assert_eq!(parse_deliver_output("[NOOP]", true), DeliverAction::Noop);
+        // Unrelated pure-CJK line-1 terms (`基座`, `瘦金体`) are NOT injected into Pass 2 unless
+        // phonetically matched via `rag_terms`, while ASCII tech terms (`Fn`) remain available.
         assert_eq!(
             build_deliver_system_prompt_with_rag("基座, Fn\n上一句上下文", &[], "机作字体。"),
-            "mode: deliver\nterms: 基座, Fn\nprev: 机作字体。"
+            "mode: deliver\nterms: Fn\nprev: 机作字体。"
         );
         assert_eq!(
             build_deliver_system_prompt_with_rag(
@@ -1230,11 +1727,12 @@ mod tests {
                 &["瘦金体".to_string(), "上下文".to_string()],
                 ""
             ),
-            "mode: deliver\nterms: 瘦金体, 上下文, 基座, Fn"
+            "mode: deliver\nterms: 瘦金体, 上下文, Fn"
         );
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn noop_anti_swallow_guard_and_residual_hygiene_work() {
         // Explicit abort phrases & trivial grunts permit `[NOOP]`.
         assert!(should_allow_noop("呃……算了没事"));
@@ -1270,6 +1768,55 @@ mod tests {
             "呃，我觉得这个方案整体非常合理。",
             "我觉得这个方案整体非常合理。"
         ));
+        // Whole-sentence deletion guard (#15): Pass 2 dropped leading question
+        // `你觉得这个方向如何？` before `呃，好好点评一下……` despite 64% overall char retention and
+        // zero contradiction cue!
+        assert!(is_severe_append_truncation(
+            "你觉得这个方向如何？呃，好好点评一下，就是目前打算做的事情。",
+            "好好点评一下，就是目前打算做的事情。"
+        ));
+        // Genuine explicit contradiction restart MUST still be permitted.
+        assert!(!is_severe_append_truncation(
+            "明天下午三点开会。不对，改成明天下午四点半开会。",
+            "明天下午四点半开会。"
+        ));
+        // Self-correction tail swallow guard (#29): Pass 2 kept the pre-correction clause
+        // `吞数字，那接下来我会。` and prematurely hit EOS, swallowing
+        // `不对，我不知道它会不会吞文字。`!
+        assert!(is_severe_append_truncation(
+            "我现在在测试Wave九，呃，我感觉目前似乎跟上一版的差距不是特别的大，\
+             我不知道它会不会去吞数字，那接下来我会，呃，不对，呃，我不知道它会不会吞，呃，文字。",
+            "我现在在测试Wave \
+             9，我感觉目前似乎跟上一版的差距不是特别的大，不知道它会不会去吞数字，那接下来我会。"
+        ));
+        // Proper in-place self-correction preserving the corrected tail `文字` MUST pass.
+        assert!(!is_severe_append_truncation(
+            "我现在在测试Wave九，呃，我感觉目前似乎跟上一版的差距不是特别的大，\
+             我不知道它会不会去吞数字，那接下来我会，呃，不对，呃，我不知道它会不会吞，呃，文字。",
+            "我现在在测试Wave 9，我感觉目前似乎跟上一版的差距不是特别的大，不知道它会不会吞文字。"
+        ));
+        // Premature-EOS trailing-clause swallow guard (#52): Pass 2 kept 88% of the sentence
+        // (`...让 GPU 能够。`) yet silently swallowed `去干那些，有高价值的事情。` after `, 呃,`.
+        assert!(is_severe_append_truncation(
+            "还是那句话，如果说你有一个想法要在 GPU \
+             上去，去做，呃，然后十分钟之内，我还没有给你回复的话，那你就按照这个想法去干，然后，\
+             关键是要从里面能够学习到，呃，这条路是否通，是否可以 double \
+             down，还是，呃，要换一条路，呃，就，总之不要让 GPU 现着，让 GPU \
+             能够，呃，去干那些，有高价值的事情。",
+            "还是那句话，如果说你有一个想法要在 GPU \
+             上去，去做，然后十分钟之内，我还没有给你回复的话，那你就按照这个想法去干，\
+             关键是要从里面能够学习到，这条路是否通，是否可以 double \
+             down，还是要换一条路，总之不要让 GPU 现着，让 GPU 能够。"
+        ));
+        // Mode-K character / bilingual gloss elision at the end MUST remain permitted!
+        assert!(!is_severe_append_truncation(
+            "我认可现在的这个风格骨架，按照你的说法来做，骨头的骨架子的架。",
+            "我认可现在的这个风格骨架，按照你的说法来做。"
+        ));
+        assert!(!is_severe_append_truncation(
+            "先把这个Walk Tree合到Maing下面，然后开一个新的Walk Tree，Work，工作的那个Work。",
+            "先把这个worktree合到main下面，然后开一个新的worktree。"
+        ));
 
         // 2. Anti-false-`[REWRITE]` guard rejects #9 (`body == prev`) & #6 (comment about `prev`),
         //    while allowing genuine homophone/slot rewrites (`F1 -> Fn`).
@@ -1288,6 +1835,13 @@ mod tests {
             "不对，是Fn。",
             "因为我们在说话的时候是一直摁住Fn的。"
         ));
+        // Prompt-echo `[REWRITE]` hallucination guard (#64): only `越好` (2/9 = 22%) came from
+        // `prev ∪ draft`, while `瘦金体/似乎/全跑` were fabricated from unrelated `terms:`.
+        assert!(!is_valid_rewrite_action(
+            "详细越好。",
+            "越详细越好。",
+            "瘦金体。似乎。全跑。越好。"
+        ));
 
         // 3. Doubled-character 4-bit hallucination guard (#4: `大相径径` -> `大相径庭`).
         assert_eq!(
@@ -1296,6 +1850,43 @@ mod tests {
                 "跟原有的形态已经大相径径了。"
             ),
             "跟原有的形态已经大相径庭了。"
+        );
+
+        // 4. Context-free alphanumeric hardware/version code scaffold (#38, #30, #27, #26).
+        assert_eq!(
+            clean_deliver_residual_artifacts("G四 H一百 A一百都怎么样，价格如何？"),
+            "G4 H100 A100都怎么样，价格如何？"
+        );
+        assert_eq!(
+            clean_deliver_residual_artifacts("把Wave九从A一百迁移到G四，再去Lasso三里看看Qwen三。"),
+            "把Wave 9从A100迁移到G4，再去Lasso 3里看看Qwen3。"
+        );
+        // Never touch Chinese numerals without an ASCII code prefix or `A一个` classifiers.
+        assert_eq!(
+            clean_deliver_residual_artifacts("一百个人排第四名，A一个一个排查，一秒抓出真凶。"),
+            "一百个人排第四名，A一个一个排查，一秒抓出真凶。"
+        );
+
+        // 5. Rolling chunk mid-phrase stitch period hygiene (#32, #20, #4).
+        assert_eq!(
+            strip_rolling_chunk_mid_phrase_period("我其实并不。"),
+            "我其实并不"
+        );
+        assert_eq!(
+            strip_rolling_chunk_mid_phrase_period("然后再根据一款。"),
+            "然后再根据一款"
+        );
+        assert_eq!(
+            strip_rolling_chunk_mid_phrase_period("我是真的要说一个中文表达的。"),
+            "我是真的要说一个中文表达的"
+        );
+        assert_eq!(
+            strip_rolling_chunk_mid_phrase_period("虽然质量很高，但是。"),
+            "虽然质量很高，但是，"
+        );
+        assert_eq!(
+            strip_rolling_chunk_mid_phrase_period("这是一个完整的句子。"),
+            "这是一个完整的句子。"
         );
 
         // `split_bias_and_memory` isolates lifetime `memory:` and `debug_dir:` from Pass 1 prompt.

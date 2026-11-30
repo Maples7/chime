@@ -150,7 +150,10 @@ impl UserStore {
                  pass2_raw TEXT NOT NULL,
                  final_text TEXT NOT NULL,
                  noop_guarded INTEGER NOT NULL DEFAULT 0,
-                 wav_path TEXT NOT NULL DEFAULT ''
+                 wav_path TEXT NOT NULL DEFAULT '',
+                 app_version TEXT NOT NULL DEFAULT '',
+                 model_version TEXT NOT NULL DEFAULT '',
+                 stage_trace TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS input_timeline (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -163,6 +166,14 @@ impl UserStore {
                  voice_log_id INTEGER NOT NULL DEFAULT 0
              );",
         )?;
+        // Non-destructive schema migration for existing `voice_debug_log` databases.
+        for col in [
+            "ALTER TABLE voice_debug_log ADD COLUMN app_version TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE voice_debug_log ADD COLUMN model_version TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE voice_debug_log ADD COLUMN stage_trace TEXT NOT NULL DEFAULT ''",
+        ] {
+            let _ = conn.execute(col, []);
+        }
 
         let mut store = Self::new();
         {
@@ -726,6 +737,9 @@ impl UserStore {
         final_text: &str,
         noop_guarded: bool,
         wav_path: &str,
+        app_version: &str,
+        model_version: &str,
+        stage_trace: &str,
     ) -> i64 {
         let Some(conn) = &self.conn else {
             return 0;
@@ -733,8 +747,9 @@ impl UserStore {
         let res = conn.execute(
             "INSERT INTO voice_debug_log (
                  created_ms, app_bundle_id, stop_reason, audio_ms, pass1_ms, pass2_ms,
-                 pass1_draft, rag_terms, prev_commit, pass2_raw, final_text, noop_guarded, wav_path
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 pass1_draft, rag_terms, prev_commit, pass2_raw, final_text, noop_guarded,
+                 wav_path, app_version, model_version, stage_trace
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 created_ms as i64,
                 app_bundle_id,
@@ -749,6 +764,9 @@ impl UserStore {
                 final_text,
                 i64::from(noop_guarded),
                 wav_path,
+                app_version,
+                model_version,
+                stage_trace,
             ],
         );
         if res.is_err() {

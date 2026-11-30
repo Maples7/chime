@@ -60,6 +60,7 @@ def convert(
     embed_bits: int,
     decoder_bits: int,
     group_size: int,
+    model_tag: str = "",
 ) -> dict:
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -185,8 +186,12 @@ def convert(
             total_bytes += sz
             manifest_files.append({"name": fname, "bytes": sz, "sha256": sha256_file(fpath)})
 
+    pack_id = f"qwen3-asr-0.6b-a{audio_bits}e{embed_bits}d{decoder_bits}-g{group_size}"
+    weights_sha8 = next((f["sha256"][:8] for f in manifest_files if f["name"] == "model.safetensors"), "unknown")
+    tag = model_tag.strip() or pack_id
     manifest = {
-        "pack_id": f"qwen3-asr-0.6b-a{audio_bits}e{embed_bits}d{decoder_bits}-g{group_size}",
+        "pack_id": pack_id,
+        "model_version": f"{tag}@{weights_sha8}",
         "total_bytes": total_bytes,
         "quantized_tensors": len(quant_map),
         "elapsed_sec": round(elapsed, 2),
@@ -206,6 +211,7 @@ def main() -> None:
     parser.add_argument("--embed-bits", type=int, choices=(4, 8, 16), default=8)
     parser.add_argument("--decoder-bits", type=int, choices=(4, 8, 16), default=4)
     parser.add_argument("--group-size", type=int, default=64)
+    parser.add_argument("--model-tag", type=str, default="", help="Human-readable wave/build tag (e.g. wave10-a8e8d4)")
     args = parser.parse_args()
 
     manifest = convert(
@@ -215,6 +221,7 @@ def main() -> None:
         embed_bits=args.embed_bits,
         decoder_bits=args.decoder_bits,
         group_size=args.group_size,
+        model_tag=args.model_tag,
     )
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
 
