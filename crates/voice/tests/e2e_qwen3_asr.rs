@@ -159,6 +159,7 @@ fn e2e_qwen3_asr_matches_python_reference() {
     );
 
     if engine.supports_deliver_mode() {
+        engine.warmup();
         let deliver_cases = [
             (
                 "mode: deliver",
@@ -192,13 +193,50 @@ fn e2e_qwen3_asr_matches_python_reference() {
             ),
         ];
         for (sys, draft, expected) in deliver_cases {
-            let td = Instant::now();
-            let got = engine
+            let tg = Instant::now();
+            let got_greedy = engine
+                .deliver_text_greedy(sys, draft, 160)
+                .unwrap_or_else(|e| format!("ERR: {e}"));
+            let greedy_ms = tg.elapsed().as_secs_f64() * 1000.0;
+
+            let ts = Instant::now();
+            let got_spec = engine
                 .deliver_text(sys, draft, 160)
                 .unwrap_or_else(|e| format!("ERR: {e}"));
-            let ms = td.elapsed().as_secs_f64() * 1000.0;
-            println!("[DELIVER {ms:5.1}ms] {got}");
-            assert_eq!(got, expected, "deliver mismatch for draft={draft}");
+            let spec_ms = ts.elapsed().as_secs_f64() * 1000.0;
+
+            println!(
+                "[DELIVER greedy={greedy_ms:5.1}ms spec={spec_ms:5.1}ms ({:.2}x)] {got_spec}",
+                greedy_ms / spec_ms.max(0.1)
+            );
+            assert_eq!(
+                got_spec, got_greedy,
+                "PLD must be 100% bit-exact with greedy!"
+            );
+            assert_eq!(got_spec, expected, "deliver mismatch for draft={draft}");
         }
+        // Long-utterance PLD speedup benchmark (163-char spontaneous dictation).
+        let long_draft = "在提升每一个特定字体的问题的时候，我觉得。这个代码需要写的非常小心，\
+                          结构要非常的好，呃，最好是它就是一个一个小的building \
+                          block，然后在各个。字体的配置文件里面去引用对应的building \
+                          block，对，呃，这样的话就，呃，使得整个系统非常的。具有可扩展性，呃，\
+                          同时又不是，呃，就是很多if \
+                          else，甚至，呃，在这个代码里面还需要去了解。当下正在做哪一个字体。";
+        let tg = Instant::now();
+        let long_greedy = engine
+            .deliver_text_greedy("mode: deliver", long_draft, 384)
+            .unwrap_or_else(|e| format!("ERR: {e}"));
+        let long_greedy_ms = tg.elapsed().as_secs_f64() * 1000.0;
+        let ts = Instant::now();
+        let long_spec = engine
+            .deliver_text("mode: deliver", long_draft, 384)
+            .unwrap_or_else(|e| format!("ERR: {e}"));
+        let long_spec_ms = ts.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[DELIVER LONG-163 greedy={long_greedy_ms:5.1}ms spec={long_spec_ms:5.1}ms ({:.2}x)] \
+             {long_spec}",
+            long_greedy_ms / long_spec_ms.max(0.1)
+        );
+        assert_eq!(long_spec, long_greedy, "long PLD must be 100% bit-exact!");
     }
 }

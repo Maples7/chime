@@ -177,6 +177,11 @@ def main() -> None:
     parser.add_argument("--audio-batch-size", type=int, default=4)
     parser.add_argument("--text-batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--action-prefix-weight", type=float, default=1.0)
+    parser.add_argument("--soup-top-k", type=int, default=1)
+    parser.add_argument("--soup-paths", type=str, default="")
+    parser.add_argument("--force-soup", action="store_true")
+    parser.add_argument("--extra-audio-manifest", type=Path, default=None)
     args = parser.parse_args()
 
     device = torch.device("cuda")
@@ -289,7 +294,39 @@ def main() -> None:
             w, sr = sf.read(r["wav"], dtype="float32")
             r["audio"] = resample_to_16k(w, sr)
             w4_audio_replay.append(r)
-    print(f"[Wave5 Data] Real audio replay={len(real_replay)}, W4 audio replay={len(w4_audio_replay)}", flush=True)
+    if args.extra_audio_manifest is not None and args.extra_audio_manifest.is_file():
+        extra_rows = [
+            json.loads(ln)
+            for ln in args.extra_audio_manifest.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        loaded_extra = 0
+        for r in extra_rows:
+            wp = Path(r.get("audio_path") or r.get("wav") or "")
+            if not wp.is_file():
+                continue
+            w, sr = sf.read(str(wp), dtype="float32")
+            audio_16k = resample_to_16k(w, sr)
+            raw_txt = str(r["raw_text"]).strip()
+            lang = str(r.get("lang", "Chinese"))
+            tgt_raw = f"language {lang}<asr_text>{raw_txt}"
+            tids = tokenizer.encode(tgt_raw, add_special_tokens=False)
+            if not tids or not all(t < orig_vocab and valid_vocab_mask_cpu[t] for t in tids):
+                continue
+            item = {
+                "audio": audio_16k,
+                "raw_text": raw_txt,
+                "target_raw": tgt_raw,
+                "lang": lang,
+                "bias_terms": list(r.get("bias_terms", [])),
+            }
+            w4_audio_replay.append(item)
+            # Also mix into real_replay (1.7B acoustic distillation) so pure unbiased acoustics
+            # learn bilingual developer/AI vocabulary!
+            real_replay.append(item)
+            loaded_extra += 1
+        print(f"[Wave5 Data] Loaded extra bilingual audio clips: {loaded_extra}", flush=True)
+    print(f"[Wave5 Data] Real audio replay={len(real_replay)}, W4+extra audio replay={len(w4_audio_replay)}", flush=True)
 
     eval_audios = [x["audio"] for x in eval_items]
     eval_refs = [x["raw_text"] for x in eval_items]
@@ -341,10 +378,10 @@ def main() -> None:
             1 for h, r in zip(deliv_hyps, deliver_eval_refs)
             if extract_deliver_action(h) == extract_deliver_action(r)
         )
-        neg_tot = sum(1 for m in deliver_eval if "_neg_" in m["category"])
+        neg_tot = sum(1 for m in deliver_eval if "_neg_" in m["category"] or m["category"].endswith("_neg"))
         false_rew = sum(
             1 for m, h in zip(deliver_eval, deliv_hyps)
-            if "_neg_" in m["category"] and extract_deliver_action(h) == "[REWRITE]"
+            if ("_neg_" in m["category"] or m["category"].endswith("_neg")) and extract_deliver_action(h) == "[REWRITE]"
         )
 
         print(
@@ -359,7 +396,8 @@ def main() -> None:
                 print(f"  {'':35s} REF: {m['target']}", flush=True)
         return raw_cer, deliv_cer, sil_echos, act_ok, false_rew
 
-    run_full_eval("Step 0 (Wave4 Warm-Start)")
+    if args.lora_steps > 0:
+        run_full_eval("Step 0 (Base/Warm-Start)")
 
     rng = random.Random(20261205)
     orig_pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 151643
@@ -485,12 +523,17 @@ def main() -> None:
         orig_ids = torch.full((bsz, max_len), orig_pad, dtype=torch.long, device=device)
         attn_mask = torch.zeros((bsz, max_len), dtype=torch.long, device=device)
         resp_mask = torch.zeros((bsz, max_len), dtype=torch.bool, device=device)
+        tok_weights = torch.ones((bsz, max_len), dtype=torch.float32, device=device)
+        ap_w = float(args.action_prefix_weight)
         for bi, (seq, rs) in enumerate(zip(full_seqs, resp_starts)):
             orig_ids[bi, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
             attn_mask[bi, : len(seq)] = 1
             resp_mask[bi, rs : len(seq)] = True
+            if ap_w != 1.0:
+                tok_weights[bi, rs : min(rs + 3, len(seq))] = ap_w
 
         shift_mask = resp_mask[:, 1:]
+        shift_weights = tok_weights[:, 1:][shift_mask]
         student_ids = old_to_new_gpu[orig_ids]
         student_targets = student_ids[:, 1:][shift_mask]
 
@@ -501,7 +544,8 @@ def main() -> None:
                 use_cache=False,
             )
             logits = student.thinker.lm_head(out.last_hidden_state)[:, :-1, :][shift_mask].float()
-            loss_ce = F.cross_entropy(logits, student_targets)
+            per_tok = F.cross_entropy(logits, student_targets, reduction="none")
+            loss_ce = (per_tok * shift_weights).sum() / shift_weights.sum().clamp_min(1.0)
             return loss_ce, loss_ce.item(), 0.0
 
     def step_loss(mi: int, qat_mode: bool = False) -> Tuple[torch.Tensor, float, float]:
@@ -529,6 +573,7 @@ def main() -> None:
 
     t0 = time.perf_counter()
     best_score = 999.0
+    soup_candidates: List[Tuple[float, int, Path]] = []
     history = []
     run_aud = run_del = run_kl = 0.0
     log_n = 0
@@ -572,26 +617,106 @@ def main() -> None:
                 "action_acc": f"{act_ok}/{len(deliver_eval)}",
                 "false_rewrites": false_r,
             })
+            if args.soup_top_k > 1 and sil_e == 0:
+                cand_dir = args.work_dir / f"{args.out_prefix}_cand_s{step}"
+                export_wave2_safetensors(student, cand_dir, vocab_map, src_cfg, merge_lora_copy=True)
+                soup_candidates.append((comp, step, cand_dir / "model.safetensors"))
             if comp < best_score:
                 best_score = comp
                 export_wave2_safetensors(
                     student, args.work_dir / f"{args.out_prefix}_best", vocab_map, src_cfg, merge_lora_copy=True
                 )
 
-    # --- Phase 2: Reload Best Merged Checkpoint -> Joint Group-64 Affine STE QAT ---
-    print("[Wave5 Phase 2] Merging LoRA & reloading best checkpoint for joint Group-64 QAT...", flush=True)
+    # --- Phase 2: Reload Best Merged Checkpoint (or Same-Basin SOUP-K) -> Joint Group-64 STE QAT ---
+    print("[Wave5 Phase 2] Merging LoRA & preparing best checkpoint for joint Group-64 QAT...", flush=True)
     merge_decoder_lora(student.thinker)
     best_st = args.work_dir / f"{args.out_prefix}_best" / "model.safetensors"
-    if best_st.is_file():
-        sd_best = load_file(str(best_st), device=str(device))
-        thinker_sd = {k.removeprefix("thinker."): v.to(dtype=torch.bfloat16) for k, v in sd_best.items()}
+    if not best_st.is_file() and args.init_safetensors is not None and args.init_safetensors.is_file():
+        best_st = args.init_safetensors
+
+    def load_unwrapped_fp32(st_dict: Dict[str, torch.Tensor]) -> None:
+        thinker_sd = {k.removeprefix("thinker."): v.to(device=device, dtype=torch.float32) for k, v in st_dict.items()}
         student.thinker.load_state_dict(thinker_sd, strict=False)
         student.thinker.lm_head.weight = student.thinker.model.embed_tokens.weight
-        print(f"[Wave5 Phase 2] Reloaded best checkpoint from {best_st} (best_score={best_score:.4f}).", flush=True)
+
+    def copy_into_qat_wrapped(st_dict: Dict[str, torch.Tensor]) -> None:
+        # Copy directly into underlying `.weight.data` so QAT wrappers stay intact!
+        named_params = dict(student.thinker.named_parameters())
+        with torch.no_grad():
+            for raw_k, val in st_dict.items():
+                k = raw_k.removeprefix("thinker.")
+                if k in named_params:
+                    named_params[k].data.copy_(val.to(device=device, dtype=named_params[k].dtype))
+                else:
+                    # Wrapped QatLinear/QatEmbedding stores original weight under `...inner.weight`
+                    parts = k.rsplit(".", 1)
+                    if len(parts) == 2:
+                        alt = f"{parts[0]}.inner.{parts[1]}"
+                        if alt in named_params:
+                            named_params[alt].data.copy_(val.to(device=device, dtype=named_params[alt].dtype))
 
     student = student.float()
+    best_sd_cpu = load_file(str(best_st), device="cpu")
+    load_unwrapped_fp32(best_sd_cpu)
+    print(f"[Wave5 Phase 2] Reloaded best checkpoint from {best_st} (best_score={best_score:.4f}).", flush=True)
+
     qat_modules = wrap_module_for_qat(student.thinker, audio_bits=4, embed_bits=8, decoder_bits=4, group_size=64)
     set_qat_enabled(qat_modules, True)
+
+    b1_raw, b1_del, b1_sil, b1_act, b1_fr = run_full_eval("Merged Best-1 Pre-QAT Sim-a4e8d4", qat_mods=qat_modules)
+    b1_comp = b1_raw + 0.6 * b1_del + 0.05 * b1_sil + 0.15 * b1_fr
+    history.append({
+        "phase": "pre_qat_best1",
+        "step": 0,
+        "fleurs_raw_cer": round(b1_raw * 100, 3),
+        "deliver_cer": round(b1_del * 100, 3),
+        "silence_echoes": b1_sil,
+        "action_acc": f"{b1_act}/{len(deliver_eval)}",
+        "false_rewrites": b1_fr,
+    })
+
+    # Optional Same-Basin Multimodal SOUP-K ablation before QAT!
+    explicit_soup = [Path(p.strip()) for p in args.soup_paths.split(",") if p.strip() and Path(p.strip()).is_file()]
+    if explicit_soup:
+        chosen_paths = explicit_soup
+        chosen_label = f"SOUP-{len(chosen_paths)} (explicit)"
+    elif args.soup_top_k > 1 and len(soup_candidates) >= 2:
+        soup_candidates.sort(key=lambda x: x[0])
+        chosen = soup_candidates[: args.soup_top_k]
+        chosen_paths = [c[2] for c in chosen]
+        chosen_label = f"SOUP-{len(chosen)} steps {[c[1] for c in chosen]}"
+    else:
+        chosen_paths = []
+        chosen_label = ""
+
+    if len(chosen_paths) >= 2:
+        print(f"[Wave5 Phase 2] Testing Same-Basin {chosen_label}...", flush=True)
+        sds = [load_file(str(p), device="cpu") for p in chosen_paths]
+        soup_sd_cpu = {}
+        for k in sds[0].keys():
+            acc = sds[0][k].float()
+            for other in sds[1:]:
+                acc = acc + other[k].float()
+            soup_sd_cpu[k] = acc / float(len(sds))
+        copy_into_qat_wrapped(soup_sd_cpu)
+        sp_raw, sp_del, sp_sil, sp_act, sp_fr = run_full_eval(
+            f"Same-Basin {chosen_label} Pre-QAT Sim-a4e8d4", qat_mods=qat_modules
+        )
+        sp_comp = sp_raw + 0.6 * sp_del + 0.05 * sp_sil + 0.15 * sp_fr
+        history.append({
+            "phase": f"pre_qat_soup{len(chosen_paths)}",
+            "step": 0,
+            "fleurs_raw_cer": round(sp_raw * 100, 3),
+            "deliver_cer": round(sp_del * 100, 3),
+            "silence_echoes": sp_sil,
+            "action_acc": f"{sp_act}/{len(deliver_eval)}",
+            "false_rewrites": sp_fr,
+        })
+        if args.force_soup or sp_comp <= b1_comp:
+            print(f"[Wave5 Phase 2] {chosen_label} SELECTED ({sp_comp:.4f} vs {b1_comp:.4f}, force={args.force_soup})! Proceeding to QAT with SOUP weights.", flush=True)
+        else:
+            print(f"[Wave5 Phase 2] Best-1 WINS ({b1_comp:.4f} < {sp_comp:.4f}); restoring Best-1 weights for QAT.", flush=True)
+            copy_into_qat_wrapped(best_sd_cpu)
 
     audio_ids = {id(p) for p in student.thinker.audio_tower.parameters()}
     qat_params = []
@@ -607,8 +732,6 @@ def main() -> None:
         prog = float(s) / float(max(1, args.qat_steps))
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
     sched_qat = torch.optim.lr_scheduler.LambdaLR(opt_qat, qat_lr_fn)
-
-    run_full_eval("Merged Pre-QAT Sim-a4e8d4", qat_mods=qat_modules)
 
     run_aud = run_del = run_kl = 0.0
     log_n = 0
