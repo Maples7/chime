@@ -514,8 +514,9 @@ final class KeyboardViewController: UIInputViewController {
     /// Standard documented iOS App Extension responder-chain URL handoff to open `chime://dictate`
     /// inside host `Chime.app` without referencing unavailable `UIApplication.shared`.
     ///
-    /// Uses the 3-argument `openURL:options:completionHandler:` selector required on iOS 18+
-    /// (Apple removed the legacy 1-argument `openURL:` selector on modern iOS).
+    /// Strictly targets `UIApplication` (skipping `UIScene`, whose `openURL:options:completionHandler:`
+    /// expects `UISceneOpenExternalURLOptions` rather than `NSDictionary` and throws
+    /// `NSInvalidArgumentException` if passed a dictionary!).
     private func openURLViaResponderChain(_ url: URL) {
         let modernSelector = NSSelectorFromString("openURL:options:completionHandler:")
         let legacySelector = NSSelectorFromString("openURL:")
@@ -523,17 +524,19 @@ final class KeyboardViewController: UIInputViewController {
 
         var responder: UIResponder? = self
         while let current = responder {
-            if current.responds(to: modernSelector),
-               let method = class_getInstanceMethod(type(of: current), modernSelector)
-            {
-                let imp = method_getImplementation(method)
-                let fn = unsafeBitCast(imp, to: ModernOpenIMP.self)
-                fn(current, modernSelector, url as NSURL, NSDictionary(), nil)
-                return
-            }
-            if current.responds(to: legacySelector) {
-                _ = current.perform(legacySelector, with: url)
-                return
+            if let application = current as? UIApplication {
+                if application.responds(to: modernSelector),
+                   let method = class_getInstanceMethod(type(of: application), modernSelector)
+                {
+                    let imp = method_getImplementation(method)
+                    let fn = unsafeBitCast(imp, to: ModernOpenIMP.self)
+                    fn(application, modernSelector, url as NSURL, NSDictionary(), nil)
+                    return
+                }
+                if application.responds(to: legacySelector) {
+                    _ = application.perform(legacySelector, with: url)
+                    return
+                }
             }
             responder = current.next
         }
