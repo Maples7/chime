@@ -51,7 +51,7 @@ public actor MLXInProcessVoiceBackend: ChimeVoiceBackend {
     public nonisolated let isNativeInferenceAvailable = true
     public nonisolated let diagnosticStatus = "就绪（进程内 Metal GPU 推理，零子进程）"
 
-    private var handle: OpaquePointer?
+    private nonisolated(unsafe) var handle: OpaquePointer?
     private var loadedDir: URL?
 
     private struct FFIResult: Decodable {

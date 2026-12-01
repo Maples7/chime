@@ -26,6 +26,9 @@ targets:
     sources:
       - path: ChimeApp
       - path: Shared
+      - path: Resources/mlx.metallib
+        buildPhase: resources
+        optional: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.tyrchen.chime
@@ -35,13 +38,19 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lsqlite3"
+          - "-lc++"
+          - "-lobjc"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "Accelerate"
       configs:
         Release:
           CODE_SIGN_STYLE: Manual
           CODE_SIGN_IDENTITY: "Apple Distribution"
           PROVISIONING_PROFILE_SPECIFIER: "app.tyrchen.chime App Store"
     dependencies:
-      - framework: Frameworks/ChimeIME.xcframework
+      - framework: Frameworks/ChimeVoice.xcframework
         embed: false
       - target: ChimeKeyboard
         embed: true

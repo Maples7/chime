@@ -24,10 +24,10 @@ build_ime_xcframework() {
     local sim_lib="${TARGET_DIR}/aarch64-apple-ios-sim/release/libchime_ffi.a"
 
     rm -rf "${STAGE_DIR}/ime" "${OUT_DIR}/ChimeIME.xcframework"
-    mkdir -p "${STAGE_DIR}/ime/headers" "${STAGE_DIR}/ime/device" "${STAGE_DIR}/ime/sim" "${OUT_DIR}"
+    mkdir -p "${STAGE_DIR}/ime/headers/ChimeIME" "${STAGE_DIR}/ime/device" "${STAGE_DIR}/ime/sim" "${OUT_DIR}"
 
-    cp "${ROOT_DIR}/crates/ffi/include/chime_ffi.h" "${STAGE_DIR}/ime/headers/chime_ffi.h"
-    cat > "${STAGE_DIR}/ime/headers/module.modulemap" <<'EOF'
+    cp "${ROOT_DIR}/crates/ffi/include/chime_ffi.h" "${STAGE_DIR}/ime/headers/ChimeIME/chime_ffi.h"
+    cat > "${STAGE_DIR}/ime/headers/ChimeIME/module.modulemap" <<'EOF'
 module ChimeIME {
     header "chime_ffi.h"
     link "sqlite3"
@@ -51,7 +51,9 @@ EOF
 }
 
 build_voice_xcframework() {
-    echo "==> Building MLX Voice static library for aarch64-apple-ios..."
+    echo "==> Building MLX Metal Voice static library + iOS mlx.metallib for aarch64-apple-ios..."
+    mkdir -p "${IOS_DIR}/Resources"
+    MLX_RS_METAL_PATH="${IOS_DIR}/Resources" \
     IPHONEOS_DEPLOYMENT_TARGET=17.0 \
         cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" \
             --release -p chime-ffi --no-default-features --features voice-mlx --target aarch64-apple-ios
@@ -59,13 +61,18 @@ build_voice_xcframework() {
     local dev_lib="${TARGET_DIR}/aarch64-apple-ios/release/libchime_ffi.a"
 
     rm -rf "${STAGE_DIR}/voice" "${OUT_DIR}/ChimeVoice.xcframework"
-    mkdir -p "${STAGE_DIR}/voice/headers" "${STAGE_DIR}/voice/device" "${OUT_DIR}"
+    mkdir -p "${STAGE_DIR}/voice/headers/ChimeVoice" "${STAGE_DIR}/voice/device" "${OUT_DIR}"
 
-    cp "${ROOT_DIR}/crates/ffi/include/chime_ffi.h" "${STAGE_DIR}/voice/headers/chime_ffi.h"
-    cat > "${STAGE_DIR}/voice/headers/module.modulemap" <<'EOF'
+    cp "${ROOT_DIR}/crates/ffi/include/chime_ffi.h" "${STAGE_DIR}/voice/headers/ChimeVoice/chime_ffi.h"
+    cat > "${STAGE_DIR}/voice/headers/ChimeVoice/module.modulemap" <<'EOF'
 module ChimeVoice {
     header "chime_ffi.h"
     link "sqlite3"
+    link "c++"
+    link "objc"
+    link framework "Metal"
+    link framework "Accelerate"
+    link framework "Foundation"
     export *
 }
 EOF
@@ -77,8 +84,8 @@ EOF
         -headers "${STAGE_DIR}/voice/headers" \
         -output "${OUT_DIR}/ChimeVoice.xcframework"
 
-    echo "==> Packaged ${OUT_DIR}/ChimeVoice.xcframework"
-    ls -lh "${STAGE_DIR}/voice/device/libchime_voice_ios.a"
+    echo "==> Packaged ${OUT_DIR}/ChimeVoice.xcframework + ${IOS_DIR}/Resources/mlx.metallib"
+    ls -lh "${STAGE_DIR}/voice/device/libchime_voice_ios.a" "${IOS_DIR}/Resources/mlx.metallib"
 }
 
 case "${MODE}" in

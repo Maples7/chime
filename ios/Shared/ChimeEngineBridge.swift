@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(ChimeVoice)
+import ChimeVoice
+#else
 import ChimeIME
+#endif
 
 /// Decoded candidate returned by `chime-core` across the C FFI boundary.
 public struct ChimeCandidate: Codable, Equatable, Sendable {

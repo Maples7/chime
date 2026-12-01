@@ -85,7 +85,7 @@ final class KeyboardViewController: UIInputViewController {
     private func setupKeyboardHierarchy() {
         guard let root = inputView ?? view else { return }
 
-        let totalHeight: CGFloat = 268
+        let totalHeight: CGFloat = 274
         let hc = root.heightAnchor.constraint(equalToConstant: totalHeight)
         hc.priority = .defaultHigh
         hc.isActive = true
@@ -104,7 +104,7 @@ final class KeyboardViewController: UIInputViewController {
             candidateBar.topAnchor.constraint(equalTo: root.topAnchor),
             candidateBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             candidateBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            candidateBar.heightAnchor.constraint(equalToConstant: 46),
+            candidateBar.heightAnchor.constraint(equalToConstant: 52),
 
             qwertyView.topAnchor.constraint(equalTo: candidateBar.bottomAnchor),
             qwertyView.leadingAnchor.constraint(equalTo: root.leadingAnchor),

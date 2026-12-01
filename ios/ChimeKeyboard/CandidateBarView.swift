@@ -64,6 +64,14 @@ final class CandidateBarView: UIView {
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.alwaysBounceHorizontal = true
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.clipsToBounds = true
+        if #available(iOS 26.0, *) {
+            scrollView.topEdgeEffect.isHidden = true
+            scrollView.bottomEdgeEffect.isHidden = true
+            scrollView.leftEdgeEffect.isHidden = true
+            scrollView.rightEdgeEffect.isHidden = true
+        }
         scrollView.isHidden = true
         addSubview(scrollView)
 
@@ -283,12 +291,10 @@ final class CandidateBarView: UIView {
 
     private func applyTheme() {
         let isDark = traitCollection.userInterfaceStyle == .dark
-        backgroundColor = isDark
-            ? UIColor(white: 0.14, alpha: 1.0)
-            : UIColor(red: 0.85, green: 0.87, blue: 0.90, alpha: 1.0)
+        backgroundColor = .clear
         separatorLine.backgroundColor = isDark
             ? UIColor.white.withAlphaComponent(0.12)
-            : UIColor.black.withAlphaComponent(0.12)
+            : UIColor.black.withAlphaComponent(0.10)
 
         let pillBg = isDark
             ? UIColor.white.withAlphaComponent(0.12)
@@ -371,6 +377,13 @@ final class CandidateGridOverlayView: UIView {
         translatesAutoresizingMaskIntoConstraints = false
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        if #available(iOS 26.0, *) {
+            scrollView.topEdgeEffect.isHidden = true
+            scrollView.bottomEdgeEffect.isHidden = true
+            scrollView.leftEdgeEffect.isHidden = true
+            scrollView.rightEdgeEffect.isHidden = true
+        }
         addSubview(scrollView)
 
         gridStack.translatesAutoresizingMaskIntoConstraints = false

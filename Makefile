@@ -365,7 +365,7 @@ ios-stage-dict:
 		echo "Notice: dist/core.imedict not found; iOS build will use built-in seed lexicon until 'make build-core-dict' is run."; \
 	fi
 
-ios-gen: ios-rust-ime ios-stage-dict
+ios-gen: ios-rust-ime ios-rust-voice ios-stage-dict
 	@cd ios && xcodegen generate
 
 ios-build-sim: ios-gen

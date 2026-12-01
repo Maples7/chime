@@ -292,9 +292,7 @@ final class QwertyKeyboardView: UIView {
 
     private func applyTheme() {
         let isDark = traitCollection.userInterfaceStyle == .dark
-        backgroundColor = isDark
-            ? UIColor(white: 0.14, alpha: 1.0)
-            : UIColor(red: 0.82, green: 0.84, blue: 0.88, alpha: 1.0)
+        backgroundColor = .clear
 
         let letterBg = isDark ? UIColor(white: 0.36, alpha: 1.0) : .white
         let actionBg = isDark ? UIColor(white: 0.24, alpha: 1.0) : UIColor(red: 0.68, green: 0.71, blue: 0.76, alpha: 1.0)
