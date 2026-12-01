@@ -25,6 +25,7 @@ use chime_lexicon::{
     import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml, parse_scel_bytes,
     parse_tsv_dict,
 };
+pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
 use chime_neural::{
     AsyncRerankHandle, LoraMountSpec, RerankJob, RouteADecodeRequest, ScoringMode, Tier2Config,
 };
@@ -691,6 +692,38 @@ impl ChimeEngine {
     /// `SQLite`.
     pub fn clear_user_habits(&mut self) {
         self.user_store.clear_all();
+    }
+
+    /// Exports a portable, privacy-safe `.chimesync` snapshot of personal word habits, bigrams,
+    /// app affinities, and negative overrides.
+    #[must_use]
+    pub fn export_user_sync_snapshot(&self) -> chime_lexicon::UserSyncSnapshot {
+        self.user_store.export_sync_snapshot()
+    }
+
+    /// Performs an idempotent incremental merge of a `.chimesync` snapshot into both RAM and
+    /// `SQLite` WAL storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message string if the `SQLite` merge transaction fails.
+    pub fn import_user_sync_snapshot(
+        &mut self,
+        snapshot: chime_lexicon::UserSyncSnapshot,
+    ) -> Result<chime_lexicon::UserSyncImportReport, String> {
+        self.user_store
+            .import_sync_snapshot(snapshot)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Reloads personal language habits from `SQLite` (used on iOS when `Chime.app` imports a
+    /// `.chimesync` snapshot into the shared App Group DB while `ChimeKeyboard.appex` is live).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message string if reloading from `SQLite` fails.
+    pub fn reload_user_habits(&mut self) -> Result<(), String> {
+        self.user_store.reload_from_db().map_err(|e| e.to_string())
     }
 
     /// Allocates a lightweight `session_id`, evicting the oldest session if over

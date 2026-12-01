@@ -82,6 +82,8 @@ struct ChimeSettingsView: View {
     @State private var confirmClearHabits = false
     @State private var confirmCleanVoiceOnDisable = false
     @State private var confirmRemoveVoiceModel = false
+    @State private var selectedVoiceTier: VoiceModelTier = VoiceModelManager.shared.installedTier
+    @State private var syncStatusMessage: String?
     @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     @ObservedObject private var updater = ChimeUpdateManager.shared
     @ObservedObject private var voiceModels = VoiceModelManager.shared
@@ -516,6 +518,23 @@ struct ChimeSettingsView: View {
                         confirmClearHabits = true
                     }
                 }
+
+                Divider()
+
+                HStack(spacing: 10) {
+                    Button("导出个人词库 (.chimesync · AirDrop 到 iPhone)…") {
+                        presentUserSyncExportPanel()
+                    }
+                    Button("导入 .chimesync 词库…") {
+                        presentUserSyncImportPanel()
+                    }
+                    Spacer()
+                }
+                if let syncMsg = syncStatusMessage {
+                    Text(syncMsg)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
@@ -615,9 +634,18 @@ struct ChimeSettingsView: View {
             }
 
             Section("本地语音模型（按需下载，关闭时可一键彻底清理）") {
+                Picker("语音模型档位", selection: $selectedVoiceTier) {
+                    ForEach(VoiceModelTier.allCases) { tier in
+                        Text(tier.title).tag(tier)
+                    }
+                }
+                .disabled(voiceModels.progressMessage != nil)
+
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(VoiceModelPack.defaultDisplayName)
+                        Text(selectedVoiceTier == .pro
+                             ? "Chime Voice Pro 1.7B (MLX a4e8d4 · FLEURS 3.76% · ASCEND 中英混说 6.05%)"
+                             : "Qwen3-ASR-0.6B Wave 15 (MLX a4e8d4 · 轻量极速 · ASCEND 中英混说 8.29%)")
                             .font(.body)
                         Text("独立复用 Chime 内置 MLX Metal 引擎 · 原生标点 / 数字 ITN / 中英混说 · 音频零上传、零落盘")
                             .font(.caption)
@@ -649,13 +677,20 @@ struct ChimeSettingsView: View {
                     HStack(spacing: 10) {
                         if voiceModels.installed {
                             let nextVoiceVer = voiceModels.availableUpdateVersion(manifest: updater.latestManifest)
-                            let statusSuffix = nextVoiceVer == nil ? " · 已是最新" : ""
-                            Text("已安装（模型 v\(voiceModels.installedVersion ?? "0.19.0")\(statusSuffix) · 占用 \(voiceModels.formattedDiskUsage)）")
+                            let tierMatches = voiceModels.installedTier == selectedVoiceTier
+                            let statusSuffix = (nextVoiceVer == nil && tierMatches) ? " · 已是最新" : ""
+                            Text("已安装 \(voiceModels.installedTier.shortName)（v\(voiceModels.installedVersion ?? "0.19.0")\(statusSuffix) · 占用 \(voiceModels.formattedDiskUsage)）")
                                 .foregroundStyle(.green)
                             Spacer()
-                            if let nextVoiceVer {
+                            if !tierMatches {
+                                Button("切换并下载 \(selectedVoiceTier.shortName)（\(selectedVoiceTier.approxSizeText)）") {
+                                    voiceModels.downloadOfficialPack(tier: selectedVoiceTier)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            } else if let nextVoiceVer {
                                 Button("热更新至 v\(nextVoiceVer)") {
-                                    voiceModels.downloadOfficialPack()
+                                    voiceModels.downloadOfficialPack(tier: selectedVoiceTier)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
@@ -665,7 +700,7 @@ struct ChimeSettingsView: View {
                             }
                             .controlSize(.small)
                         } else {
-                            let targetVoiceVer = updater.latestManifest?.effectiveVoiceModelVersion ?? "0.19.0"
+                            let targetVoiceVer = updater.latestManifest?.effectiveVoiceModelVersion ?? "0.22.0"
                             Text("未安装（本地占用 \(voiceModels.formattedDiskUsage)）")
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -673,8 +708,8 @@ struct ChimeSettingsView: View {
                                 presentVoiceModelImportPanel()
                             }
                             .controlSize(.small)
-                            Button("下载模型 v\(targetVoiceVer)（\(VoiceModelPack.approxDownloadSizeText)）") {
-                                voiceModels.downloadOfficialPack()
+                            Button("下载 \(selectedVoiceTier.shortName) v\(targetVoiceVer)（\(selectedVoiceTier.approxSizeText)）") {
+                                voiceModels.downloadOfficialPack(tier: selectedVoiceTier)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
@@ -748,6 +783,51 @@ struct ChimeSettingsView: View {
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
             voiceModels.importFromLocalDirectory(url)
+            selectedVoiceTier = voiceModels.installedTier
+        }
+    }
+
+    private func presentUserSyncExportPanel() {
+        guard let data = ChimeEngineBridge.shared.exportUserSyncData() else {
+            syncStatusMessage = "导出失败：引擎尚未就绪。"
+            return
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd"
+        let panel = NSSavePanel()
+        panel.title = "导出个人词库同步包（右键可用 AirDrop 发送至 iPhone）"
+        panel.nameFieldStringValue = "Chime-Mac-词库-\(formatter.string(from: Date())).chimesync"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try data.write(to: url, options: .atomic)
+                syncStatusMessage = "已导出个人词库（\(String(format: "%.1f KB", Double(data.count) / 1024.0))），可直接 AirDrop 至 iPhone。"
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch {
+                syncStatusMessage = "导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func presentUserSyncImportPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 .chimesync 个人词库同步包进行无损增量合并"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let data = try Data(contentsOf: url)
+                if let report = ChimeEngineBridge.shared.importUserSyncData(data) {
+                    status = ChimeEngineBridge.shared.getStatus()
+                    syncStatusMessage = "同步完成：已合并 \(report.habits_merged) 条个人词、\(report.bigrams_merged) 条连词（当前累计 \(report.total_habits) 条）。"
+                } else {
+                    syncStatusMessage = "导入失败：文件不是有效的 .chimesync 同步包。"
+                }
+            } catch {
+                syncStatusMessage = "读取同步文件失败：\(error.localizedDescription)"
+            }
         }
     }
 }

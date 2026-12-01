@@ -21,6 +21,98 @@ pub struct UserHabit {
     pub commit_count: u64,
 }
 
+/// Portable, privacy-safe snapshot of learned personal language habits exported/imported as a
+/// `.chimesync` file (e.g., via `AirDrop` between macOS and iOS).
+///
+/// Strictly excludes raw keystrokes (`typing_samples`), voice audio/debug logs
+/// (`voice_debug_log`), and timeline history (`input_timeline`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncSnapshot {
+    /// Snapshot schema version (`1`).
+    pub version: u32,
+    /// Unix timestamp (seconds) when this snapshot was exported.
+    pub exported_at_secs: u64,
+    /// Personal learned words & phrases.
+    #[serde(default)]
+    pub habits: Vec<UserSyncHabit>,
+    /// Context bigram co-occurrence records.
+    #[serde(default)]
+    pub user_bigrams: Vec<UserSyncBigram>,
+    /// Per-application word affinity counts.
+    #[serde(default)]
+    pub app_affinity: Vec<UserSyncAppAffinity>,
+    /// Explicit negative-feedback correction pairs.
+    #[serde(default)]
+    pub negative_feedback: Vec<UserSyncNegativeFeedback>,
+}
+
+/// Exported personal word-habit row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncHabit {
+    /// Normalized Pinyin / Shuangpin reading.
+    pub reading: String,
+    /// Committed Chinese / mixed surface text.
+    pub surface: String,
+    /// Learned selection weight.
+    pub weight: f32,
+    /// Last commit timestamp in epoch seconds.
+    pub last_used_secs: u64,
+    /// Total lifetime commit count.
+    pub commit_count: u64,
+}
+
+/// Exported context bigram row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncBigram {
+    /// Preceding committed phrase.
+    pub prev_surface: String,
+    /// Following committed phrase.
+    pub next_surface: String,
+    /// Observed transition count.
+    pub count: u32,
+    /// Last observation timestamp in epoch seconds.
+    pub last_used_secs: u64,
+}
+
+/// Exported per-app affinity row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncAppAffinity {
+    /// Host application bundle identifier.
+    pub app_bundle_id: String,
+    /// Preferred surface word in that app.
+    pub surface: String,
+    /// Commit count inside that app.
+    pub count: u32,
+}
+
+/// Exported negative feedback preference row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserSyncNegativeFeedback {
+    /// Reading where the correction occurred.
+    pub reading: String,
+    /// Candidate surface rejected via Backspace.
+    pub rejected_surface: String,
+    /// Replacement surface chosen instead.
+    pub preferred_surface: String,
+    /// Observed override count.
+    pub count: u32,
+}
+
+/// Summary returned after an idempotent `.chimesync` merge into [`UserStore`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSyncImportReport {
+    /// Number of personal habit entries merged.
+    pub habits_merged: usize,
+    /// Number of context bigram entries merged.
+    pub bigrams_merged: usize,
+    /// Number of per-app affinity entries merged.
+    pub app_affinity_merged: usize,
+    /// Number of negative feedback entries merged.
+    pub negative_feedback_merged: usize,
+    /// Total personal habits now stored in the local database.
+    pub total_habits: usize,
+}
+
 /// Recorded local training sample for optional Colab `LoRA` personalization export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypingSample {
@@ -842,6 +934,351 @@ impl UserStore {
         }
     }
 
+    /// Exports a portable, privacy-safe [`UserSyncSnapshot`] containing only learned language
+    /// habits, bigrams, app affinities, and negative overrides (never raw logs or audio).
+    #[must_use]
+    pub fn export_sync_snapshot(&self) -> UserSyncSnapshot {
+        let mut habits: Vec<UserSyncHabit> = self
+            .habits
+            .iter()
+            .map(|((reading, surface), h)| UserSyncHabit {
+                reading: reading.clone(),
+                surface: surface.clone(),
+                weight: h.weight,
+                last_used_secs: h.last_used_epoch_secs,
+                commit_count: h.commit_count,
+            })
+            .collect();
+        habits.sort_by(|a, b| {
+            a.reading
+                .cmp(&b.reading)
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+
+        let mut user_bigrams: Vec<UserSyncBigram> = self
+            .user_bigrams
+            .iter()
+            .flat_map(|(prev, nexts)| {
+                nexts.iter().map(move |(next, count, ts)| UserSyncBigram {
+                    prev_surface: prev.clone(),
+                    next_surface: next.clone(),
+                    count: *count,
+                    last_used_secs: *ts,
+                })
+            })
+            .collect();
+        user_bigrams.sort_by(|a, b| {
+            a.prev_surface
+                .cmp(&b.prev_surface)
+                .then_with(|| a.next_surface.cmp(&b.next_surface))
+        });
+
+        let mut app_affinity: Vec<UserSyncAppAffinity> = self
+            .app_affinity
+            .iter()
+            .map(|((app, surface), count)| UserSyncAppAffinity {
+                app_bundle_id: app.clone(),
+                surface: surface.clone(),
+                count: *count,
+            })
+            .collect();
+        app_affinity.sort_by(|a, b| {
+            a.app_bundle_id
+                .cmp(&b.app_bundle_id)
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+
+        let mut negative_feedback: Vec<UserSyncNegativeFeedback> = self
+            .negative_overrides
+            .iter()
+            .map(|((r, rej, pref), count)| UserSyncNegativeFeedback {
+                reading: r.clone(),
+                rejected_surface: rej.clone(),
+                preferred_surface: pref.clone(),
+                count: *count,
+            })
+            .collect();
+        negative_feedback.sort_by(|a, b| {
+            a.reading
+                .cmp(&b.reading)
+                .then_with(|| a.rejected_surface.cmp(&b.rejected_surface))
+                .then_with(|| a.preferred_surface.cmp(&b.preferred_surface))
+        });
+
+        let exported_at_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+
+        UserSyncSnapshot {
+            version: 1,
+            exported_at_secs,
+            habits,
+            user_bigrams,
+            app_affinity,
+            negative_feedback,
+        }
+    }
+
+    /// Performs an idempotent, lossless incremental merge of a `.chimesync` [`UserSyncSnapshot`]
+    /// into both RAM indexes and `SQLite` WAL storage using element-wise `max` semantics so
+    /// repeated `AirDrop` syncs between Mac and iPhone never double-count frequencies.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`rusqlite::Error`] if the backing `SQLite` transaction fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn import_sync_snapshot(
+        &mut self,
+        snapshot: UserSyncSnapshot,
+    ) -> rusqlite::Result<UserSyncImportReport> {
+        let mut habits_merged = 0usize;
+        let mut bigrams_merged = 0usize;
+        let mut app_affinity_merged = 0usize;
+        let mut negative_feedback_merged = 0usize;
+
+        if let Some(conn) = &self.conn {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+        }
+
+        let merge_result: rusqlite::Result<()> = (|| {
+            for h in snapshot.habits {
+                if h.reading.is_empty() || h.surface.is_empty() || !h.weight.is_finite() {
+                    continue;
+                }
+                let weight = h.weight.clamp(0.0, 20.0);
+                let count = h.commit_count.max(1);
+                let key = (h.reading.clone(), h.surface.clone());
+                let merged = match self.habits.get(&key) {
+                    Some(existing) => UserHabit {
+                        weight: existing.weight.max(weight),
+                        last_used_epoch_secs: existing.last_used_epoch_secs.max(h.last_used_secs),
+                        commit_count: existing.commit_count.max(count),
+                    },
+                    None => UserHabit {
+                        weight,
+                        last_used_epoch_secs: h.last_used_secs,
+                        commit_count: count,
+                    },
+                };
+                self.index_custom_phrase(&h.reading, &h.surface, merged.weight);
+                self.habits.insert(key, merged.clone());
+                if let Some(conn) = &self.conn {
+                    conn.execute(
+                        "INSERT INTO user_habits (reading, surface, weight, last_used_secs, \
+                         commit_count)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(reading, surface) DO UPDATE SET
+                           weight = MAX(weight, excluded.weight),
+                           last_used_secs = MAX(last_used_secs, excluded.last_used_secs),
+                           commit_count = MAX(commit_count, excluded.commit_count)",
+                        params![
+                            h.reading,
+                            h.surface,
+                            merged.weight,
+                            merged.last_used_epoch_secs.cast_signed(),
+                            merged.commit_count.cast_signed(),
+                        ],
+                    )?;
+                }
+                habits_merged += 1;
+            }
+
+            for b in snapshot.user_bigrams {
+                if b.prev_surface.is_empty() || b.next_surface.is_empty() || b.count == 0 {
+                    continue;
+                }
+                let list = self.user_bigrams.entry(b.prev_surface.clone()).or_default();
+                let (merged_count, merged_ts) = if let Some(existing) =
+                    list.iter_mut().find(|(n, _, _)| *n == b.next_surface)
+                {
+                    existing.1 = existing.1.max(b.count);
+                    existing.2 = existing.2.max(b.last_used_secs);
+                    (existing.1, existing.2)
+                } else {
+                    list.push((b.next_surface.clone(), b.count, b.last_used_secs));
+                    (b.count, b.last_used_secs)
+                };
+                list.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| y.2.cmp(&x.2)));
+                if let Some(conn) = &self.conn {
+                    conn.execute(
+                        "INSERT INTO user_bigrams (prev_surface, next_surface, count, \
+                         last_used_secs)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(prev_surface, next_surface) DO UPDATE SET
+                           count = MAX(count, excluded.count),
+                           last_used_secs = MAX(last_used_secs, excluded.last_used_secs)",
+                        params![
+                            b.prev_surface,
+                            b.next_surface,
+                            merged_count,
+                            merged_ts.cast_signed()
+                        ],
+                    )?;
+                }
+                bigrams_merged += 1;
+            }
+
+            for a in snapshot.app_affinity {
+                if a.app_bundle_id.is_empty() || a.surface.is_empty() || a.count == 0 {
+                    continue;
+                }
+                let key = (a.app_bundle_id.clone(), a.surface.clone());
+                let entry = self.app_affinity.entry(key).or_insert(0);
+                *entry = (*entry).max(a.count);
+                let merged_count = *entry;
+                if let Some(conn) = &self.conn {
+                    conn.execute(
+                        "INSERT INTO app_affinity (app_bundle_id, surface, count)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(app_bundle_id, surface) DO UPDATE SET
+                           count = MAX(count, excluded.count)",
+                        params![a.app_bundle_id, a.surface, merged_count],
+                    )?;
+                }
+                app_affinity_merged += 1;
+            }
+
+            for nf in snapshot.negative_feedback {
+                if nf.reading.is_empty()
+                    || nf.rejected_surface.is_empty()
+                    || nf.preferred_surface.is_empty()
+                    || nf.count == 0
+                {
+                    continue;
+                }
+                let key = (
+                    nf.reading.clone(),
+                    nf.rejected_surface.clone(),
+                    nf.preferred_surface.clone(),
+                );
+                let entry = self.negative_overrides.entry(key).or_insert(0);
+                *entry = (*entry).max(nf.count);
+                let merged_count = *entry;
+                if let Some(conn) = &self.conn {
+                    conn.execute(
+                        "INSERT INTO negative_feedback (reading, rejected_surface, \
+                         preferred_surface, count)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(reading, rejected_surface, preferred_surface) DO UPDATE SET
+                           count = MAX(count, excluded.count)",
+                        params![
+                            nf.reading,
+                            nf.rejected_surface,
+                            nf.preferred_surface,
+                            merged_count,
+                        ],
+                    )?;
+                }
+                negative_feedback_merged += 1;
+            }
+
+            Ok(())
+        })();
+
+        if let Some(conn) = &self.conn {
+            if merge_result.is_ok() {
+                conn.execute_batch("COMMIT;")?;
+            } else {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+        }
+        merge_result?;
+
+        Ok(UserSyncImportReport {
+            habits_merged,
+            bigrams_merged,
+            app_affinity_merged,
+            negative_feedback_merged,
+            total_habits: self.habits.len(),
+        })
+    }
+
+    /// Reloads personal language habits, bigrams, app affinities, and negative overrides from
+    /// the backing `SQLite` database into RAM (used when another process such as `Chime.app`
+    /// completes a `.chimesync` import into the shared App Group DB).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`rusqlite::Error`] if querying the backing `SQLite` database fails.
+    pub fn reload_from_db(&mut self) -> rusqlite::Result<()> {
+        let Some(conn) = self.conn.take() else {
+            return Ok(());
+        };
+        let reload_res: rusqlite::Result<()> = (|| {
+            self.habits.clear();
+            self.custom_words.clear();
+            self.reading_trie = Cedar::new();
+            self.negative_overrides.clear();
+            self.app_affinity.clear();
+            self.user_bigrams.clear();
+
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT reading, surface, weight, last_used_secs, commit_count FROM \
+                     user_habits",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let reading: String = row.get(0)?;
+                    let surface: String = row.get(1)?;
+                    let weight: f32 = row.get(2)?;
+                    let last_used: i64 = row.get(3)?;
+                    let count: i64 = row.get(4)?;
+                    let habit = UserHabit {
+                        weight,
+                        last_used_epoch_secs: u64::try_from(last_used).unwrap_or(0),
+                        commit_count: u64::try_from(count).unwrap_or(1),
+                    };
+                    self.index_custom_phrase(&reading, &surface, weight);
+                    self.habits.insert((reading, surface), habit);
+                }
+            }
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT reading, rejected_surface, preferred_surface, count FROM \
+                     negative_feedback",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let r: String = row.get(0)?;
+                    let rej: String = row.get(1)?;
+                    let pref: String = row.get(2)?;
+                    let c: u32 = row.get(3)?;
+                    self.negative_overrides.insert((r, rej, pref), c);
+                }
+            }
+            {
+                let mut stmt =
+                    conn.prepare("SELECT app_bundle_id, surface, count FROM app_affinity")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let app: String = row.get(0)?;
+                    let surf: String = row.get(1)?;
+                    let c: u32 = row.get(2)?;
+                    self.app_affinity.insert((app, surf), c);
+                }
+            }
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT prev_surface, next_surface, count, last_used_secs FROM user_bigrams",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let prev: String = row.get(0)?;
+                    let next: String = row.get(1)?;
+                    let c: u32 = row.get(2)?;
+                    let ts: i64 = row.get(3)?;
+                    let list = self.user_bigrams.entry(prev).or_default();
+                    list.push((next, c, u64::try_from(ts).unwrap_or(0)));
+                    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                }
+            }
+            Ok(())
+        })();
+        self.conn = Some(conn);
+        reload_res
+    }
+
     /// Returns whether `app_bundle_id` belongs to a developer / technical host application.
     #[must_use]
     pub fn is_developer_app(app_bundle_id: &str) -> bool {
@@ -909,5 +1346,50 @@ mod tests {
             reloaded.score_boost("shishi", "试试", "com.tencent.xinWeChat", 1_050);
         let rejected_boost = reloaded.score_boost("shishi", "事实", "com.tencent.xinWeChat", 1_050);
         assert!(preferred_boost - rejected_boost > 3.0);
+    }
+
+    #[test]
+    fn test_should_export_and_idempotently_merge_user_sync_snapshot() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        let mac_db = dir.path().join("mac.db");
+        let ios_db = dir.path().join("ios.db");
+
+        let snapshot = {
+            let mut mac = UserStore::open_sqlite(&mac_db).unwrap_or_else(|_| std::process::abort());
+            mac.record_commit("shoujinti", "瘦金体", "com.tencent.xinWeChat", 2_000);
+            mac.record_bigram("宋徽宗", "瘦金体", 2_000);
+            mac.record_negative_feedback("yuankai", "圆凯", "颜楷");
+            mac.export_sync_snapshot()
+        };
+        assert_eq!(snapshot.version, 1);
+        assert_eq!(snapshot.habits.len(), 1);
+        assert_eq!(snapshot.user_bigrams.len(), 1);
+        assert_eq!(snapshot.negative_feedback.len(), 1);
+
+        let mut ios = UserStore::open_sqlite(&ios_db).unwrap_or_else(|_| std::process::abort());
+        ios.record_commit("lanling", "兰亭行楷", "ios.keyboard", 1_500);
+
+        let report1 = ios
+            .import_sync_snapshot(snapshot.clone())
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(report1.habits_merged, 1);
+        assert_eq!(report1.bigrams_merged, 1);
+        assert_eq!(report1.total_habits, 2);
+
+        // Idempotent re-import must not inflate counts or duplicate rows.
+        let report2 = ios
+            .import_sync_snapshot(snapshot)
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(report2.total_habits, 2);
+
+        // Second handle simulating live keyboard extension picks up synced habits via
+        // reload_from_db.
+        let mut live_kbd =
+            UserStore::open_sqlite(&ios_db).unwrap_or_else(|_| std::process::abort());
+        live_kbd
+            .reload_from_db()
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(live_kbd.habit_count(), 2);
+        assert_eq!(live_kbd.lookup_custom_phrases("shoujinti")[0].0, "瘦金体");
     }
 }

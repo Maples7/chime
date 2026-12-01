@@ -414,6 +414,68 @@ pub unsafe extern "C" fn chime_clear_user_habits(engine: *mut ChimeEngineHandle)
     }
 }
 
+/// Exports a privacy-safe `.chimesync` JSON snapshot of personal habits, bigrams, app affinities,
+/// and negative overrides (excluding raw logs and voice recordings).
+///
+/// # Safety
+///
+/// `engine` must be valid. Returned string must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_export_user_sync_json(
+    engine: *mut ChimeEngineHandle,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `engine` is valid and non-null.
+    let eng = unsafe { &*engine };
+    let snapshot = eng.inner.export_user_sync_snapshot();
+    encode_json(&snapshot)
+}
+
+/// Idempotently merges a `.chimesync` JSON snapshot into RAM and `SQLite`, returning a JSON
+/// `UserSyncImportReport` (or `NULL` on parse/DB error).
+///
+/// # Safety
+///
+/// `engine` and `sync_json` must be valid pointers. Returned string must be freed via
+/// [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_import_user_sync_json(
+    engine: *mut ChimeEngineHandle,
+    sync_json: *const c_char,
+) -> *mut c_char {
+    if engine.is_null() || sync_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `sync_json` is a valid NUL-terminated UTF-8 string.
+    let raw = unsafe { CStr::from_ptr(sync_json) }.to_string_lossy();
+    let Ok(snapshot) = serde_json::from_str::<chime_core::UserSyncSnapshot>(&raw) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `engine` is valid and non-null.
+    let eng = unsafe { &mut *engine };
+    match eng.inner.import_user_sync_snapshot(snapshot) {
+        Ok(report) => encode_json(&report),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Reloads personal habits from `SQLite` WAL into RAM after cross-process `.chimesync` import.
+///
+/// # Safety
+///
+/// `engine` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_reload_user_habits(engine: *mut ChimeEngineHandle) -> bool {
+    if engine.is_null() {
+        return false;
+    }
+    // SAFETY: `engine` is valid and non-null.
+    let eng = unsafe { &mut *engine };
+    eng.inner.reload_user_habits().is_ok()
+}
+
 /// Serializes the active [`ChimeConfig`] as JSON for the `SwiftUI` Settings window.
 ///
 /// # Safety

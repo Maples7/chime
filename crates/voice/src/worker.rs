@@ -215,12 +215,18 @@ fn count_substantive_chars(text: &str) -> usize {
         .count()
 }
 
-/// Hard safety guard against Pass 2 accidentally swallowing a meaningful utterance with `[NOOP]`.
+/// First-principles safety guard against Pass 2 accidentally swallowing a meaningful utterance
+/// with `[NOOP]` (e.g. flight-recorder #176-#178 where `"大样。"` was swallowed three times in a
+/// row under a coarse `<= 4` length exemption).
 ///
-/// Only permits `[NOOP]` when the draft is very short after stripping hesitation fillers &
-/// punctuation (`<= 4` meaningful chars) OR explicitly contains a spoken abort phrase (`算了`,
-/// `没事`, `不用写`, `取消`, `别写`, `没啥`, `忘了吧`, `不说了`, `划掉`). Substantive
-/// utterances that mistakenly trigger `[NOOP]` fall back cleanly to `[APPEND]`.
+/// Only permits `[NOOP]` when:
+/// 1. `draft` is empty / pure punctuation / pure hesitation fillers (`呃`/`嗯`/`啊`/`哦`/`额`/
+///    `那个`/`um`/`uh`/`hmm`), leaving **0** substantive characters, OR
+/// 2. `draft` explicitly contains a spoken abort/cancel intent (`算了`, `没事`, `不用写`, `取消`,
+///    `别写`, `没啥`, `忘了吧`, `不说了`, `划掉`, `never mind`, `cancel`).
+///
+/// Any real 1–4 char utterance (`大样`, `好的`, `瘦金体`, `ok`) without an abort cue is NEVER
+/// swallowed and falls back cleanly to `[APPEND]`.
 fn should_allow_noop(draft: &str) -> bool {
     const ABORT_CUES: &[&str] = &[
         "算了",
@@ -236,15 +242,34 @@ fn should_allow_noop(draft: &str) -> bool {
         "算了吧",
         "不要了",
         "没事了",
+        "不用了",
+        "never mind",
+        "nvm",
+        "ignore that",
     ];
+    const EN_FILLERS: &[&str] = &["um", "uh", "hmm", "hm", "er", "ah", "eh", "mm"];
     let trimmed = draft.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if ABORT_CUES.iter().any(|cue| trimmed.contains(cue)) {
+    let lower = trimmed.to_ascii_lowercase();
+    if ABORT_CUES.iter().any(|cue| lower.contains(cue)) {
         return true;
     }
-    count_substantive_chars(trimmed) <= 4
+    let stripped_zh = trimmed.replace("那个", "").replace('额', "");
+    if count_substantive_chars(&stripped_zh) == 0 {
+        return true;
+    }
+    // Also allow pure English hesitation utterances (`"um, uh..."`) with no real words.
+    let ascii_words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    !ascii_words.is_empty()
+        && !stripped_zh
+            .chars()
+            .any(|c| !c.is_ascii() && c.is_alphanumeric())
+        && ascii_words.iter().all(|w| EN_FILLERS.contains(w))
 }
 
 /// Returns `true` when `draft` contains an explicit mid-sentence self-correction (`不对` /
@@ -643,10 +668,12 @@ fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
     if overlap_pct < 25 && !DELETE_CUES.iter().any(|c| draft.contains(c)) {
         return false;
     }
-    // Hallucination / prompt-echo grounding invariant (#64): a genuine `[REWRITE]` must be
-    // grounded in `prev ∪ draft`. Reject outputs where > 45% of substantive characters appear in
-    // NEITHER `prev` NOR `draft` (e.g. `prev="详细越好。"`, `draft="越详细越好。"` hallucinating
-    // `[REWRITE]瘦金体。似乎。全跑。越好。` from system prompt `terms:`).
+    // Hallucination / prompt-echo grounding invariant (#64, #185): a genuine `[REWRITE]` must be
+    // grounded in `prev ∪ draft`.
+    // 1. For `>= 5` substantive chars, reject if `< 55%` appear in `prev ∪ draft` (#64).
+    // 2. For short `2..=4` char `[REWRITE]` without an explicit repair/delete cue (#185:
+    //    `prev="大样。"`, `draft="小样。"`, hallucinated `[REWRITE]这样。`), reject whenever `body`
+    //    fabricates a char absent from `prev ∪ draft` AND drops `draft`'s novel characters.
     let body_chars: Vec<char> = body_t
         .chars()
         .filter(|&c| {
@@ -660,6 +687,22 @@ fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
             .filter(|&&c| prev_t.contains(c) || draft.contains(c))
             .count();
         if grounded.saturating_mul(100) < body_chars.len().saturating_mul(55) {
+            return false;
+        }
+    } else if body_chars.len() >= 2
+        && !REPAIR_CUES.iter().any(|c| draft.contains(c))
+        && !DELETE_CUES.iter().any(|c| draft.contains(c))
+    {
+        let has_ungrounded_char = body_chars
+            .iter()
+            .any(|&c| !prev_t.contains(c) && !draft.contains(c));
+        let draft_novel_chars: Vec<char> = draft
+            .chars()
+            .filter(|&c| c.is_alphanumeric() && !prev_t.contains(c))
+            .collect();
+        let kept_any_novel =
+            draft_novel_chars.is_empty() || draft_novel_chars.iter().any(|&c| body_t.contains(c));
+        if has_ungrounded_char && !kept_any_novel {
             return false;
         }
     }
@@ -2336,6 +2379,12 @@ mod tests {
         assert!(should_allow_noop("呃……算了没事"));
         assert!(should_allow_noop("不用写了"));
         assert!(should_allow_noop("呃，嗯。"));
+        assert!(should_allow_noop("um, uh..."));
+        // Flight-recorder #176-#178: short substantive words (`大样`, `好的`, `ok`) MUST NEVER be
+        // swallowed as `[NOOP]`.
+        assert!(!should_allow_noop("大样。"));
+        assert!(!should_allow_noop("好的。"));
+        assert!(!should_allow_noop("ok"));
         // Substantive sentences must NEVER be silently swallowed by a stray `[NOOP]`.
         assert!(!should_allow_noop(
             "能讲一下现在过去几个小时里面输入法的整体改进吗？"
@@ -2473,6 +2522,16 @@ mod tests {
             "详细越好。",
             "越详细越好。",
             "瘦金体。似乎。全跑。越好。"
+        ));
+        // Short unprompted `[REWRITE]` hallucination guard (#185): `prev="大样。"`,
+        // `draft="小样。"` fabricated `这` and dropped `小` without any repair cue.
+        assert!(!is_valid_rewrite_action("大样。", "小样。", "这样。"));
+        // Explicit short `[REWRITE]` (`prev="大样。"`, `draft="不对，是小样。"`, `body="小样。"`)
+        // passes.
+        assert!(is_valid_rewrite_action(
+            "大样。",
+            "不对，是小样。",
+            "小样。"
         ));
 
         // 2b. `[APPEND]` `prev_commit`-leak boundary guard (#139, #143, #144): Pass 2 chose

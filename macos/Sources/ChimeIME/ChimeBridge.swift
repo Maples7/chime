@@ -1378,6 +1378,31 @@ public final class ChimeEngineBridge {
         chime_clear_user_habits(handle)
     }
 
+    public struct UserSyncImportReport: Decodable, Sendable {
+        public let habits_merged: Int
+        public let bigrams_merged: Int
+        public let app_affinity_merged: Int
+        public let negative_feedback_merged: Int
+        public let total_habits: Int
+    }
+
+    public func exportUserSyncData() -> Data? {
+        guard let handle, let rawPtr = chime_export_user_sync_json(handle) else { return nil }
+        defer { chime_string_free(rawPtr) }
+        return String(cString: rawPtr).data(using: .utf8)
+    }
+
+    public func importUserSyncData(_ data: Data) -> UserSyncImportReport? {
+        guard let handle, let jsonStr = String(data: data, encoding: .utf8) else { return nil }
+        let rawPtr: UnsafeMutablePointer<CChar>? = jsonStr.withCString { ptr in
+            chime_import_user_sync_json(handle, ptr)
+        }
+        guard let rawPtr else { return nil }
+        defer { chime_string_free(rawPtr) }
+        guard let respData = String(cString: rawPtr).data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(UserSyncImportReport.self, from: respData)
+    }
+
     private func scheduleAsyncRerankPoll(controllerKey: ObjectIdentifier, sessionId: UInt64) {
         pollTasks[controllerKey]?.cancel()
         pollTasks[controllerKey] = Task { @MainActor [weak self] in

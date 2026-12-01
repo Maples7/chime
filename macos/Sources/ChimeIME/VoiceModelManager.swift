@@ -128,11 +128,47 @@ final class ChimeProgressDownloader: NSObject, URLSessionDownloadDelegate, @unch
     }
 }
 
-/// On-demand offline MLX voice model pack descriptor (`Qwen3-ASR-0.6B a4e8d4`).
+/// Selectable offline MLX voice model quality tier on macOS (`Standard 0.6B` vs `Pro 1.7B`).
+public enum VoiceModelTier: String, CaseIterable, Identifiable, Codable, Sendable {
+    case standard
+    case pro
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .standard: return "标准轻量 0.6B（推荐默认 · 约 470 MB）"
+        case .pro: return "Pro 旗舰 1.7B（极致中英混说精度 · 约 1.16 GB）"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .standard: return "标准 0.6B"
+        case .pro: return "Pro 1.7B"
+        }
+    }
+
+    public var approxSizeText: String {
+        switch self {
+        case .standard: return "约 470 MB"
+        case .pro: return "约 1.16 GB"
+        }
+    }
+
+    public var defaultArchiveName: String {
+        switch self {
+        case .standard: return "chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip"
+        case .pro: return "chime-voice-pro-1.7b-a4e8d4-g64.zip"
+        }
+    }
+}
+
+/// On-demand offline MLX voice model pack descriptor (`Qwen3-ASR-0.6B` / `Pro 1.7B`).
 public struct VoiceModelPack: Sendable {
     public static let defaultPackId = "qwen3-asr-0.6b-a4e8d4-g64"
-    public static let defaultDisplayName = "Qwen3-ASR-0.6B (MLX a4e8d4 离线中英双语)"
-    public static let approxDownloadSizeText = "约 485 MB"
+    public static let defaultDisplayName = "Qwen3-ASR 离线中英双语语音引擎"
+    public static let approxDownloadSizeText = "约 470 MB"
     public static let requiredFiles = [
         "model.safetensors",
         "voice_config.json",
@@ -150,6 +186,14 @@ public struct VoiceModelPack: Sendable {
 
     private struct VersionMeta: Codable {
         let version: String
+        let tier: String?
+    }
+
+    private struct PartialVoiceConfig: Decodable {
+        struct TextConfig: Decodable {
+            let hidden_size: Int?
+        }
+        let text: TextConfig?
     }
 
     public var isInstalled: Bool {
@@ -169,8 +213,29 @@ public struct VoiceModelPack: Sendable {
         return "0.19.0"
     }
 
-    public func writeInstalledVersion(_ version: String) {
-        if let data = try? JSONEncoder().encode(VersionMeta(version: version)) {
+    /// Detects whether the locally installed pack is `Pro 1.7B` or `Standard 0.6B`.
+    public var installedTier: VoiceModelTier {
+        guard isInstalled else { return .standard }
+        let metaURL = packDirectory.appendingPathComponent("version.json")
+        if let data = try? Data(contentsOf: metaURL),
+           let meta = try? JSONDecoder().decode(VersionMeta.self, from: data),
+           let t = meta.tier,
+           let parsed = VoiceModelTier(rawValue: t)
+        {
+            return parsed
+        }
+        let cfgURL = packDirectory.appendingPathComponent("voice_config.json")
+        if let data = try? Data(contentsOf: cfgURL),
+           let cfg = try? JSONDecoder().decode(PartialVoiceConfig.self, from: data),
+           (cfg.text?.hidden_size ?? 1024) >= 2048
+        {
+            return .pro
+        }
+        return .standard
+    }
+
+    public func writeInstalledVersion(_ version: String, tier: VoiceModelTier = .standard) {
+        if let data = try? JSONEncoder().encode(VersionMeta(version: version, tier: tier.rawValue)) {
             try? data.write(to: packDirectory.appendingPathComponent("version.json"), options: .atomic)
         }
     }
@@ -400,6 +465,7 @@ public final class VoiceModelManager: ObservableObject {
     public let pack: VoiceModelPack
     @Published public private(set) var installed: Bool
     @Published public private(set) var installedVersion: String?
+    @Published public private(set) var installedTier: VoiceModelTier
     @Published public private(set) var diskUsageBytes: UInt64
     @Published public private(set) var progressMessage: String?
     @Published public private(set) var downloadFraction: Double?
@@ -418,6 +484,7 @@ public final class VoiceModelManager: ObservableObject {
         self.pack = pack
         self.installed = pack.isInstalled
         self.installedVersion = pack.installedVersion
+        self.installedTier = pack.installedTier
         self.diskUsageBytes = pack.totalDiskUsageBytes
     }
 
@@ -436,14 +503,15 @@ public final class VoiceModelManager: ObservableObject {
     public func refresh() {
         installed = pack.isInstalled
         installedVersion = pack.installedVersion
+        installedTier = pack.installedTier
         diskUsageBytes = pack.totalDiskUsageBytes
     }
 
-    public func downloadOfficialPack() {
+    public func downloadOfficialPack(tier: VoiceModelTier = .standard) {
         guard downloadTask == nil else { return }
         errorMessage = nil
         downloadFraction = nil
-        progressMessage = "正在获取官方语音模型清单…"
+        progressMessage = "正在获取官方语音模型清单（\(tier.shortName)）…"
 
         let targetPack = pack
         downloadTask = Task {
@@ -451,11 +519,22 @@ public final class VoiceModelManager: ObservableObject {
                 await ChimeUpdateManager.shared.refreshManifest(userInitiated: false)
             }
             let manifest = ChimeUpdateManager.shared.latestManifest
-            let urlString = manifest?.voice_pack_url
-                ?? "https://github.com/tyrchen/chime/releases/latest/download/chime-voice-\(VoiceModelPack.defaultPackId).zip"
-            let expectedSha = manifest?.voice_pack_sha256
-            let expectedBytes = manifest?.voice_pack_bytes
-            let targetVersion = manifest?.effectiveVoiceModelVersion ?? "0.19.0"
+            let urlString: String
+            let expectedSha: String?
+            let expectedBytes: UInt64?
+            switch tier {
+            case .standard:
+                urlString = manifest?.voice_pack_url
+                    ?? "https://github.com/tyrchen/chime/releases/latest/download/\(tier.defaultArchiveName)"
+                expectedSha = manifest?.voice_pack_sha256
+                expectedBytes = manifest?.voice_pack_bytes
+            case .pro:
+                urlString = manifest?.voice_pro_pack_url
+                    ?? "https://github.com/tyrchen/chime/releases/latest/download/\(tier.defaultArchiveName)"
+                expectedSha = manifest?.voice_pro_pack_sha256
+                expectedBytes = manifest?.voice_pro_pack_bytes
+            }
+            let targetVersion = manifest?.effectiveVoiceModelVersion ?? "0.22.0"
 
             guard let url = URL(string: urlString) else {
                 self.progressMessage = nil
@@ -477,7 +556,7 @@ public final class VoiceModelManager: ObservableObject {
                         self.downloadFraction = frac
                     }
                 }
-                targetPack.writeInstalledVersion(targetVersion)
+                targetPack.writeInstalledVersion(targetVersion, tier: tier)
             } catch {
                 if !Task.isCancelled {
                     self.errorMessage = error.localizedDescription
