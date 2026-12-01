@@ -189,7 +189,7 @@ def list_builds() -> None:
         print(f"APP_MISSING: No App Store Connect app record yet for {BUNDLE_ID}.")
         sys.exit(2)
     aid = apps[0]["id"]
-    builds = call("GET", query(f"/v1/apps/{aid}/builds", **{"limit": "10", "sort": "-uploadedDate"}))["data"]
+    builds = call("GET", query("/v1/builds", **{"filter[app]": aid, "limit": "10", "sort": "-uploadedDate"}))["data"]
     if not builds:
         print(f"App {BUNDLE_ID} (id={aid}) exists, 0 builds uploaded yet.")
         return

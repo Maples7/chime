@@ -31,8 +31,10 @@ final class KeyboardViewController: UIInputViewController {
         wireCallbacks()
         installDarwinObservers()
 
-        let bundleID = textDocumentProxy.documentIdentifier.uuidString
-        engineBridge = ChimeEngineBridge(appBundleID: "ios.\(bundleID.prefix(8))")
+        // Never touch `textDocumentProxy.documentIdentifier` in `viewDidLoad()`: iOS may return
+        // `nil` before the host text field attaches, causing `UUID._unconditionallyBridgeFromObjectiveC`
+        // to trap and crash the keyboard extension on launch!
+        engineBridge = ChimeEngineBridge(appBundleID: "ios.keyboard")
         applyCurrentSettings()
     }
 

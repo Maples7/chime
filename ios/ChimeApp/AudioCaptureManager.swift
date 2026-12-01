@@ -59,11 +59,15 @@ final class AudioCaptureManager {
             self.onPCMChunk = onPCM
 
             inputNode.removeTap(onBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-                let samples = Self.convertTo16kMono(buffer: buffer, converter: converter, targetFormat: targetFormat)
-                guard !samples.isEmpty else { return }
-                let level = Self.computeRMSLevel(samples)
-                onPCM(samples)
+            // Must install the audio tap from a `nonisolated` helper so Swift 6 does NOT emit a
+            // `@MainActor` runtime isolation check inside CoreAudio's `RealtimeMessenger` callback.
+            Self.installNonisolatedTap(
+                on: inputNode,
+                hwFormat: hwFormat,
+                converter: converter,
+                targetFormat: targetFormat,
+                onPCM: onPCM
+            ) { [weak self] level in
                 Task { @MainActor [weak self] in
                     self?.recordLevelSample(level)
                 }
@@ -114,6 +118,23 @@ final class AudioCaptureManager {
             waveformSamples.removeFirst()
         }
         waveformSamples.append(max(0.05, min(1.0, level)))
+    }
+
+    private nonisolated static func installNonisolatedTap(
+        on inputNode: AVAudioInputNode,
+        hwFormat: AVAudioFormat,
+        converter: AVAudioConverter?,
+        targetFormat: AVAudioFormat,
+        onPCM: @escaping @Sendable ([Float]) -> Void,
+        onLevel: @escaping @Sendable (Float) -> Void
+    ) {
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, _ in
+            let samples = Self.convertTo16kMono(buffer: buffer, converter: converter, targetFormat: targetFormat)
+            guard !samples.isEmpty else { return }
+            let level = Self.computeRMSLevel(samples)
+            onPCM(samples)
+            onLevel(level)
+        }
     }
 
     private nonisolated static func convertTo16kMono(
