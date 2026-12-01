@@ -12,31 +12,31 @@
 
 **Chime** 是一款专为 **macOS 14+（Apple Silicon）** 打造的 **100% 本地离线、零遥测**中文神经拼音与离线双语语音输入法，使用 **Rust** 编写核心解码、语音推理与 MLX Metal 引擎、**Swift 6** 编写原生 `InputMethodKit` 界面。
 
-在 **`v0.21.0`** 中，Chime 实现了**键盘拼音 + 离线双语语音双擎协同**：
-- **键盘拼音引擎**：基于 **`139.6 MB` BI-12L `SOUP-50 + SNLM`** 底座、动态个人实体直注 `Route A` 束搜索、半简拼解码与中英混输纠错，纯单模型盲测达 **`94.06%`**（`MRR 0.9530`，逐键 `p50 = 13.1 ms`）；挂载 **`481 MB 14B-BI-16L`** 可选 Tier-2 后盲测刷新 **`94.55%`**（`MRR 0.9560`，仅 `14.5%` 触发率），并配备 `< 0.8 ms` `mmap` 双轨词图、`8.3 MB` `EAGLE-1L` 神经灰字 `Tab` 续写与 `1.1 MB` `SmartPunctHead` 智能标点提示。
-- **离线双语语音引擎（Wave 10 联合编解码 QAT + Chime Deliver Protocol v1）**：同模型复用常驻 `Qwen3-ASR-0.6B`（`0 MB` 额外显存）完成 Pass 1 声学听写与 Pass 2 全局润色（`[APPEND]` / `[REWRITE]` / `[NOOP]`），首次将双语技术词有偏置 CER 压入 **1% 以内（`0.85%`，实体召回 `98.7%`）**、无偏置 CER 降至 **`3.33%`**，集成**终身个人记忆 Phonetic RAG（4/4）**、**中文拆字解释自动抹除（4/4）**、WhisperX 风格**滞回 VAD Min-Cut + 长静音压缩**、零权重 **`1.85×–1.93×` 投机解码（PLD）**、**可热插拔双路 MLX LoRA**（`adapters/*.safetensors`），以及**应用升级自动同步更新已安装语音与基础模型**。
+在 **`v0.21.1`** 中，Chime 实现了**键盘拼音 + 离线双语语音双擎协同**与零损极速推理：
+- **键盘拼音引擎**：基于 **`139.6 MB` BI-12L `SOUP-50 + SNLM`** 底座、动态个人实体直注 `Route A` 束搜索、**Route-A 神经网络混合简拼（`kyi → 可以`、`bshi → 不是`）**与中英混输纠错，纯单模型盲测达 **`94.06%`**（`MRR 0.9530`，逐键 `p50 = 13.1 ms`）；挂载 **`481 MB 14B-BI-16L`** 可选 Tier-2 后盲测刷新 **`94.55%`**（`MRR 0.9560`，仅 `14.5%` 触发率），并配备 `< 0.8 ms` `mmap` 双轨词图、`8.3 MB` `EAGLE-1L` 神经灰字 `Tab` 续写与 `1.1 MB` `SmartPunctHead` 智能标点提示。
+- **离线双语语音引擎（`2×–3.2×` 零损提速 + 统一双语 Phonetic RAG + Chime Deliver Protocol v1）**：同模型复用常驻 `Qwen3-ASR-0.6B`（`0 MB` 额外显存）完成 Pass 1 声学听写与 Pass 2 全局润色（`[APPEND]` / `[REWRITE]` / `[NOOP]`），实测端到端延迟压降至 **`45–85 ms`**（`L=8` MLX `qmv` 投机验证 + 无锁 `PreviewCancel` + 4s 静音保缓存 + 异步 WAV 落盘 + 4 ms Swift 轮询）；搭载**统一双语 `PhoneticMemoryIndex`**（跨语言数字/音素骨架 `四比特 ↔ 4-bit`、`Hydrgen ↔ Hydrogen`、`postmodern ↔ postmortem` 与 2 字普通话介音容错 `圆凯 ↔ 颜楷`）、**`[APPEND]` 上下文防泄漏双重不变量**、**可热插拔双路 MLX LoRA**，以及**应用升级自动同步更新已安装语音与基础模型**。
 
 - **在线交互体验与下载中心**：[https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **学术论文预印本（PDF）**：[*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf)（Typst 源码位于 [`paper/`](paper/)）
-- **最新发布版本（`v0.21.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **最新发布版本（`v0.21.1`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## 下载与安装（`v0.21.0`）
+## 下载与安装（`v0.21.1`）
 
 系统要求：**macOS 14.0（Sonoma）/ macOS 15（Sequoia）/ macOS 26（Tahoe）及以上**，搭载 **Apple Silicon（`M1` / `M2` / `M3` / `M4` / `M5`）** 的 Mac。
 
 | 发布产物 | 下载直链 | 体积 | 说明 |
 | :--- | :--- | ---: | :--- |
-| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.21.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `163 MB` | 内置 `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` 智能标点头（`macOS 14.0+` 全兼容 Metal 库）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`16 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型** |
-| **便携版应用包（`.zip`）** | [**`Chime-v0.21.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `163 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
-| **Wave 10 离线双语语音包** | [**`chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip) | `550 MB` | Wave 10 联合编解码 QAT（`a8e8d4-g64`），双语技术词有偏置 CER **`0.85%`**，加载 `64 ms`、`RTF 0.011`，零静音回声；推荐在 **偏好设置 → 语音输入** 一键安装，此后随 App 升级自动同步更新 |
+| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.21.1-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `163 MB` | 内置 `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` 智能标点头（`macOS 14.0+` 全兼容 Metal 库）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`16 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型** |
+| **便携版应用包（`.zip`）** | [**`Chime-v0.21.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `163 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
+| **Wave 10 离线双语语音包** | [**`chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.21.0/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip) | `550 MB` | Wave 10 联合编解码 QAT（`a8e8d4-g64`），双语技术词有偏置 CER **`0.85%`**，加载 `64 ms`、`RTF 0.011`，零静音回声；推荐在 **偏好设置 → 语音输入** 一键安装，此后随 App 升级自动同步更新 |
 | **古诗词曲赋与古文卡带** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/classics-poetry.imepack.zip) | `15 MB` | `266,816` 古典词条 + `231,593` 条全篇 `Tab` 续写链 + 12L SNLM 锚定 Rank-8 古文 LoRA（`4.14 MB`） |
 | **开发者中英双语卡带** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/tech-developer.imepack.zip) | `3.8 MB` | 系统/AI/云原生中英术语 + 精确驼峰大小写 + 12L SNLM 锚定 Rank-8 技术 LoRA（`4.14 MB`） |
 | **可选 `<500 MB` 超级 Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` 蒸馏 BI-16L 4-bit QAT（量化损仅 `0.0049 nats`），解压后在偏好设置指向该目录即可盲测冲上 **`94.55%`**（5 分钟空闲自动卸载） |
 | **SHA-256 校验清单** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `858 B` | 安装包、离线语音包、卡带与 Tier-2 完整性哈希校验值 |
 
-> **Apple 官方公证 + 零密码静默升级 + 模型自动同步（`v0.21.0`）**：
+> **Apple 官方公证 + 零密码静默升级 + 模型自动同步（`v0.21.1`）**：
 > - `.pkg` 与 `.zip` 均已通过 **Apple Developer ID 正式签名与 Apple Notary Service 公证装订**；内置零遥测自动更新器（双重校验 `SHA-256` 与 `Developer ID` 证书链，支持随时关闭）。
 > - 安装后后续版本更新仅下载 **`16 MB` 瘦身 App 包**，免密静默完成且不中断已打开窗口；若用户已安装基础模型或离线语音模型且 `releases-manifest.json` 发布了新版本，升级后会在后台**自动静默校验并同步更新模型**，无需手工重新下载。
 
@@ -110,10 +110,10 @@
 | `v0.16.0` · + 可选本地 Two-Tier `Qwen3-4B 4-bit`（门控 18.7%） | `190.3 MB` (+2.27 GB) | `96.7%+` | `95.63%` (`Hit@5 98.9%`) | `94.36%` (`p50 147 ms`) | — | `84.58%` (`Hit@5 91.05%`) |
 | `v0.17.0` · BI-12L `SOUP-50 + SNLM` 纯单模型 | `139.6 MB` (`-26.6%`) | `95.0%+` | `95.31%` (`Hit@5 99.1%`) | `93.76%` (`+1.48%`, `p50 91.9 ms`) | — | `82.07%` (`Hit@5 91.25%`, `p50 90.5 ms`) |
 | `v0.17.0` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.8%） | `139.6 MB` (+481 MB) | `96.7%+` | `96.26%` (`MRR 0.976`) | `94.36%` (`MRR 0.9543`, `p50 93.4 ms`) | — | — |
-| **`v0.18.0–v0.21.0` · 动态实体直注 + 半简拼 + 混输纠错（纯单模型）** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (`MRR 0.9707`) | **`94.06%`** (**`MRR 0.9530`**, `code_switch +5.08%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
-| **`v0.18.0–v0.21.0` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.5%）** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.10%`** (`MRR 0.9746`) | **`94.55%`** (**历史新高 · `MRR 0.9560`**) | — | — |
+| **`v0.18.0–v0.21.1` · 动态实体直注 + Route-A 混合简拼 + 混输纠错（纯单模型）** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (`MRR 0.9707`) | **`94.06%`** (**`MRR 0.9530`**, `code_switch +5.08%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
+| **`v0.18.0–v0.21.1` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.5%）** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.10%`** (`MRR 0.9746`) | **`94.55%`** (**历史新高 · `MRR 0.9560`**) | — | — |
 
-### 离线双语语音 ASR & Chime Deliver Protocol v1 演进（`v0.19.0 → v0.21.0` · Wave 5 → Wave 10）
+### 离线双语语音 ASR & Chime Deliver Protocol v1 演进（`v0.19.0 → v0.21.1` · Wave 5 → Wave 10）
 
 | 版本与模型配置（120K 词表 `Qwen3-ASR-0.6B`） | 模型体积 | `FLEURS` CER ↓ | 技术词无偏置 CER ↓ | 技术词有偏置 CER / 召回 | `Deliver-75` (`Act` / `FR` / `Sil`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |

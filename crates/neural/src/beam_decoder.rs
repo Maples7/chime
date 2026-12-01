@@ -1034,11 +1034,13 @@ pub fn decode_constrained_beam(
         && lower_input
             .split('\'')
             .any(|seg| seg.len() == 1 && seg.bytes().all(|b| b.is_ascii_lowercase()));
+    let no_exact_primary = !primary_out.cands.iter().any(|c| c.is_exact);
     let needs_mixed_jianpin = scheme == ShuangpinScheme::Full
         && !is_pinyin_conditioned
         && n >= 3
         && !is_strict_canonical
         && (primary_out.cands.is_empty()
+            || no_exact_primary
             || has_apostrophe_initial
             || is_ppl_catastrophic(&primary_out)
             || primary_out.top_spike1.surprisal >= 9.5);

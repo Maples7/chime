@@ -745,6 +745,8 @@ impl SafetensorsReranker {
         let ch_cfg = pinyin_trie::ChannelConfig::default();
         let mut primary_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
         let mut neighbor_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
+        let mut mixed_jp_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
+        let is_canonical_raw = chime_phonetics::can_segment_exact(&raw_input.to_ascii_lowercase());
         let has_vowel_pinyin = raw_input.bytes().any(|b| {
             matches!(
                 b.to_ascii_lowercase(),
@@ -764,6 +766,23 @@ impl SafetensorsReranker {
                 });
                 if let Some(res) = idx.exact_channel_cost_with_lattice(raw_input, txt, prim) {
                     return Some(res);
+                }
+                if scheme == ShuangpinScheme::Full && !is_canonical_raw {
+                    let jp = mixed_jp_lattice.get_or_insert_with(|| {
+                        idx.build_token_lattice_with_config(
+                            raw_input,
+                            scheme,
+                            fuzzy,
+                            false,
+                            pinyin_trie::ChannelConfig {
+                                allow_mixed_jianpin: true,
+                                ..ch_cfg
+                            },
+                        )
+                    });
+                    if let Some(res) = idx.exact_channel_cost_with_lattice(raw_input, txt, jp) {
+                        return Some(res);
+                    }
                 }
                 if scheme == ShuangpinScheme::Full {
                     let neigh = neighbor_lattice.get_or_insert_with(|| {

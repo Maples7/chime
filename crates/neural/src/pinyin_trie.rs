@@ -88,6 +88,53 @@ struct RawTokenPinyinFile {
     en_multi: Vec<(String, String, Vec<u32>)>,
 }
 
+/// Indexes both mixed Jianpin + Quanpin forms of a 2-syllable CJK token (`initial(1..2) + s2`
+/// like `"kyi"` / `"zhdao"` and `s1 + initial(1..2)` like `"xianz"`), skipping any key that is
+/// itself a valid canonical Pinyin segmentation so full-Pinyin inputs are never affected.
+fn index_mixed_jianpin_pair(s1: &str, s2: &str, tid: u32, out: &mut HashMap<String, Vec<u32>>) {
+    let mut push_key = |key: String| {
+        if key.len() >= 3 && !chime_phonetics::is_valid_syllable(&key) && !can_segment_exact(&key) {
+            let list = out.entry(key).or_default();
+            if !list.contains(&tid) {
+                list.push(tid);
+            }
+        }
+    };
+    let s1_inits: SmallVec<[&str; 2]> = pinyin_initial_prefixes(s1);
+    let s2_inits: SmallVec<[&str; 2]> = pinyin_initial_prefixes(s2);
+    if s2.len() >= 2 {
+        for init in &s1_inits {
+            if init.len() < s1.len() {
+                push_key(format!("{init}{s2}"));
+            }
+        }
+    }
+    if s1.len() >= 2 {
+        for init in &s2_inits {
+            if init.len() < s2.len() {
+                push_key(format!("{s1}{init}"));
+            }
+        }
+    }
+}
+
+fn pinyin_initial_prefixes(syl: &str) -> SmallVec<[&str; 2]> {
+    let mut out = SmallVec::new();
+    let bytes = syl.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_lowercase() {
+        return out;
+    }
+    let is_consonant = !matches!(bytes[0], b'a' | b'e' | b'i' | b'o' | b'u' | b'v');
+    if !is_consonant {
+        return out;
+    }
+    out.push(&syl[..1]);
+    if syl.len() >= 2 && matches!(&syl[..2], "zh" | "ch" | "sh") {
+        out.push(&syl[..2]);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default)]
 struct TrieNode {
     children: HashMap<SyllableId, usize>,
@@ -118,6 +165,10 @@ pub struct TokenPinyinIndex {
     by_first_char: HashMap<char, Vec<HealedTokenEntry>>,
     /// Initial-letter skeleton (e.g. `"wsm"` -> `为什么`, `"rgzn"` -> `人工智能`) -> token IDs.
     skeleton_exact: HashMap<String, Vec<u32>>,
+    /// Mixed Jianpin + Quanpin 2-syllable keys (`initial(1..2) + full_syl` like `"kyi"` -> `可以`,
+    /// `"bshi"` -> `不是`, `"zhdao"` -> `知道`, and `full_syl + initial(1..2)` like `"xianz"` ->
+    /// `现在`) -> token IDs.
+    mixed_jianpin_2syl: HashMap<String, Vec<u32>>,
     /// Single-character simplified CJK tokens indexed by first Pinyin letter (`'a'..='z'`) for
     /// autoregressive multi-token skeleton decoding (`srf` -> `输入` + `法`, `mywt` -> `没有` +
     /// `问题`).
@@ -151,6 +202,7 @@ impl TokenPinyinIndex {
         let mut nodes = vec![TrieNode::default()];
         let mut by_first_char: HashMap<char, Vec<HealedTokenEntry>> = HashMap::new();
         let mut skeleton_exact: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut mixed_jianpin_2syl: HashMap<String, Vec<u32>> = HashMap::new();
         let mut skeleton_single: [Vec<u32>; 26] = std::array::from_fn(|_| Vec::new());
         for (tid, readings) in parsed.cjk {
             if (tid as usize) >= vocab_tokens.len() {
@@ -222,6 +274,14 @@ impl TokenPinyinIndex {
                                 list.push(tid);
                             }
                         }
+                        if syl_list.len() == 2 {
+                            index_mixed_jianpin_pair(
+                                &syl_list[0],
+                                &syl_list[1],
+                                tid,
+                                &mut mixed_jianpin_2syl,
+                            );
+                        }
                     }
                 }
             }
@@ -257,6 +317,7 @@ impl TokenPinyinIndex {
             nodes,
             by_first_char,
             skeleton_exact,
+            mixed_jianpin_2syl,
             skeleton_single,
             en_exact,
             en_canonical_case,
@@ -897,6 +958,37 @@ impl TokenPinyinIndex {
                         }
                     }
                 }
+                // Mixed Jianpin + Quanpin 2-syllable words (`kyi` -> `可以`, `bshi` -> `不是`,
+                // `zme` -> `怎么`, `zhdao` -> `知道`, `xianz` -> `现在`). Cost `-1.35` beats
+                // 1-key typo rescue (`-2.10`, preventing `kyi -> kui -> 亏/愧`) while staying
+                // strictly below exact full-Pinyin (`0.0`).
+                let max_mjp = (start + 8).min(n);
+                for end in (start + 3)..=max_mjp {
+                    if !bytes[end - 1].is_ascii_lowercase() {
+                        break;
+                    }
+                    let slice = &lower[start..end];
+                    if !can_segment_exact(slice)
+                        && let Some(tids) = self.mixed_jianpin_2syl.get(slice)
+                    {
+                        for &tid in tids {
+                            let trad_pen = if !allow_traditional && self.is_traditional_token(tid) {
+                                -cfg.traditional_penalty
+                            } else {
+                                0.0
+                            };
+                            let eff = -1.35 + trad_pen;
+                            let entry = best_map.entry((tid, end)).or_insert((
+                                f32::NEG_INFINITY,
+                                false,
+                                false,
+                            ));
+                            if eff > entry.0 {
+                                *entry = (eff, false, false);
+                            }
+                        }
+                    }
+                }
             }
 
             let edges = &mut edges_by_start[start];
@@ -1147,6 +1239,7 @@ mod tests {
             nodes,
             by_first_char: HashMap::new(),
             skeleton_exact: HashMap::new(),
+            mixed_jianpin_2syl: HashMap::new(),
             skeleton_single: std::array::from_fn(|_| Vec::new()),
             en_exact,
             en_canonical_case,

@@ -767,71 +767,53 @@ impl ChimeEngine {
         &self,
         _session_id: u64,
         surrounding_text: &str,
-        now_epoch_secs: u64,
+        _now_epoch_secs: u64,
     ) -> String {
         if !self.config.voice.context_biasing {
             return String::new();
         }
-        let mut terms: Vec<String> = Vec::with_capacity(14);
-        // 1. Pre-speech personal entities: aggregate weights across readings first, filter by high
-        //    information content BEFORE truncating, and rank by `surprisal * ln(1 + weight)` so
-        //    rare domain terms typed many times (`瘦金体`, `上下文`, `基座`) are never crowded out
-        //    by everyday words (`这个`, `可以`, `你看看`).
-        let mut personal_scored: Vec<(f32, String)> = Vec::new();
-        for (surface, weight) in self
-            .user_store
-            .active_voice_bias_entities_scored(now_epoch_secs, 512)
-        {
+        // 1. Pre-speech Pass 1 context (Line 1): ONLY high-information entities currently visible
+        //    in the focused document (`surrounding_text`). Never dump stale historical habits into
+        //    Pass 1's unconditional pre-speech prompt — unrelated past terms hijack acoustics
+        //    before any draft exists (#131/#132). All lifetime personal terms (CJK +
+        //    ASCII/alphanumeric) flow through ONE unified bilingual `PhoneticMemoryIndex`
+        //    (`memory:` line) for Pass 2.
+        let terms = extract_surrounding_entities(&self.lexicon, surrounding_text, 8);
+
+        // 2. Unified Lifetime Bilingual Personal Memory (`memory:` line): up to 450
+        //    high-information personal entities across BOTH CJK (2..=6 chars) AND
+        //    ASCII/alphanumeric/mixed terms (`Fn`, `4-bit`, `Qwen3`, `worktree`, `Hydrogen`,
+        //    `瘦金体`, `基座`). `--voice-worker` keeps this line completely out of Pass 1 (zero
+        //    prompt bloat / hijack) and indexes it into `PhoneticMemoryIndex` in `< 0.5 ms` for
+        //    unified Pass 1 -> Pass 2 phonetic RAG.
+        let mut memory_scored: Vec<(f32, String)> = Vec::new();
+        for (surface, weight) in self.user_store.all_lifetime_personal_entities(1400) {
+            let char_cnt = surface.chars().count();
+            let is_cjk = (2..=6).contains(&char_cnt)
+                && surface
+                    .chars()
+                    .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            let is_ascii_entity =
+                (2..=24).contains(&char_cnt) && surface.chars().any(|c| c.is_ascii_alphanumeric());
+            if !is_cjk && !is_ascii_entity {
+                continue;
+            }
+            if is_cjk && ((char_cnt == 2 && weight < 1.8) || (char_cnt == 3 && weight < 1.5)) {
+                continue;
+            }
             if !is_high_information_entity(&self.lexicon, &surface) {
                 continue;
             }
             let surprisal = entity_information_score(&self.lexicon, &surface);
             let score = surprisal * (1.0 + weight).ln().max(0.25);
-            personal_scored.push((score, surface));
+            memory_scored.push((score, surface));
         }
-        personal_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, surface) in personal_scored {
-            if !terms.contains(&surface) {
-                terms.push(surface);
-                if terms.len() >= 8 {
-                    break;
-                }
-            }
-        }
-        for ent in extract_surrounding_entities(&self.lexicon, surrounding_text, 6) {
-            if !terms.contains(&ent) {
-                terms.push(ent);
-                if terms.len() >= 12 {
-                    break;
-                }
-            }
-        }
-
-        // 2. Lifetime personal phonetic memory (`memory:` line): up to 400 high-information CJK
-        //    entities from the user's entire typing + voice history (NO recency decay cutoff).
-        //    `--voice-worker` strips this line from Pass 1 (zero prompt bloat / silence-echo risk)
-        //    and indexes it in `< 0.5 ms` for Pass 1 -> Pass 2 Phonetic RAG (`受精体 -> 瘦金体`).
-        //    Require repeated usage (`weight >= 1.8`) for 2-char CJK entries so one-off bigram
-        //    segmentation noise never pollutes Phonetic RAG.
-        let mut memory_terms: Vec<String> = Vec::new();
-        for (surface, weight) in self.user_store.all_lifetime_personal_entities(1200) {
-            let char_cnt = surface.chars().count();
-            if !(2..=6).contains(&char_cnt)
-                || !surface
-                    .chars()
-                    .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
-            {
-                continue;
-            }
-            if char_cnt == 2 && weight < 1.8 {
-                continue;
-            }
-            if !is_high_information_entity(&self.lexicon, &surface) {
-                continue;
-            }
+        memory_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut memory_terms: Vec<String> = Vec::with_capacity(450);
+        for (_, surface) in memory_scored {
             if !memory_terms.contains(&surface) {
                 memory_terms.push(surface);
-                if memory_terms.len() >= 400 {
+                if memory_terms.len() >= 450 {
                     break;
                 }
             }
@@ -840,7 +822,9 @@ impl ChimeEngine {
         // Line 1: strictly compact high-surprisal pre-speech terms for Pass 1.
         // Line 2 (optional): `memory: ...` consumed exclusively by Pass 1 -> Pass 2 Phonetic RAG.
         // Line 3 (optional): `debug_dir: ...` when `voice.debug_mode` is enabled.
-        let mut out_lines = Vec::with_capacity(3);
+        // Line 4 (optional): `pack_dicts: ...` zero-copy `mmap` `.imepack` dictionaries (poetry,
+        // idioms, xiehouyu, proverbs, developer jargon) for `< 0.5 ms` Pass 1 -> Pass 2 RAG.
+        let mut out_lines = Vec::with_capacity(4);
         let line1 = terms.join(", ");
         if !line1.is_empty() {
             out_lines.push(line1);
@@ -852,6 +836,17 @@ impl ChimeEngine {
             && let Some(dir) = &self.app_support_dir
         {
             out_lines.push(format!("debug_dir: {}", dir.join("voice-debug").display()));
+        }
+        if let Some(dir) = &self.app_support_dir {
+            let mut pack_dict_paths: Vec<String> = Vec::new();
+            for pack in discover_installed_packs(dir) {
+                if let Some(dict_path) = pack.dict_path {
+                    pack_dict_paths.push(dict_path.display().to_string());
+                }
+            }
+            if !pack_dict_paths.is_empty() {
+                out_lines.push(format!("pack_dicts: {}", pack_dict_paths.join("|")));
+            }
         }
         out_lines.join("\n")
     }
@@ -1060,6 +1055,13 @@ impl ChimeEngine {
         }
 
         let mut text = strip_custom_voice_fillers(trimmed, &self.config.voice.custom_fillers);
+        // Native two-pass `mode: deliver` / Wave 3+ models already run unified bilingual
+        // `PhoneticMemoryIndex` + zero-copy `.imepack` `PackDictRag` inside Pass 2 with full
+        // acoustic grounding. Bypass legacy post-hoc `BI-12L` text-only homophone swapping so it
+        // neither adds hidden latency nor overwrites valid domain terms (`剪枝 -> 建制`, #136).
+        if native_written {
+            return text;
+        }
         let Some(worker) = self.async_reranker.as_ref() else {
             return text;
         };
@@ -1070,8 +1072,7 @@ impl ChimeEngine {
             .find(|s| s.id == session_id)
             .map_or_default(|s| s.left_context.clone());
 
-        let run_legacy_filler_pruner =
-            !native_written && self.config.voice.output_style == "written_polish";
+        let run_legacy_filler_pruner = self.config.voice.output_style == "written_polish";
         let sentences = split_voice_sentences(&text);
         let mut polished = String::with_capacity(text.len());
         for sent in sentences {
@@ -1998,7 +1999,10 @@ impl ChimeEngine {
             if lc.consumed_bytes == raw_clone.len()
                 && matches!(
                     lc.kind,
-                    MatchKind::Exact | MatchKind::Fuzzy | MatchKind::TypoCorrected
+                    MatchKind::Exact
+                        | MatchKind::Fuzzy
+                        | MatchKind::TypoCorrected
+                        | MatchKind::Abbreviation
                 )
             {
                 let (chan_cost, is_exact) = match lc.kind {
@@ -2007,6 +2011,7 @@ impl ChimeEngine {
                         (0.0, true)
                     }
                     MatchKind::Fuzzy => (-(self.config.fuzzy.fuzzy_penalty + 0.85), false),
+                    MatchKind::Abbreviation => (-1.35, false),
                     _ => (bm_cfg.swap_channel_cost, false),
                 };
                 if raw_clone.len() >= 2
@@ -2203,7 +2208,7 @@ impl ChimeEngine {
         let keep_full = if middle_partial.is_empty() {
             merged_full.len()
         } else {
-            lead_full_count.max(3).min(merged_full.len())
+            lead_full_count.max(1).min(merged_full.len())
         };
         let mut overflow = if merged_full.len() > keep_full {
             merged_full.split_off(keep_full)
@@ -2236,10 +2241,15 @@ impl ChimeEngine {
             })
             .count();
 
-        // OOV stepwise mode (`玉` + `guigou`): `lead_full_count <= 1`, followed by leading
-        // single-character candidates (`consumed_bytes < raw_clone.len()`). Contextually rerank
-        // the top 16 leading single chars in `OpenContextual` mode so `桂` jumps to the top!
-        if has_left_ctx && lead_full_count <= 1 {
+        // OOV stepwise mode (`玉` + `guigou`): `lead_full_count <= 1` on a short/fragmented query
+        // (NOT a coherent long sentence `>= 5` chars whose #2..#5 intentionally show prefix words),
+        // followed by leading single-character candidates (`consumed_bytes < raw_clone.len()`).
+        // Contextually rerank the top 16 leading single chars in `OpenContextual` mode so `桂`
+        // jumps to the top!
+        let is_long_sentence_lead = cands
+            .first()
+            .is_some_and(|c| c.consumed_bytes == raw_clone.len() && c.text.chars().count() >= 5);
+        if has_left_ctx && lead_full_count <= 1 && !is_long_sentence_lead {
             let sc_indices: Vec<usize> = cands
                 .iter()
                 .enumerate()

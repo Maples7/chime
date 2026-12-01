@@ -118,7 +118,7 @@ const I18N_EN = {
   "arch.c4Title": "Same-Model Two-Pass Offline Voice: 0.85% Tech CER & Pluggable MLX LoRA",
   "arch.c4Body": "Reuses the resident Qwen3-ASR-0.6B decoder at 0 MB extra RAM for Pass 1 dictation and Pass 2 global delivery ([APPEND]/[REWRITE]/[NOOP]), pairing Joint Encoder-Decoder QAT, lifetime Phonetic RAG, Chinese gloss elision, Hysteresis VAD Min-Cut, 1.93x PLD, and stackable Dual-Path MLX LoRAs (64 ms load, 0.011 RTF).",
   "bench.eyebrow": "Strict Zero-Leakage Official Benchmarks (22,328 Pinyin + Full Voice Ablation Matrix)",
-  "bench.title": "End-to-End Accuracy Progression (v0.10.0 → v0.21.0 · Keyboard & Voice)",
+  "bench.title": "End-to-End Accuracy Progression (v0.10.0 → v0.21.1 · Keyboard & Voice)",
   "bench.desc": "Keyboard suites span 22,328 prompts including two strictly blind holdouts (1,010 curated + 10,000 open-domain); voice suites span FLEURS, Bilingual-Tech-30 (75 entities), Deliver-75, and Wave10-Eval-15 (Phonetic RAG, gloss elision, silence echo).",
   "packs.eyebrow": "Prebuilt .imepack, Tier-2 & Offline Voice Hub",
   "packs.title": "Official 12L SNLM Cartridges, <500 MB Tier-2 & Offline Voice Pack",

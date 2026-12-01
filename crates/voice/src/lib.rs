@@ -30,7 +30,7 @@ pub use crate::{
         AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, VoiceModelConfig,
         VoiceQuantConfig,
     },
-    phonetic_rag::{PhoneticMemoryIndex, normalize_fuzzy_syllable},
+    phonetic_rag::{PackDictRag, PhoneticMemoryIndex, normalize_fuzzy_syllable},
     postprocess::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style},
     protocol::{HostMsg, VoiceDebugTrace, WorkerMsg},
     session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},

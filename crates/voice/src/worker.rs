@@ -8,7 +8,11 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -16,8 +20,8 @@ use std::{
 use crate::{
     VoiceError, VoiceOutputStyle,
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
-    model::{Qwen3AsrEngine, StreamCache},
-    phonetic_rag::PhoneticMemoryIndex,
+    model::{PreviewCancel, Qwen3AsrEngine, StreamCache},
+    phonetic_rag::{PackDictRag, PhoneticMemoryIndex},
     postprocess::clean_transcript_with_style,
     protocol::{
         HostMsg, InboundHostFrame, VoiceDebugTrace, WorkerMsg, read_host_frame, write_json_frame,
@@ -84,50 +88,52 @@ fn parse_deliver_output(raw: &str, allow_rewrite: bool) -> DeliverAction<'_> {
         }
         return DeliverAction::Append(body);
     }
+    // Malformed / BPE-truncated action prefixes anchored at index 0 (flight-recorder #74:
+    // `[APP]app的话...` when `[APPEND]` collided with leading `app`). Strip them cleanly so
+    // literal protocol brackets can never leak onto the user's screen.
+    if trimmed == "[NOOP" {
+        return DeliverAction::Noop;
+    }
+    for bad_rewrite in ["[REW]", "[REWR]", "[REPL]", "[REWRITE "] {
+        if let Some(rest) = trimmed.strip_prefix(bad_rewrite) {
+            let body = rest.trim_start();
+            if allow_rewrite {
+                return DeliverAction::Rewrite(body);
+            }
+            return DeliverAction::Append(body);
+        }
+    }
+    for bad_append in ["[APP]", "[APEND]", "[APPEND "] {
+        if let Some(rest) = trimmed.strip_prefix(bad_append) {
+            return DeliverAction::Append(rest.trim_start());
+        }
+    }
     DeliverAction::Append(trimmed)
 }
 
 /// Builds the exact Pass 2 (`mode: deliver`) system prompt mirrored token-for-token with
 /// `tools/train_asr_wave5_deliver.py::build_deliver_prompt_text`, optionally prepending lifetime
 /// personal entities retrieved via `< 0.5 ms` Phonetic RAG (`Pass 1 -> Pass 2`).
-fn build_deliver_system_prompt_with_rag(
-    system_prompt: &str,
-    rag_terms: &[String],
-    prev_commit: &str,
-) -> String {
+/// Builds the Pass 2 `mode: deliver` system prompt strictly from unified phonetic RAG hits
+/// (covering CJK, ASCII/alphanumeric, `.imepack` dictionaries, and active-screen entities through
+/// one single `PhoneticMemoryIndex` retrieval path — never injecting unfiltered global terms).
+fn build_deliver_system_prompt_with_rag(rag_terms: &[String], prev_commit: &str) -> String {
     let mut lines = Vec::with_capacity(3);
     lines.push("mode: deliver".to_string());
 
-    // Merge phonetically retrieved lifetime personal CJK terms FIRST (guaranteed phonetic match
-    // against this exact Pass 1 draft), followed ONLY by ASCII / alphanumeric tech terms from line
-    // 1 (`Fn`, `Colab`, `worktree`, `A100`). Never inject unrelated pure-CJK global words into
-    // Pass 2 when `rag_terms` did not match `draft` — that caused prompt-echo `[REWRITE]`
-    // hallucinations on short utterances (flight-recorder #64: `瘦金体。似乎。全跑。越好。`).
-    let mut merged: Vec<String> = Vec::with_capacity(14);
+    let mut merged: Vec<&str> = Vec::with_capacity(rag_terms.len());
     for t in rag_terms {
         let trimmed = t.trim();
-        if !trimmed.is_empty() && !merged.iter().any(|x| x == trimmed) {
-            merged.push(trimmed.to_string());
-        }
-    }
-    if let Some(first_line) = system_prompt.lines().next().map(str::trim)
-        && !first_line.is_empty()
-        && !first_line.starts_with("memory:")
-    {
-        for part in first_line.split(',') {
-            let trimmed = part.trim();
-            let has_ascii_alnum = trimmed.chars().any(|c| c.is_ascii_alphanumeric());
-            if has_ascii_alnum && !merged.iter().any(|x| x == trimmed) {
-                merged.push(trimmed.to_string());
-                if merged.len() >= 14 {
-                    break;
-                }
+        if !trimmed.is_empty() && !merged.contains(&trimmed) {
+            merged.push(trimmed);
+            if merged.len() >= 14 {
+                break;
             }
         }
     }
     if !merged.is_empty() {
         let terms_line = merged.join(", ");
-        if terms_line.chars().count() <= 160 {
+        if terms_line.chars().count() <= 220 {
             lines.push(format!("terms: {terms_line}"));
         }
     }
@@ -140,6 +146,43 @@ fn build_deliver_system_prompt_with_rag(
 
 /// Counts substantive content characters (excluding hesitation fillers and punctuation) for
 /// anti-truncation and anti-swallow guards.
+/// Counts substantive characters after deduplicating repeated identical clauses/words (e.g.
+/// `而写一个 postmodern，postmodern，postmodern。` -> `而写一个 postmodern`), so legitimate
+/// stutter cleanup by Pass 2 is never misclassified as truncation (#135).
+fn count_dedup_substantive_chars(text: &str) -> usize {
+    let mut seen: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for clause in text.split(|c: char| {
+        matches!(
+            c,
+            '，' | '。' | '！' | '？' | '、' | '；' | ',' | '.' | '!' | '?' | ';'
+        )
+    }) {
+        let norm: String = clause
+            .trim()
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if norm.is_empty() {
+            continue;
+        }
+        // Skip exact duplicate clauses or standalone trailing echoes of an already-seen token.
+        let is_repeat = seen.iter().any(|prev| {
+            prev == &norm
+                || (norm.chars().count() >= 2
+                    && prev
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|tok| tok == norm))
+        });
+        if !is_repeat {
+            total += count_substantive_chars(clause);
+            seen.push(norm);
+        }
+    }
+    total
+}
+
 fn count_substantive_chars(text: &str) -> usize {
     text.chars()
         .filter(|&c| {
@@ -372,6 +415,52 @@ fn dropped_trailing_clause(draft: &str, body: &str) -> bool {
         && !body_tail.contains(&earlier_two)
 }
 
+/// Returns `true` when `seg` is a standalone Mode-K spoken spelling / character-gloss sentence
+/// (e.g. flight-recorder #73: `"骨架的，呃，那两个字是骨头的骨和架构的架。"` or
+/// `"骨头的骨，架子的架。"`) that Pass 2 is SUPPOSED to elide cleanly after disambiguating the
+/// target word in the preceding sentence.
+fn is_character_gloss_sentence(seg: &str) -> bool {
+    const EXPLICIT_GLOSS_MARKERS: &[&str] = &[
+        "那两个字是",
+        "这两个字是",
+        "那个字是",
+        "这个字是",
+        "那几个字是",
+        "这几个字是",
+        "怎么写",
+        "的那个",
+        "就是那个",
+        "不是那个",
+    ];
+    if EXPLICIT_GLOSS_MARKERS.iter().any(|m| seg.contains(m)) {
+        return true;
+    }
+    let sub_cnt = count_substantive_chars(seg);
+    if sub_cnt > 28 {
+        return false;
+    }
+    // Check for repeated `X的Y` single-character gloss clauses (e.g. `骨头的骨和架构的架`).
+    let chars: Vec<char> = seg.chars().collect();
+    let mut single_char_gloss_hits = 0usize;
+    for i in 1..chars.len() {
+        if chars[i] == '的' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            let after_next = chars.get(i + 2).copied();
+            let next_is_cjk = ('\u{4E00}'..='\u{9FFF}').contains(&next);
+            let ends_gloss = after_next.is_none_or(|c| {
+                matches!(
+                    c,
+                    '，' | '。' | '、' | '和' | '跟' | '与' | '；' | ',' | '.' | ' '
+                )
+            });
+            if next_is_cjk && ends_gloss {
+                single_char_gloss_hits += 1;
+            }
+        }
+    }
+    single_char_gloss_hits >= 2
+}
+
 /// Returns `true` when Pass 2 `[APPEND]` dropped an implausibly large fraction (`> 42%`) of a
 /// substantive draft (`>= 12` content chars) OR silently deleted an entire complete sentence
 /// (`>= 6` substantive chars ending in `？`/`！`/`。`, e.g. live flight-recorder #15:
@@ -407,45 +496,50 @@ fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
     }
     let b_cnt = count_substantive_chars(body);
 
+    // Split `draft` into sentence segments once so both Rule 1 (whole-sentence deletion) and
+    // Rule 4 (overall retention ratio) can cleanly exempt Mode-K spoken spelling-gloss sentences
+    // (flight-recorder #73: Wave 10 natively elided `骨架的，呃，那两个字是骨头的骨和架构的架。`).
+    let mut sentences: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in draft.char_indices() {
+        if matches!(ch, '？' | '！' | '。' | '?' | '!') {
+            let end = idx + ch.len_utf8();
+            let seg = draft[start..end].trim();
+            if count_substantive_chars(seg) >= 6 {
+                sentences.push(seg);
+            }
+            start = end;
+        }
+    }
+    if start < draft.len() {
+        let tail = draft[start..].trim();
+        if count_substantive_chars(tail) >= 6 {
+            sentences.push(tail);
+        }
+    }
+
     // 1. Whole-sentence deletion guard (#15): if `draft` has >= 2 sentences separated by
     //    `？`/`！`/`。` and NO explicit contradiction cue, Pass 2 must never wipe out an entire
-    //    substantive sentence (>= 6 content chars) while keeping only the sibling sentence.
-    if !CONTRADICTION_CUES.iter().any(|c| draft.contains(c)) {
-        let mut sentences: Vec<&str> = Vec::new();
-        let mut start = 0usize;
-        for (idx, ch) in draft.char_indices() {
-            if matches!(ch, '？' | '！' | '。' | '?' | '!') {
-                let end = idx + ch.len_utf8();
-                let seg = draft[start..end].trim();
-                if count_substantive_chars(seg) >= 6 {
-                    sentences.push(seg);
-                }
-                start = end;
+    //    substantive non-gloss sentence (>= 6 content chars) while keeping only the sibling.
+    if !CONTRADICTION_CUES.iter().any(|c| draft.contains(c)) && sentences.len() >= 2 {
+        for &seg in &sentences {
+            if is_character_gloss_sentence(seg) {
+                continue;
             }
-        }
-        if start < draft.len() {
-            let tail = draft[start..].trim();
-            if count_substantive_chars(tail) >= 6 {
-                sentences.push(tail);
-            }
-        }
-        if sentences.len() >= 2 {
-            for seg in sentences {
-                let seg_chars: Vec<char> = seg
-                    .chars()
-                    .filter(|&c| {
-                        !c.is_whitespace()
-                            && !matches!(
-                                c,
-                                '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?' | '呃' | '嗯'
-                            )
-                    })
-                    .collect();
-                if seg_chars.len() >= 6 {
-                    let kept = seg_chars.iter().filter(|&&c| body.contains(c)).count();
-                    if kept.saturating_mul(100) < seg_chars.len().saturating_mul(30) {
-                        return true;
-                    }
+            let seg_chars: Vec<char> = seg
+                .chars()
+                .filter(|&c| {
+                    !c.is_whitespace()
+                        && !matches!(
+                            c,
+                            '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?' | '呃' | '嗯'
+                        )
+                })
+                .collect();
+            if seg_chars.len() >= 6 {
+                let kept = seg_chars.iter().filter(|&&c| body.contains(c)).count();
+                if kept.saturating_mul(100) < seg_chars.len().saturating_mul(30) {
+                    return true;
                 }
             }
         }
@@ -461,8 +555,21 @@ fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
         return true;
     }
 
-    // 4. Overall ratio truncation guard (#5, #8, #12).
-    if b_cnt.saturating_mul(100) >= d_cnt.saturating_mul(58) {
+    // 4. Overall ratio truncation guard (#5, #8, #12), discounting both elided Mode-K gloss
+    //    sentences and legitimate stutter / exact-repetition deduplication (`A，A，A -> A`, #135).
+    let gloss_chars: usize =
+        if sentences.len() >= 2 && sentences.iter().any(|s| !is_character_gloss_sentence(s)) {
+            sentences
+                .iter()
+                .filter(|s| is_character_gloss_sentence(s))
+                .map(|s| count_substantive_chars(s))
+                .sum()
+        } else {
+            0
+        };
+    let dedup_d_cnt = count_dedup_substantive_chars(draft);
+    let effective_d_cnt = d_cnt.min(dedup_d_cnt).saturating_sub(gloss_chars).max(1);
+    if b_cnt.saturating_mul(100) >= effective_d_cnt.saturating_mul(58) {
         return false;
     }
     let lead_prefix: String = body.trim().chars().take(6).collect();
@@ -557,6 +664,102 @@ fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
         }
     }
     true
+}
+
+/// First-principles `[APPEND]` boundary invariant (#139, #143, #144):
+/// `[APPEND]` must emit ONLY the cleaned current utterance `draft`, leaving `prev` untouched in
+/// the editor. When `prev` is present, Pass 2 can occasionally choose `[APPEND]` yet either:
+/// 1. Echo/leak a multi-clause verbatim span from `prev` (`weighted >= 16`, `< 45%` grounded in
+///    `draft`, e.g. #139 appending 38 chars of `prev`, or #143/#144 mis-tagging a full `[REWRITE]`
+///    body as `[APPEND]`), OR
+/// 2. Expand a short `draft` by `>= 4` extra CJK chars (`>= 8` weighted chars) whose ungrounded
+///    characters come predominantly (`>= 60%`, `>= 8` weighted) from `prev` (e.g.
+///    `prev="明天上午九点"`, `draft="十点"`, mis-tagged `[APPEND]明天上午十点`).
+///
+/// Callers then retry Pass 2 cleanly with `prev = ""` (preserving all `rag_hits`).
+fn has_appended_prev_leak(prev: &str, draft: &str, body: &str) -> bool {
+    let to_sub = |s: &str| -> Vec<char> {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let char_weight = |c: char| -> usize { if c.is_ascii() { 1 } else { 2 } };
+    let seq_weight = |seq: &[char]| -> usize { seq.iter().copied().map(char_weight).sum() };
+
+    let p_seq = to_sub(prev);
+    let b_seq = to_sub(body);
+    if p_seq.len() < 4 || b_seq.len() < 4 {
+        return false;
+    }
+    let d_seq = to_sub(draft);
+
+    // Invariant 1: maximal contiguous verbatim span shared by `body` and `prev` (`weight >= 16`)
+    // that is ungrounded (`< 45%`) in `draft`.
+    if p_seq.len() >= 8 && b_seq.len() >= 8 {
+        let mut prev_row = vec![0usize; p_seq.len() + 1];
+        let mut curr_row = vec![0usize; p_seq.len() + 1];
+
+        for (bi, &bc) in b_seq.iter().enumerate() {
+            curr_row[0] = 0;
+            for (pi, &pc) in p_seq.iter().enumerate() {
+                if bc == pc {
+                    let len = prev_row[pi] + 1;
+                    curr_row[pi + 1] = len;
+                    let ends_run = bi + 1 == b_seq.len()
+                        || pi + 1 == p_seq.len()
+                        || b_seq[bi + 1] != p_seq[pi + 1];
+                    if ends_run && len >= 8 {
+                        let span = &b_seq[(bi + 1 - len)..=bi];
+                        let weight = seq_weight(span);
+                        if weight >= 16 {
+                            let mut d_pool = d_seq.clone();
+                            let mut grounded = 0usize;
+                            for &sc in span {
+                                if let Some(pos) = d_pool.iter().position(|&dc| dc == sc) {
+                                    grounded += 1;
+                                    d_pool.swap_remove(pos);
+                                }
+                            }
+                            if grounded.saturating_mul(100) < span.len().saturating_mul(45) {
+                                return true;
+                            }
+                        }
+                    }
+                } else {
+                    curr_row[pi + 1] = 0;
+                }
+            }
+            std::mem::swap(&mut prev_row, &mut curr_row);
+        }
+    }
+
+    // Invariant 2: short-utterance `prev` expansion guard (`body` grew by >= 4 CJK / >= 8 ASCII
+    // chars beyond `draft`, and >= 60% of the ungrounded surplus comes from `prev`).
+    let b_weight = seq_weight(&b_seq);
+    let d_weight = seq_weight(&d_seq);
+    if b_weight >= d_weight.saturating_add(8) {
+        let mut d_pool = d_seq;
+        let mut p_pool = p_seq;
+        let mut ungrounded_w = 0usize;
+        let mut from_prev_w = 0usize;
+        for &bc in &b_seq {
+            if let Some(pos) = d_pool.iter().position(|&dc| dc == bc) {
+                d_pool.swap_remove(pos);
+            } else {
+                let w = char_weight(bc);
+                ungrounded_w += w;
+                if let Some(pos) = p_pool.iter().position(|&pc| pc == bc) {
+                    p_pool.swap_remove(pos);
+                    from_prev_w += w;
+                }
+            }
+        }
+        if from_prev_w >= 8 && from_prev_w.saturating_mul(100) >= ungrounded_w.saturating_mul(60) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Repairs a rare 4-bit decoder stutter hallucination where Pass 2 duplicates a CJK character
@@ -723,13 +926,28 @@ fn normalize_context_free_alphanumeric_codes(text: &str) -> String {
     ];
     let mut work = text.to_string();
     for &(prefix, sep) in NAMED_PREFIXES {
+        let prefix_len = prefix.len();
         let mut rebuilt = String::with_capacity(work.len());
         let mut cursor = 0usize;
-        while let Some(rel) = work[cursor..].find(prefix) {
-            let start = cursor + rel;
-            let after_idx = start + prefix.len();
-            rebuilt.push_str(&work[cursor..after_idx]);
-            let rest = &work[after_idx..];
+        let bytes = work.as_bytes();
+        while cursor + prefix_len <= bytes.len() {
+            let mut found = None;
+            for pos in cursor..=bytes.len() - prefix_len {
+                if bytes[pos..pos + prefix_len].eq_ignore_ascii_case(prefix.as_bytes()) {
+                    let prev_alnum = pos > 0 && bytes[pos - 1].is_ascii_alphanumeric();
+                    if !prev_alnum {
+                        found = Some(pos);
+                        break;
+                    }
+                }
+            }
+            let Some(start) = found else {
+                break;
+            };
+            let after_idx = start + prefix_len;
+            let rest_raw = &work[after_idx..];
+            let space_len = usize::from(rest_raw.starts_with(' '));
+            let rest = &rest_raw[space_len..];
             let num_len: usize = rest
                 .chars()
                 .take_while(|&c| ZH_NUM_CHARS.contains(c))
@@ -742,12 +960,15 @@ fn normalize_context_free_alphanumeric_codes(text: &str) -> String {
                 let skip_one_cls = &rest[..num_len] == "一"
                     && next_ch.is_some_and(|c| CLASSIFIERS_AFTER_ONE.contains(&c));
                 if !skip_one_cls {
+                    rebuilt.push_str(&work[cursor..start]);
+                    rebuilt.push_str(prefix);
                     rebuilt.push_str(sep);
                     rebuilt.push_str(&val.to_string());
-                    cursor = after_idx + num_len;
+                    cursor = after_idx + space_len + num_len;
                     continue;
                 }
             }
+            rebuilt.push_str(&work[cursor..after_idx]);
             cursor = after_idx;
         }
         rebuilt.push_str(&work[cursor..]);
@@ -785,13 +1006,175 @@ fn normalize_context_free_alphanumeric_codes(text: &str) -> String {
     out
 }
 
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode M3]`
+/// Normalizes unambiguous spoken Chinese hyphen (`杠` / `横杠`) joining ASCII identifiers
+/// (flight-recorder #77: `Decision杠R S` -> `decision-rs`, `index杠tts杠R S` -> `index-tts-rs`,
+/// `colab杠ctl` -> `colab-ctl`, `Qwen3杠ASR` -> `Qwen3-ASR`).
+///
+/// Zero false-positive invariant on natural Chinese: BOTH sides of `杠`/`横杠` (ignoring at most
+/// one optional ASCII space) must be ASCII alphanumeric, so words like `抬杠`, `杠杆`, `杠精` are
+/// never touched.
+///
+/// Retirement criterion: delete once Wave 12+ natively converts spoken kebab-case & crate suffixes
+/// (`-rs`/`-js`/`-ts`/`-py`) with >=99% accuracy and ~0% live scaffold trigger rate.
+fn normalize_spoken_hyphen_identifiers(text: &str) -> String {
+    if !text.contains('杠') {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        // Match `横杠` or `杠` (optionally preceded/followed by a single ASCII space).
+        let is_heng_gang = i + 1 < chars.len() && chars[i] == '横' && chars[i + 1] == '杠';
+        let is_gang = chars[i] == '杠';
+        if is_heng_gang || is_gang {
+            let gang_len = if is_heng_gang { 2 } else { 1 };
+            let after_gang = i + gang_len;
+            let right_idx = if after_gang < chars.len() && chars[after_gang] == ' ' {
+                after_gang + 1
+            } else {
+                after_gang
+            };
+            let trimmed_out = out.trim_end_matches(' ');
+            let left_is_ascii = trimmed_out
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let right_is_ascii =
+                right_idx < chars.len() && chars[right_idx].is_ascii_alphanumeric();
+            if left_is_ascii && right_is_ascii {
+                // Trim at most one space already pushed right before `杠`/`横杠`.
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                // Check for spelled-out 2-letter crate/language suffixes (`R S`, `RS`, `J S`,
+                // `T S`, `P Y`) not followed by another ASCII alphanumeric.
+                let mut matched_pkg_ext: Option<(&str, usize)> = None;
+                for &(c1, c2, ext) in &[
+                    ('r', 's', "rs"),
+                    ('j', 's', "js"),
+                    ('t', 's', "ts"),
+                    ('p', 'y', "py"),
+                ] {
+                    // Case 1: spaced letters (`R S` / `r s`).
+                    if right_idx + 2 < chars.len()
+                        && chars[right_idx].to_ascii_lowercase() == c1
+                        && chars[right_idx + 1] == ' '
+                        && chars[right_idx + 2].to_ascii_lowercase() == c2
+                        && !chars
+                            .get(right_idx + 3)
+                            .is_some_and(char::is_ascii_alphanumeric)
+                    {
+                        matched_pkg_ext = Some((ext, right_idx + 3));
+                        break;
+                    }
+                    // Case 2: unspaced letters (`RS` / `rs`).
+                    if right_idx + 1 < chars.len()
+                        && chars[right_idx].to_ascii_lowercase() == c1
+                        && chars[right_idx + 1].to_ascii_lowercase() == c2
+                        && !chars
+                            .get(right_idx + 2)
+                            .is_some_and(char::is_ascii_alphanumeric)
+                    {
+                        matched_pkg_ext = Some((ext, right_idx + 2));
+                        break;
+                    }
+                }
+                if let Some((ext, next_i)) = matched_pkg_ext {
+                    // Lowercase the immediately preceding kebab-case ASCII identifier when a
+                    // Rust/JS/TS/Py package suffix attaches (e.g. `Decision` -> `decision-rs`).
+                    let stem_start = out
+                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                        .map_or(0, |idx| {
+                            idx + out[idx..].chars().next().map_or(0, char::len_utf8)
+                        });
+                    let lowered_stem = out[stem_start..].to_ascii_lowercase();
+                    out.truncate(stem_start);
+                    out.push_str(&lowered_stem);
+                    out.push('-');
+                    out.push_str(ext);
+                    i = next_i;
+                    continue;
+                }
+                out.push('-');
+                i = right_idx;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode H2]`
+/// Strips asymmetric mid-phrase hesitation artifacts (`，呃<非标点>` / `，嗯<非标点>`, e.g.
+/// flight-recorder #77: `是不是，呃需要更新。` -> `是不是需要更新。`) where Pass 1 inserted a
+/// pause comma before `呃`/`嗯` without a trailing comma, while preserving clause-boundary commas
+/// before coordinating conjunctions (`，呃然后` -> `，然后`) and standalone acknowledgments
+/// (`，嗯。`).
+fn strip_asymmetric_mid_phrase_fillers(text: &str) -> String {
+    const CLAUSE_STARTERS: &[&str] = &[
+        "就是", "然后", "但是", "不过", "所以", "因为", "如果", "而且", "或者", "并且", "同时",
+        "另外", "其实", "总之",
+    ];
+    let mut out = text.to_string();
+    for pat in ["，呃", "，嗯", ",呃", ",嗯"] {
+        if !out.contains(pat) {
+            continue;
+        }
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(pat) {
+            let start = cursor + rel;
+            let after = start + pat.len();
+            let rest = &out[after..];
+            let next_ch = rest.chars().next();
+            let next_is_content = next_ch.is_some_and(|c| {
+                !c.is_whitespace()
+                    && !matches!(
+                        c,
+                        '，' | '。'
+                            | '！'
+                            | '？'
+                            | '、'
+                            | '；'
+                            | '：'
+                            | '…'
+                            | ','
+                            | '.'
+                            | '!'
+                            | '?'
+                    )
+            });
+            if next_is_content {
+                rebuilt.push_str(&out[cursor..start]);
+                if CLAUSE_STARTERS.iter().any(|s| rest.starts_with(s)) {
+                    rebuilt.push('，');
+                }
+                cursor = after;
+            } else {
+                rebuilt.push_str(&out[cursor..after]);
+                cursor = after;
+            }
+        }
+        rebuilt.push_str(&out[cursor..]);
+        out = rebuilt;
+    }
+    out
+}
+
 /// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode H / M]`
 /// Lightweight deterministic hygiene pass after Pass 2 `deliver_text` that repairs only
-/// indisputable residual artifacts (stray hesitation clusters `,嗯,` / `,呃,`, weak-pause fake
-/// periods around coordinating conjunctions, and context-free `[A-Z]+中文数字` codes) without
-/// altering substantive wording.
+/// indisputable residual artifacts (stray hesitation clusters `,嗯,` / `,呃,` and asymmetric
+/// `,呃<text>`, weak-pause fake periods around coordinating conjunctions, spoken-hyphen ASCII
+/// crate/identifier names, and context-free `[A-Z]+中文数字` codes) without altering substantive
+/// wording.
 fn clean_deliver_residual_artifacts(text: &str) -> String {
-    let mut out = normalize_context_free_alphanumeric_codes(text.trim());
+    let mut out = normalize_spoken_hyphen_identifiers(&normalize_context_free_alphanumeric_codes(
+        text.trim(),
+    ));
     if out.is_empty() {
         return out;
     }
@@ -820,6 +1203,7 @@ fn clean_deliver_residual_artifacts(text: &str) -> String {
             out = out.replace(pat, rep);
         }
     }
+    out = strip_asymmetric_mid_phrase_fillers(&out);
     // Never leave a dangling comma at the very end if a conjunction period was the final char.
     if let Some(stem) = out.strip_suffix("但是，") {
         out = format!("{stem}但是。");
@@ -832,18 +1216,65 @@ fn clean_deliver_residual_artifacts(text: &str) -> String {
             out = rest.trim_start().to_string();
         }
     }
+    collapse_impossible_double_punctuation(&out)
+}
+
+/// Collapses impossible adjacent CJK punctuation pairs (`，？` -> `？`, `，。` -> `。`, `。，` ->
+/// `。`, `？。` -> `？`, `，，` -> `，`, `。。` -> `。`, etc.) while preserving valid idioms like
+/// `……`, `——`, `？！`, `！？`, and closing quotes (`”。`, `”？`).
+fn collapse_impossible_double_punctuation(text: &str) -> String {
+    let mut out = text.to_string();
+    loop {
+        let before = out.clone();
+        for (pat, rep) in [
+            ("，？", "？"),
+            ("，！", "！"),
+            ("，。", "。"),
+            ("，；", "；"),
+            ("。，", "。"),
+            ("？，", "？"),
+            ("！，", "！"),
+            ("？。", "？"),
+            ("！。", "！"),
+            ("。？", "？"),
+            ("。！", "！"),
+            ("；。", "。"),
+            ("；，", "；"),
+            ("、。", "。"),
+            ("、，", "，"),
+            ("、？", "？"),
+            ("、！", "！"),
+            ("，，", "，"),
+            ("。。", "。"),
+            ("、、", "、"),
+            ("；；", "；"),
+        ] {
+            if out.contains(pat) {
+                out = out.replace(pat, rep);
+            }
+        }
+        if out == before {
+            break;
+        }
+    }
     out
 }
 
 /// Splits the incoming `HostMsg::Init::system_prompt` payload into:
 /// 1. Compact Pass 1 pre-speech bias line (`<= 12` high-surprisal terms, never bloated),
 /// 2. Optional `memory:` line carrying lifetime personal entities for `< 0.5 ms` Pass 1 -> Pass 2
-///    Phonetic RAG, and
-/// 3. Optional `debug_dir:` path enabling local 16 kHz WAV flight-recorder dumps.
-fn split_bias_and_memory(raw_prompt: &str) -> (String, PhoneticMemoryIndex, Option<PathBuf>) {
+///    Phonetic RAG,
+/// 3. Optional `debug_dir:` path enabling local 16 kHz WAV flight-recorder dumps, and
+/// 4. Optional `pack_dicts:` `|`-delimited paths to mounted `.imepack` `pack.imedict` files for
+///    zero-copy `mmap` poetry/idiom/xiehouyu/proverb/domain Phonetic RAG.
+fn split_bias_and_memory(
+    raw_prompt: &str,
+) -> (String, PhoneticMemoryIndex, Option<PathBuf>, PackDictRag) {
     let mut pass1_lines = Vec::new();
+    let mut screen_terms: Vec<&str> = Vec::new();
     let mut memory_terms: Vec<&str> = Vec::new();
     let mut debug_dir: Option<PathBuf> = None;
+    let mut pack_dict_paths: Vec<PathBuf> = Vec::new();
     for line in raw_prompt.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("memory:") {
@@ -858,28 +1289,70 @@ fn split_bias_and_memory(raw_prompt: &str) -> (String, PhoneticMemoryIndex, Opti
             if !p.is_empty() {
                 debug_dir = Some(PathBuf::from(p));
             }
+        } else if let Some(rest) = trimmed.strip_prefix("pack_dicts:") {
+            for p in rest.split('|') {
+                let pt = p.trim();
+                if !pt.is_empty() {
+                    pack_dict_paths.push(PathBuf::from(pt));
+                }
+            }
         } else if !trimmed.is_empty() {
+            if pass1_lines.is_empty() {
+                for term in trimmed.split(',') {
+                    let t = term.trim();
+                    if !t.is_empty() {
+                        screen_terms.push(t);
+                    }
+                }
+            }
             pass1_lines.push(trimmed);
         }
     }
+    // Index active-screen entities FIRST (highest rank) followed by lifetime personal entities
+    // into ONE unified bilingual `PhoneticMemoryIndex` for Pass 1 -> Pass 2 retrieval.
+    let unified_terms = screen_terms.into_iter().chain(memory_terms);
     (
         pass1_lines.join("\n"),
-        PhoneticMemoryIndex::from_terms(memory_terms),
+        PhoneticMemoryIndex::from_terms(unified_terms),
         debug_dir,
+        PackDictRag::from_paths(&pack_dict_paths),
     )
 }
 
-/// Writes 16 kHz mono `f32` PCM to a standard 16-bit RIFF WAV file inside `dir` and auto-prunes
-/// older clips beyond the latest `200` utterances so local debug storage stays bounded.
-fn save_debug_wav(dir: &Path, pcm_16k: &[f32]) -> Option<String> {
-    if pcm_16k.is_empty() {
+/// Reserves the target WAV filename in `< 5 µs` without touching the filesystem so
+/// `WorkerMsg::Final` can report `wav_path` immediately while the actual 16-bit RIFF write and
+/// 200-clip pruning run asynchronously off the critical latency path.
+fn plan_debug_wav_path(dir: &Path, pcm_len: usize) -> Option<(PathBuf, String)> {
+    if pcm_len == 0 {
         return None;
     }
-    fs::create_dir_all(dir).ok()?;
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let path = dir.join(format!("utt_{ts_ms}.wav"));
+    let path_str = path.to_string_lossy().into_owned();
+    Some((path, path_str))
+}
+
+/// Spawns a detached background thread to write `pcm_16k` as a 16-bit RIFF WAV to `path` and
+/// prune older clips beyond the latest `200` utterances so key-up delivery never stalls on disk
+/// I/O.
+fn spawn_save_debug_wav(dir: PathBuf, path: PathBuf, pcm_16k: Vec<f32>) {
+    if pcm_16k.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("chime-voice-wav".into())
+        .spawn(move || {
+            let _ = write_debug_wav_to_path(&dir, &path, &pcm_16k);
+        });
+}
+
+fn write_debug_wav_to_path(dir: &Path, path: &Path, pcm_16k: &[f32]) -> Option<()> {
+    if pcm_16k.is_empty() {
+        return None;
+    }
+    fs::create_dir_all(dir).ok()?;
 
     let num_samples = u32::try_from(pcm_16k.len()).ok()?;
     let data_bytes = num_samples.checked_mul(2)?;
@@ -904,7 +1377,7 @@ fn save_debug_wav(dir: &Path, pcm_16k: &[f32]) -> Option<String> {
         let q = (clamped * 32_767.0).round() as i16;
         buf.extend_from_slice(&q.to_le_bytes());
     }
-    fs::write(&path, &buf).ok()?;
+    fs::write(path, &buf).ok()?;
 
     // Auto-prune oldest WAVs if > 200 files exist.
     if let Ok(entries) = fs::read_dir(dir) {
@@ -920,7 +1393,7 @@ fn save_debug_wav(dir: &Path, pcm_16k: &[f32]) -> Option<String> {
             }
         }
     }
-    Some(path.to_string_lossy().into_owned())
+    Some(())
 }
 
 /// Parses a single-pass Wave 4 model transcript for the `[REPLACE]` in-place repair signal.
@@ -949,6 +1422,7 @@ fn is_partial_replace_prefix(raw: &str) -> bool {
 struct ActiveUtterance {
     system_prompt: String,
     phonetic_memory: PhoneticMemoryIndex,
+    pack_rag: PackDictRag,
     debug_dir: Option<PathBuf>,
     prev_commit: String,
     live_preview: bool,
@@ -974,10 +1448,12 @@ impl ActiveUtterance {
     ) -> Self {
         let clamped_secs = max_record_secs.clamp(10, 1800);
         let max_samples = usize::try_from(clamped_secs).unwrap_or(600) * SAMPLE_RATE;
-        let (pass1_prompt, phonetic_memory, debug_dir) = split_bias_and_memory(system_prompt);
+        let (pass1_prompt, phonetic_memory, debug_dir, pack_rag) =
+            split_bias_and_memory(system_prompt);
         Self {
             system_prompt: pass1_prompt,
             phonetic_memory,
+            pack_rag,
             debug_dir,
             prev_commit: prev_commit.trim().to_string(),
             live_preview,
@@ -1065,6 +1541,8 @@ impl ActiveUtterance {
 #[allow(clippy::too_many_lines)]
 pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
     let (tx, rx) = mpsc::channel::<Result<InboundHostFrame, VoiceError>>();
+    let control_gen = Arc::new(AtomicU64::new(0));
+    let control_gen_reader = Arc::clone(&control_gen);
     let _reader = thread::Builder::new()
         .name("chime-voice-stdin".into())
         .spawn(move || {
@@ -1072,7 +1550,17 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
             loop {
                 let frame = read_host_frame(&mut stdin);
                 let stop = matches!(&frame, Ok(InboundHostFrame::Eof) | Err(_));
-                if tx.send(frame).is_err() || stop {
+                let aborts_preview = matches!(
+                    &frame,
+                    Ok(InboundHostFrame::Control(
+                        HostMsg::Flush | HostMsg::Cancel | HostMsg::Shutdown
+                    ) | InboundHostFrame::Eof)
+                );
+                let sent = tx.send(frame).is_ok();
+                if aborts_preview {
+                    control_gen_reader.fetch_add(1, Ordering::Release);
+                }
+                if !sent || stop {
                     break;
                 }
             }
@@ -1166,6 +1654,11 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
             }
             InboundHostFrame::Control(HostMsg::AudioChunk) => {}
             InboundHostFrame::Pcm(mut samples) => {
+                // Capture `control_gen` BEFORE draining `rx`: if any `Flush`/`Cancel` arrived prior
+                // to this snapshot, it is guaranteed to be observed in `rx.try_recv()` below; if
+                // one arrives afterward, `PreviewCancel::is_cancelled()` aborts the preview
+                // mid-decode.
+                let snap_gen = control_gen.load(Ordering::Acquire);
                 // Drain any additional queued PCM chunks so preview always reflects the freshest
                 // audio without falling behind on long dictations.
                 let mut pending_control: Option<HostMsg> = None;
@@ -1215,12 +1708,14 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                 if draft.is_empty() {
                                     String::new()
                                 } else {
-                                    let rag_hits = utt.phonetic_memory.retrieve_for_draft(draft, 6);
-                                    let deliv_sys = build_deliver_system_prompt_with_rag(
-                                        &utt.system_prompt,
-                                        &rag_hits,
-                                        "",
-                                    );
+                                    let mut rag_hits = utt.pack_rag.retrieve_for_draft(draft, 4);
+                                    for hit in utt.phonetic_memory.retrieve_for_draft(draft, 6) {
+                                        if !rag_hits.contains(&hit) && rag_hits.len() < 8 {
+                                            rag_hits.push(hit);
+                                        }
+                                    }
+                                    let deliv_sys =
+                                        build_deliver_system_prompt_with_rag(&rag_hits, "");
                                     let deliv_raw = eng
                                         .deliver_text(&deliv_sys, draft, 256)
                                         .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
@@ -1302,14 +1797,21 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         let eff_style =
                             utt.effective_postprocess_style(native_written || deliver_mode);
                         let allow_replace = !deliver_mode && utt.allows_replace(native_written);
-                        match eng.transcribe_streaming(
+                        let cancel = PreviewCancel::new(&control_gen, snap_gen);
+                        match eng.transcribe_streaming_cancellable(
                             &utt.active_pcm,
                             &eff_prompt,
                             preview_budget,
                             &mut utt.stream_cache,
                             false,
+                            Some(cancel),
                         ) {
-                            Ok(tail) => {
+                            Ok(None) => {
+                                // Aborted cleanly because `Flush`/`Cancel` arrived mid-preview;
+                                // immediately fall through to process the control frame with zero
+                                // stale-decode stall.
+                            }
+                            Ok(Some(tail)) => {
                                 if is_partial_replace_prefix(&tail) {
                                     // Wait for full `[REPLACE]` token before flashing raw brackets.
                                 } else {
@@ -1368,7 +1870,6 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn finish_utterance<W: io::Write>(
     engine: Option<&Qwen3AsrEngine>,
     utt: Option<ActiveUtterance>,
@@ -1396,11 +1897,28 @@ fn finish_utterance<W: io::Write>(
         return Ok(());
     };
 
-    let audio_ms = (utt.total_samples as u64).saturating_mul(1000) / (SAMPLE_RATE as u64);
-    let wav_path = utt
+    let planned_wav = utt
         .debug_dir
-        .as_deref()
-        .and_then(|dir| save_debug_wav(dir, &utt.active_pcm));
+        .clone()
+        .and_then(|dir| plan_debug_wav_path(&dir, utt.active_pcm.len()).map(|(p, s)| (dir, p, s)));
+    let wav_path = planned_wav.as_ref().map(|(_, _, s)| s.clone());
+
+    let res = finish_utterance_inner(eng, &mut utt, wav_path, stdout);
+
+    if let Some((dir, path, _)) = planned_wav {
+        spawn_save_debug_wav(dir, path, utt.active_pcm);
+    }
+    res
+}
+
+#[allow(clippy::too_many_lines)]
+fn finish_utterance_inner<W: io::Write>(
+    eng: &Qwen3AsrEngine,
+    utt: &mut ActiveUtterance,
+    wav_path: Option<String>,
+    stdout: &mut W,
+) -> Result<(), VoiceError> {
+    let audio_ms = (utt.total_samples as u64).saturating_mul(1000) / (SAMPLE_RATE as u64);
 
     if utt.active_pcm.is_empty() || !has_speech_energy(&utt.active_pcm) {
         write_json_frame(
@@ -1420,14 +1938,18 @@ fn finish_utterance<W: io::Write>(
         return Ok(());
     }
 
-    // WhisperX-inspired VAD silence compression: only rewrite `final_pcm` (and invalidate the
-    // streaming audio cache) when the utterance actually contained >= 1.0 s of dead room air /
-    // thinking pause, preserving 100% cache hit speed on snappy utterances.
-    let mut final_pcm = if utt.active_pcm.len() > SAMPLE_RATE * 5 {
+    // WhisperX-inspired VAD silence compression: only rewrite `final_pcm` (and invalidate cached
+    // acoustic windows) when the utterance actually contained >= 4.0 s of dead room air. Normal
+    // 0.5–1.5 s thinking pauses keep 100% of `stream_cache` (`cached_window_feats` +
+    // `stable_prefix_ids` + `prev_out_ids`) hot, eliminating 2x–3x cold re-encode stalls on key-up;
+    // even when extreme dead air is compressed, `prev_out_ids` is retained for zero-loss
+    // speculative verification.
+    let mut final_pcm = if utt.active_pcm.len() > SAMPLE_RATE * 6 {
         let compressed = compress_long_silences(&utt.active_pcm);
-        if compressed.len() + SAMPLE_RATE <= utt.active_pcm.len() && has_speech_energy(&compressed)
+        if compressed.len() + SAMPLE_RATE * 4 <= utt.active_pcm.len()
+            && has_speech_energy(&compressed)
         {
-            utt.stream_cache.reset();
+            utt.stream_cache.reset_audio_keep_draft();
             compressed
         } else {
             utt.active_pcm.clone()
@@ -1482,9 +2004,13 @@ fn finish_utterance<W: io::Write>(
                     )?;
                     return Ok(());
                 }
-                let rag_hits = utt.phonetic_memory.retrieve_for_draft(&draft, 6);
+                let mut rag_hits = utt.pack_rag.retrieve_for_draft(&draft, 4);
+                for hit in utt.phonetic_memory.retrieve_for_draft(&draft, 6) {
+                    if !rag_hits.contains(&hit) && rag_hits.len() < 8 {
+                        rag_hits.push(hit);
+                    }
+                }
                 let deliv_sys = build_deliver_system_prompt_with_rag(
-                    &utt.system_prompt,
                     &rag_hits,
                     if allow_replace { &utt.prev_commit } else { "" },
                 );
@@ -1499,45 +2025,12 @@ fn finish_utterance<W: io::Write>(
                 let (text, replace_prev, noop) =
                     match parse_deliver_output(&deliv_raw, allow_replace) {
                         DeliverAction::Append(body) => {
-                            if is_severe_append_truncation(&draft, body) {
+                            if allow_replace
+                                && has_appended_prev_leak(&utt.prev_commit, &draft, body)
+                            {
                                 noop_guarded = true;
-                                guard_reason = "append_truncation";
-                                let pg = clean_transcript_with_style(
-                                    &draft,
-                                    VoiceOutputStyle::LightClean,
-                                );
-                                post_guard_text.clone_from(&pg);
-                                (clean_deliver_residual_artifacts(&pg), false, false)
-                            } else {
-                                let fixed = repair_doubled_char_hallucination(&draft, body);
-                                if fixed != body {
-                                    guard_reason = "doubled_char_repair";
-                                }
-                                post_guard_text.clone_from(&fixed);
-                                (clean_deliver_residual_artifacts(&fixed), false, false)
-                            }
-                        }
-                        DeliverAction::Rewrite(body) => {
-                            if is_valid_rewrite_action(&utt.prev_commit, &draft, body) {
-                                let cleaned = if body.trim().is_empty() {
-                                    String::new()
-                                } else {
-                                    let fixed = repair_doubled_char_hallucination(&draft, body);
-                                    if fixed != body {
-                                        guard_reason = "doubled_char_repair";
-                                    }
-                                    post_guard_text.clone_from(&fixed);
-                                    clean_deliver_residual_artifacts(&fixed)
-                                };
-                                (cleaned, true, false)
-                            } else {
-                                noop_guarded = true;
-                                guard_reason = "false_rewrite_retry";
-                                let retry_sys = build_deliver_system_prompt_with_rag(
-                                    &utt.system_prompt,
-                                    &rag_hits,
-                                    "",
-                                );
+                                guard_reason = "append_prev_leak_retry";
+                                let retry_sys = build_deliver_system_prompt_with_rag(&rag_hits, "");
                                 let retry_raw = eng
                                     .deliver_text(&retry_sys, &draft, 384)
                                     .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
@@ -1554,7 +2047,85 @@ fn finish_utterance<W: io::Write>(
                                     ),
                                 };
                                 post_guard_text.clone_from(&fallback);
-                                (clean_deliver_residual_artifacts(&fallback), false, false)
+                                (
+                                    utt.pack_rag.apply_exact_phonetic_repairs(
+                                        &clean_deliver_residual_artifacts(&fallback),
+                                    ),
+                                    false,
+                                    false,
+                                )
+                            } else if is_severe_append_truncation(&draft, body) {
+                                noop_guarded = true;
+                                guard_reason = "append_truncation";
+                                let pg = clean_transcript_with_style(
+                                    &draft,
+                                    VoiceOutputStyle::LightClean,
+                                );
+                                post_guard_text.clone_from(&pg);
+                                (
+                                    utt.pack_rag.apply_exact_phonetic_repairs(
+                                        &clean_deliver_residual_artifacts(&pg),
+                                    ),
+                                    false,
+                                    false,
+                                )
+                            } else {
+                                let fixed = repair_doubled_char_hallucination(&draft, body);
+                                if fixed != body {
+                                    guard_reason = "doubled_char_repair";
+                                }
+                                post_guard_text.clone_from(&fixed);
+                                (
+                                    utt.pack_rag.apply_exact_phonetic_repairs(
+                                        &clean_deliver_residual_artifacts(&fixed),
+                                    ),
+                                    false,
+                                    false,
+                                )
+                            }
+                        }
+                        DeliverAction::Rewrite(body) => {
+                            if is_valid_rewrite_action(&utt.prev_commit, &draft, body) {
+                                let cleaned = if body.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    let fixed = repair_doubled_char_hallucination(&draft, body);
+                                    if fixed != body {
+                                        guard_reason = "doubled_char_repair";
+                                    }
+                                    post_guard_text.clone_from(&fixed);
+                                    utt.pack_rag.apply_exact_phonetic_repairs(
+                                        &clean_deliver_residual_artifacts(&fixed),
+                                    )
+                                };
+                                (cleaned, true, false)
+                            } else {
+                                noop_guarded = true;
+                                guard_reason = "false_rewrite_retry";
+                                let retry_sys = build_deliver_system_prompt_with_rag(&rag_hits, "");
+                                let retry_raw = eng
+                                    .deliver_text(&retry_sys, &draft, 384)
+                                    .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
+                                let fallback = match parse_deliver_output(&retry_raw, false) {
+                                    DeliverAction::Append(b) | DeliverAction::Rewrite(b)
+                                        if !is_severe_append_truncation(&draft, b)
+                                            && !b.trim().is_empty() =>
+                                    {
+                                        repair_doubled_char_hallucination(&draft, b)
+                                    }
+                                    _ => clean_transcript_with_style(
+                                        &draft,
+                                        VoiceOutputStyle::LightClean,
+                                    ),
+                                };
+                                post_guard_text.clone_from(&fallback);
+                                (
+                                    utt.pack_rag.apply_exact_phonetic_repairs(
+                                        &clean_deliver_residual_artifacts(&fallback),
+                                    ),
+                                    false,
+                                    false,
+                                )
                             }
                         }
                         DeliverAction::Noop if should_allow_noop(&draft) => {
@@ -1569,6 +2140,7 @@ fn finish_utterance<W: io::Write>(
                             (clean_deliver_residual_artifacts(&pg), false, false)
                         }
                     };
+                let text = collapse_impossible_double_punctuation(&text);
                 let scaffold_changed = !post_guard_text.is_empty() && post_guard_text != text;
                 let stage_trace = serde_json::json!({
                     "guard_reason": guard_reason,
@@ -1715,19 +2287,45 @@ mod tests {
             DeliverAction::Append("基座字体。")
         );
         assert_eq!(parse_deliver_output("[NOOP]", true), DeliverAction::Noop);
-        // Unrelated pure-CJK line-1 terms (`基座`, `瘦金体`) are NOT injected into Pass 2 unless
-        // phonetically matched via `rag_terms`, while ASCII tech terms (`Fn`) remain available.
+        // Live flight-recorder #74: BPE-truncated `[APP]` before `app的话...` must never leak.
         assert_eq!(
-            build_deliver_system_prompt_with_rag("基座, Fn\n上一句上下文", &[], "机作字体。"),
+            parse_deliver_output("[APP]app的话有一个问题就是", true),
+            DeliverAction::Append("app的话有一个问题就是")
+        );
+        assert_eq!(
+            parse_deliver_output("[REW]改成这个版本。", true),
+            DeliverAction::Rewrite("改成这个版本。")
+        );
+        assert_eq!(
+            parse_deliver_output("[REW]改成这个版本。", false),
+            DeliverAction::Append("改成这个版本。")
+        );
+        assert_eq!(parse_deliver_output("[NOOP", true), DeliverAction::Noop);
+        // Ordinary bracketed text unrelated to protocol prefixes must remain untouched.
+        assert_eq!(
+            parse_deliver_output("[TODO]后面再优化。", true),
+            DeliverAction::Append("[TODO]后面再优化。")
+        );
+        // Pass 2 `terms:` comes strictly from unified `PhoneticMemoryIndex` RAG hits — zero
+        // unfiltered bypasses for either CJK or ASCII terms.
+        assert_eq!(
+            build_deliver_system_prompt_with_rag(&["Fn".to_string()], "机作字体。"),
             "mode: deliver\nterms: Fn\nprev: 机作字体。"
         );
         assert_eq!(
             build_deliver_system_prompt_with_rag(
-                "基座, Fn",
-                &["瘦金体".to_string(), "上下文".to_string()],
+                &[
+                    "瘦金体".to_string(),
+                    "上下文".to_string(),
+                    "Gemini".to_string()
+                ],
                 ""
             ),
-            "mode: deliver\nterms: 瘦金体, 上下文, Fn"
+            "mode: deliver\nterms: 瘦金体, 上下文, Gemini"
+        );
+        assert_eq!(
+            build_deliver_system_prompt_with_rag(&[], "机作字体。"),
+            "mode: deliver\nprev: 机作字体。"
         );
     }
 
@@ -1743,6 +2341,12 @@ mod tests {
             "能讲一下现在过去几个小时里面输入法的整体改进吗？"
         ));
         assert!(!should_allow_noop("我觉得这个方案整体非常合理。"));
+        // Flight-recorder #135: Pass 2 stutter deduplication (`A，A，A -> A`) keeps 100% of unique
+        // substantive content and must NEVER be falsely rejected as append truncation!
+        assert!(!is_severe_append_truncation(
+            "而写一个 postmodern，postmodern，postmodern。",
+            "而写一个 postmodern。"
+        ));
 
         // Residual hesitation clusters and obvious weak-pause conjunction periods are cleaned.
         assert_eq!(
@@ -1817,6 +2421,34 @@ mod tests {
             "先把这个Walk Tree合到Maing下面，然后开一个新的Walk Tree，Work，工作的那个Work。",
             "先把这个worktree合到main下面，然后开一个新的worktree。"
         ));
+        // Live flight-recorder #73: Wave 10 natively elided the entire standalone Mode-K gloss
+        // sentence `骨架的，呃，那两个字是骨头的骨和架构的架。`; Rule 1 & Rule 4 must NOT revert
+        // it!
+        assert!(!is_severe_append_truncation(
+            "但是如果你看这个骨架的话，它已经没有那种神韵了。骨架的，呃，\
+             那两个字是骨头的骨和架构的架。",
+            "但是如果你看这个骨架的话，它已经没有那种神韵了。"
+        ));
+
+        // Live flight-recorder #77: spoken hyphen crate name + asymmetric mid-phrase `,呃<CJK>`.
+        assert_eq!(
+            clean_deliver_residual_artifacts("大家可以看一下Decision杠R S是不是，呃需要更新。"),
+            "大家可以看一下decision-rs是不是需要更新。"
+        );
+        assert_eq!(
+            clean_deliver_residual_artifacts(
+                "把index横杠tts杠R S和colab杠ctl都跑一遍，Qwen3杠ASR也要测。"
+            ),
+            "把index-tts-rs和colab-ctl都跑一遍，Qwen3-ASR也要测。"
+        );
+        // Natural Chinese with `杠` or standalone `，嗯。` or clause-starter `，呃然后` must stay
+        // safe.
+        assert_eq!(
+            clean_deliver_residual_artifacts(
+                "别抬杠了，这个API杠杆率很高，嗯。行吧，呃然后我们继续。"
+            ),
+            "别抬杠了，这个API杠杆率很高，嗯。行吧，然后我们继续。"
+        );
 
         // 2. Anti-false-`[REWRITE]` guard rejects #9 (`body == prev`) & #6 (comment about `prev`),
         //    while allowing genuine homophone/slot rewrites (`F1 -> Fn`).
@@ -1843,6 +2475,41 @@ mod tests {
             "瘦金体。似乎。全跑。越好。"
         ));
 
+        // 2b. `[APPEND]` `prev_commit`-leak boundary guard (#139, #143, #144): Pass 2 chose
+        // `[APPEND]` yet echoed `prev_commit` verbatim or mis-tagged a rewrite as `[APPEND]`.
+        assert!(has_appended_prev_leak(
+            "另外，出字体的话，之前已经讲过了要出一万两千字的那个版本。\
+             我觉得至少要先做到这个九千多字的可能还不够。",
+            "要出氢键体先出受精体然后掩开。",
+            "要出瘦金体先出瘦金体然后掩开。之前已经讲过了要出一万两千字的那个版本。\
+             我觉得至少要先做到这个九千多字的可能还不够。"
+        ));
+        assert!(has_appended_prev_leak(
+            "现在GPU都有哪些工作在做。\
+             另外这个瘦金圆凯兰亭行凯东坡正文颜真卿楷汉隶碑刻这些都给我一个链接我好安装。",
+            "楷体字。",
+            "现在GPU都有哪些工作在做。\
+             另外这个瘦金圆凯兰亭行凯东坡正文颜真卿楷体字碑刻这些都给我一个链接我好安装。"
+        ));
+        // Short-utterance `prev` leak (Invariant 2).
+        assert!(has_appended_prev_leak(
+            "明天上午九点。",
+            "十点。",
+            "明天上午十点。"
+        ));
+        // Legitimate user repetition of `prev_commit` in `draft` is grounded and MUST pass.
+        assert!(!has_appended_prev_leak(
+            "今天下午三点开会讨论架构设计，不要迟到。",
+            "今天下午三点开会讨论架构设计，记得带方案。",
+            "今天下午三点开会讨论架构设计，记得带方案。"
+        ));
+        // Short shared proper noun from `prev_commit` repaired in `draft` MUST pass.
+        assert!(!has_appended_prev_leak(
+            "我们来测试Antigravity语音输入法的效果。",
+            "刚才那个anti gravity识别对了。",
+            "刚才那个Antigravity识别对了。"
+        ));
+
         // 3. Doubled-character 4-bit hallucination guard (#4: `大相径径` -> `大相径庭`).
         assert_eq!(
             repair_doubled_char_hallucination(
@@ -1861,10 +2528,26 @@ mod tests {
             clean_deliver_residual_artifacts("把Wave九从A一百迁移到G四，再去Lasso三里看看Qwen三。"),
             "把Wave 9从A100迁移到G4，再去Lasso 3里看看Qwen3。"
         );
+        // Live flight-recorder #89: case-insensitive + optional space (`wave十二` -> `Wave 12`)
+        // while staying boundary-safe (`microwave一` untouched).
+        assert_eq!(
+            clean_deliver_residual_artifacts("现在看看wave十二和qwen 三，不要碰microwave一下。"),
+            "现在看看Wave 12和Qwen3，不要碰microwave一下。"
+        );
         // Never touch Chinese numerals without an ASCII code prefix or `A一个` classifiers.
         assert_eq!(
             clean_deliver_residual_artifacts("一百个人排第四名，A一个一个排查，一秒抓出真凶。"),
             "一百个人排第四名，A一个一个排查，一秒抓出真凶。"
+        );
+
+        // Live flight-recorder #96: impossible adjacent CJK punctuation pairs (`，？` -> `？`,
+        // `，。` -> `。`, `？。` -> `？`) must collapse cleanly while preserving `……`, `——`,
+        // `？！`.
+        assert_eq!(
+            clean_deliver_residual_artifacts(
+                "问君能有几多愁，？恰似一江春水向东流，。你说真的？！对……——好的。"
+            ),
+            "问君能有几多愁？恰似一江春水向东流。你说真的？！对……——好的。"
         );
 
         // 5. Rolling chunk mid-phrase stitch period hygiene (#32, #20, #4).
@@ -1889,12 +2572,14 @@ mod tests {
             "这是一个完整的句子。"
         );
 
-        // `split_bias_and_memory` isolates lifetime `memory:` and `debug_dir:` from Pass 1 prompt.
-        let (pass1, mem, dbg_dir) = split_bias_and_memory(
+        // `split_bias_and_memory` isolates lifetime `memory:`, `debug_dir:` and `pack_dicts:` from
+        // Pass 1 prompt.
+        let (pass1, mem, dbg_dir, pack_rag) = split_bias_and_memory(
             "基座, Fn\nmemory: 瘦金体, 上下文, 异体字\ndebug_dir: /tmp/chime-debug",
         );
         assert_eq!(pass1, "基座, Fn");
         assert_eq!(dbg_dir.as_deref(), Some(Path::new("/tmp/chime-debug")));
+        assert!(pack_rag.is_empty());
         let hits = mem.retrieve_for_draft("北宋徽宗皇帝的受精体离现在的圣下门很远。", 6);
         assert!(hits.contains(&"瘦金体".to_string()), "hits={hits:?}");
         assert!(hits.contains(&"上下文".to_string()), "hits={hits:?}");

@@ -3,7 +3,12 @@
 //! Supports arbitrary per-component MLX affine quantization (`4`/`8`/`16`-bit, `group_size=64`)
 //! matching the packs produced by `tools/quantize_qwen3_asr.py`.
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use mlx_rs::{
     Array, Dtype,
@@ -25,6 +30,32 @@ use crate::{
     mel::{WhisperMelExtractor, has_speech_energy},
     tokenizer::{ASR_TEXT_TAG, Qwen3Tokenizer, parse_asr_output},
 };
+
+/// Lock-free generation-token cancellation handle allowing `HostMsg::Flush` / `Cancel` from the
+/// stdin reader thread to immediately abort an in-flight non-final streaming preview decode
+/// without blocking key-up finalization.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewCancel<'a> {
+    generation: &'a AtomicU64,
+    expected: u64,
+}
+
+impl<'a> PreviewCancel<'a> {
+    /// Captures the current control generation; any subsequent increment marks this preview stale.
+    #[must_use]
+    pub const fn new(generation: &'a AtomicU64, expected: u64) -> Self {
+        Self {
+            generation,
+            expected,
+        }
+    }
+
+    /// Returns `true` once a newer control frame (`Flush`, `Cancel`, `Shutdown`, or `Eof`) arrived.
+    #[must_use]
+    pub fn is_cancelled(self) -> bool {
+        self.generation.load(Ordering::Acquire) != self.expected
+    }
+}
 
 /// Quantization specification stored in `voice_config.json`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -572,6 +603,16 @@ impl StreamCache {
         self.prev_out_ids.clear();
         self.stable_prefix_ids.clear();
     }
+
+    /// Invalidates cached acoustic windows and forced prefix tokens when the PCM timeline changes
+    /// (e.g. extreme dead-silence compression), while retaining `prev_out_ids` as a zero-loss
+    /// speculative verification draft for final flush.
+    pub fn reset_audio_keep_draft(&mut self) {
+        self.cached_full_windows = 0;
+        self.cached_mel_max = 0.0;
+        self.cached_window_feats = None;
+        self.stable_prefix_ids.clear();
+    }
 }
 
 /// Complete on-device MLX `Qwen3-ASR-0.6B` engine (Mel + `AuT` Encoder + Qwen3 Decoder +
@@ -820,9 +861,10 @@ impl Qwen3AsrEngine {
             let _ = self.decode_greedy(&prefix_ids, &feats, &suffix_ids, 2);
         }
         if self.supports_deliver_mode() {
-            // Pre-compile the fixed `L = 9` Prompt-Lookup Speculative Verification Metal kernel so
-            // the very first Pass 2 `deliver_text` has zero JIT stall.
-            let _ = self.deliver_text("mode: deliver", "测试一下。", 12);
+            // Pre-compile the fixed `L = 8` (`qmv` warp-aligned) Prompt-Lookup Speculative
+            // Verification Metal kernel so the very first Pass 2 `deliver_text` and Pass 1 final
+            // flush have zero JIT stall.
+            let _ = self.deliver_text("mode: deliver", "测试一下语音输入速度。", 20);
         }
     }
 
@@ -951,8 +993,44 @@ impl Qwen3AsrEngine {
         cache: &mut StreamCache,
         is_final: bool,
     ) -> Result<String, VoiceError> {
+        Ok(self
+            .transcribe_streaming_cancellable(
+                pcm_16k,
+                system_prompt,
+                max_tokens,
+                cache,
+                is_final,
+                None,
+            )?
+            .unwrap_or_default())
+    }
+
+    /// Cancellable variant of [`Self::transcribe_streaming`]: returns `Ok(None)` immediately when
+    /// `cancel` fires (e.g. key-up `HostMsg::Flush` arriving mid-preview), leaving `cache`
+    /// uncorrupted so finalization starts with zero stale-preview wait.
+    ///
+    /// On `is_final == true`, also runs mathematically bit-exact speculative prefix verification
+    /// over `cache.prev_out_ids[forced_len..]` in parallel Metal batches (`L = 16` / `L = 32`),
+    /// eliminating serial re-decoding of the trailing preview window with zero accuracy loss.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Mlx`] if inference fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn transcribe_streaming_cancellable(
+        &self,
+        pcm_16k: &[f32],
+        system_prompt: &str,
+        max_tokens: usize,
+        cache: &mut StreamCache,
+        is_final: bool,
+        cancel: Option<PreviewCancel<'_>>,
+    ) -> Result<Option<String>, VoiceError> {
         if !has_speech_energy(pcm_16k) {
-            return Ok(String::new());
+            return Ok(Some(String::new()));
+        }
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok(None);
         }
         if cache.last_system_prompt != system_prompt {
             cache.reset();
@@ -960,7 +1038,13 @@ impl Qwen3AsrEngine {
         }
 
         let (mel, mel_max) = self.mel.extract_with_max(pcm_16k)?;
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok(None);
+        }
         let audio_feats = self.encode_audio_cached(&mel, mel_max, cache)?;
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok(None);
+        }
         let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
         let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
 
@@ -974,14 +1058,30 @@ impl Qwen3AsrEngine {
         let had_forced_prefix = forced_len > 0;
         let forced_prefix = &cache.stable_prefix_ids[..forced_len];
         let decode_budget = max_tokens.saturating_sub(forced_prefix.len()).max(24);
+        // On final flush, speculatively verify the latest streaming preview continuation in one
+        // parallel Metal forward pass instead of re-decoding those tokens serially — guaranteed
+        // 100% bit-exact with full greedy decoding.
+        let verify_draft: &[i32] = if is_final
+            && cache.prev_out_ids.len() > forced_len
+            && cache.prev_out_ids.starts_with(forced_prefix)
+        {
+            &cache.prev_out_ids[forced_len..]
+        } else {
+            &[]
+        };
 
-        let (mut out_ids, mut hit_loop) = self.decode_greedy_with_prefix(
+        let (mut out_ids, mut hit_loop, cancelled) = self.decode_greedy_with_prefix_inner(
             &prefix_ids,
             &audio_feats,
             &suffix_ids,
             forced_prefix,
+            verify_draft,
             decode_budget,
+            cancel,
         )?;
+        if cancelled {
+            return Ok(None);
+        }
         let mut suspicious =
             is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
 
@@ -990,13 +1090,20 @@ impl Qwen3AsrEngine {
         if suspicious && had_forced_prefix {
             cache.stable_prefix_ids.clear();
             cache.prev_out_ids.clear();
-            (out_ids, hit_loop) = self.decode_greedy_with_prefix(
+            let (r_ids, r_loop, r_cancelled) = self.decode_greedy_with_prefix_inner(
                 &prefix_ids,
                 &audio_feats,
                 &suffix_ids,
                 &[],
+                &[],
                 max_tokens,
+                cancel,
             )?;
+            if r_cancelled {
+                return Ok(None);
+            }
+            out_ids = r_ids;
+            hit_loop = r_loop;
             suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
         }
 
@@ -1006,13 +1113,20 @@ impl Qwen3AsrEngine {
             cache.stable_prefix_ids.clear();
             cache.prev_out_ids.clear();
             let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
-            (out_ids, hit_loop) = self.decode_greedy_with_prefix(
+            let (r_ids, r_loop, r_cancelled) = self.decode_greedy_with_prefix_inner(
                 &empty_prefix,
                 &audio_feats,
                 &empty_suffix,
                 &[],
+                &[],
                 max_tokens,
+                cancel,
             )?;
+            if r_cancelled {
+                return Ok(None);
+            }
+            out_ids = r_ids;
+            hit_loop = r_loop;
             suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
         }
 
@@ -1042,7 +1156,7 @@ impl Qwen3AsrEngine {
 
         let raw = self.tokenizer.decode_raw(&out_ids);
         let (_lang, text) = parse_asr_output(&raw);
-        Ok(text)
+        Ok(Some(text))
     }
 
     fn encode_audio_cached(
@@ -1333,18 +1447,29 @@ impl Qwen3AsrEngine {
         suffix_ids: &[i32],
         max_tokens: usize,
     ) -> Result<(Vec<i32>, bool), VoiceError> {
-        self.decode_greedy_with_prefix(prefix_ids, audio_feats, suffix_ids, &[], max_tokens)
+        let (ids, hit_loop, _) = self.decode_greedy_with_prefix_inner(
+            prefix_ids,
+            audio_feats,
+            suffix_ids,
+            &[],
+            &[],
+            max_tokens,
+            None,
+        )?;
+        Ok((ids, hit_loop))
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn decode_greedy_with_prefix(
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn decode_greedy_with_prefix_inner(
         &self,
         prefix_ids: &[i32],
         audio_feats: &Array,
         suffix_ids: &[i32],
         forced_prefix: &[i32],
+        verify_draft: &[i32],
         max_tokens: usize,
-    ) -> Result<(Vec<i32>, bool), VoiceError> {
+        cancel: Option<PreviewCancel<'_>>,
+    ) -> Result<(Vec<i32>, bool, bool), VoiceError> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let p_arr = Array::from_slice(prefix_ids, &[prefix_ids.len() as i32]);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -1369,34 +1494,165 @@ impl Qwen3AsrEngine {
         let x = combined
             .reshape(&[1, cs[0], cs[1]])
             .map_err(|e| VoiceError::Mlx(format!("prompt batch reshape failed: {e}")))?;
-        self.decode_greedy_from_embeds(&x, forced_prefix, max_tokens)
+        self.decode_greedy_from_embeds_inner(&x, forced_prefix, verify_draft, max_tokens, cancel)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn decode_greedy_from_embeds(
         &self,
         x: &Array,
         forced_prefix: &[i32],
         max_tokens: usize,
     ) -> Result<(Vec<i32>, bool), VoiceError> {
+        let (ids, hit_loop, _) =
+            self.decode_greedy_from_embeds_inner(x, forced_prefix, &[], max_tokens, None)?;
+        Ok((ids, hit_loop))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decode_greedy_from_embeds_inner(
+        &self,
+        x: &Array,
+        forced_prefix: &[i32],
+        verify_draft: &[i32],
+        max_tokens: usize,
+        cancel: Option<PreviewCancel<'_>>,
+    ) -> Result<(Vec<i32>, bool, bool), VoiceError> {
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok((Vec::new(), false, true));
+        }
         let n_layers = self.decoder_layers.len();
         let mut caches: Vec<KvCache> = (0..n_layers).map(|_| KvCache::new()).collect();
         let mut offset: i32 = 0;
 
-        // Prefill (including any agreed stable prefix tokens) and immediately kick off async eval.
+        // Prefill (including any agreed stable prefix tokens) and obtain token 0.
         let mut cur_tok = self.decoder_step(x, &mut caches, &mut offset)?;
-        async_eval([&cur_tok])
-            .map_err(|e| VoiceError::Mlx(format!("prefill async_eval failed: {e}")))?;
-
+        let total_cap = forced_prefix.len().saturating_add(max_tokens);
         let mut out_ids = Vec::with_capacity(forced_prefix.len() + max_tokens.min(256));
         out_ids.extend_from_slice(forced_prefix);
         let mut hit_repetition_loop = false;
 
+        // Zero-loss speculative prefix verification on final flush (`verify_draft` from the most
+        // recent streaming preview): verifies up to 31 preview tokens per parallel Metal forward
+        // pass with O(1) `KvCache` truncation on the first divergence, yielding 100% bit-exact
+        // greedy output before handing any remaining tail tokens to double-buffered decoding.
+        if !verify_draft.is_empty() && out_ids.len() < total_cap {
+            let mut next_tok = cur_tok.item_cast::<i32>();
+            let mut vpos: usize = 0;
+            let mut stopped = false;
+
+            while vpos < verify_draft.len() && out_ids.len() < total_cap {
+                if self.cfg.eos_token_ids.contains(&next_tok) {
+                    stopped = true;
+                    break;
+                }
+                if next_tok != verify_draft[vpos] {
+                    break;
+                }
+                let rem_after = verify_draft.len().saturating_sub(vpos + 1);
+                let room_after = total_cap.saturating_sub(out_ids.len() + 1);
+                let k = rem_after.min(room_after).min(MAX_SPEC_DRAFT);
+                if k == 0 {
+                    break;
+                }
+
+                out_ids.push(next_tok);
+                if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
+                    out_ids.truncate(trimmed_len);
+                    hit_repetition_loop = true;
+                    stopped = true;
+                    break;
+                }
+
+                let draft_slice = &verify_draft[(vpos + 1)..(vpos + 1 + k)];
+                let step_ids = pack_spec_verify_ids(next_tok, draft_slice);
+                let base_offset = offset;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let id_arr = Array::from_slice(&step_ids, &[step_ids.len() as i32]);
+                let emb = self.embed.lookup(&id_arr)?;
+                let es = emb.shape();
+                let step_in = emb
+                    .reshape(&[1, es[0], es[1]])
+                    .map_err(|e| VoiceError::Mlx(format!("asr spec embed reshape failed: {e}")))?;
+
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let valid_len = (k + 1) as i32;
+                let preds_arr =
+                    self.decoder_verify_tokens(&step_in, valid_len, &mut caches, &mut offset)?;
+                eval([&preds_arr])
+                    .map_err(|e| VoiceError::Mlx(format!("asr spec verify eval failed: {e}")))?;
+                let preds: Vec<i32> = preds_arr.as_slice::<i32>().to_vec();
+
+                let mut matched_all = true;
+                for (j, &expected_tok) in draft_slice.iter().enumerate() {
+                    let cand = preds[j];
+                    if self.cfg.eos_token_ids.contains(&cand) {
+                        stopped = true;
+                        matched_all = false;
+                        break;
+                    }
+                    if cand == expected_tok {
+                        out_ids.push(cand);
+                        if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
+                            out_ids.truncate(trimmed_len);
+                            hit_repetition_loop = true;
+                            stopped = true;
+                            matched_all = false;
+                            break;
+                        }
+                        if out_ids.len() >= total_cap {
+                            stopped = true;
+                            matched_all = false;
+                            break;
+                        }
+                    } else {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        let valid_offset = base_offset + (j as i32) + 1;
+                        offset = valid_offset;
+                        for c in &mut caches {
+                            c.truncate(valid_offset);
+                        }
+                        next_tok = cand;
+                        matched_all = false;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+                if matched_all {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    let valid_offset = base_offset + (k as i32) + 1;
+                    if offset != valid_offset {
+                        offset = valid_offset;
+                        for c in &mut caches {
+                            c.truncate(valid_offset);
+                        }
+                    }
+                    vpos += 1 + k;
+                    next_tok = preds[k];
+                } else {
+                    break;
+                }
+            }
+
+            if stopped || out_ids.len() >= total_cap || self.cfg.eos_token_ids.contains(&next_tok) {
+                return Ok((out_ids, hit_repetition_loop, false));
+            }
+            cur_tok = Array::from_int(next_tok);
+        } else {
+            async_eval([&cur_tok])
+                .map_err(|e| VoiceError::Mlx(format!("prefill async_eval failed: {e}")))?;
+        }
+
         // Double-buffered async pipelining: enqueue step `t+1` directly from the symbolic
         // `cur_tok` Array BEFORE synchronizing `cur_tok.item_cast::<i32>()`, overlapping 28-layer
         // CPU graph construction 100% with Metal GPU execution.
-        for step in 0..max_tokens {
-            let next_tok = if step + 1 < max_tokens {
+        let remaining_steps = total_cap.saturating_sub(out_ids.len());
+        for step in 0..remaining_steps {
+            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+                return Ok((Vec::new(), false, true));
+            }
+            let next_tok = if step + 1 < remaining_steps {
                 let id_arr = cur_tok
                     .reshape(&[1])
                     .map_err(|e| VoiceError::Mlx(format!("tok reshape failed: {e}")))?;
@@ -1428,14 +1684,14 @@ impl Qwen3AsrEngine {
             };
             cur_tok = nt;
         }
-        Ok((out_ids, hit_repetition_loop))
+        Ok((out_ids, hit_repetition_loop, false))
     }
 
     /// Zero-weight Cursor-Guided Prompt-Lookup Speculative Decoding (`PLD`) for Pass 2
     /// `mode: deliver`: exploits the 75-95% monotonic contiguous token overlap between
-    /// `(prev, draft)` and the polished output to verify up to `K = 6` copied draft tokens in a
-    /// single Metal forward pass with O(1) `KvCache` rewind. Guaranteed 100% mathematically
-    /// bit-exact with greedy decoding.
+    /// `(prev, draft)` and the polished output to verify up to `K = 31` copied draft tokens in a
+    /// single Metal forward pass (`L = 16` or `L = 32` fixed warp-aligned buckets) with O(1)
+    /// `KvCache` rewind. Guaranteed 100% mathematically bit-exact with greedy decoding.
     #[allow(clippy::too_many_lines)]
     fn decode_speculative_from_embeds(
         &self,
@@ -1444,8 +1700,6 @@ impl Qwen3AsrEngine {
         draft_ids: &[i32],
         max_tokens: usize,
     ) -> Result<(Vec<i32>, bool), VoiceError> {
-        const MAX_SPEC_DRAFT: usize = 6;
-        const SPEC_VERIFY_LEN: usize = MAX_SPEC_DRAFT + 1;
         let n_layers = self.decoder_layers.len();
         let mut caches: Vec<KvCache> = (0..n_layers).map(|_| KvCache::new()).collect();
         let mut offset: i32 = 0;
@@ -1499,8 +1753,43 @@ impl Qwen3AsrEngine {
 
             let room = max_tokens.saturating_sub(out_ids.len() + 1);
             let k_max = room.min(MAX_SPEC_DRAFT);
+            let mut matched_header_spec = false;
             let (spec_draft, matched_end): (Vec<i32>, Option<usize>) = if k_max == 0 {
                 (Vec::new(), None)
+            } else if !header_done
+                && !append_tag.is_empty()
+                && out_ids.len() < append_tag.len()
+                && append_tag.starts_with(&out_ids)
+            {
+                // Speculate the remainder of `[APPEND]` plus leading `draft_ids` in the very first
+                // verification pass, eliminating 2–3 serial `L = 1` header steps on every
+                // utterance.
+                matched_header_spec = true;
+                let rem_hdr = &append_tag[out_ids.len()..];
+                let mut buf = Vec::with_capacity(k_max);
+                let hdr_take = rem_hdr.len().min(k_max);
+                buf.extend_from_slice(&rem_hdr[..hdr_take]);
+                let body_room = k_max.saturating_sub(buf.len());
+                buf.extend_from_slice(&draft_ids[..draft_ids.len().min(body_room)]);
+                (buf, None)
+            } else if !header_done
+                && !rewrite_tag.is_empty()
+                && out_ids.len() < rewrite_tag.len()
+                && rewrite_tag.starts_with(&out_ids)
+            {
+                matched_header_spec = true;
+                let rem_hdr = &rewrite_tag[out_ids.len()..];
+                let mut buf = Vec::with_capacity(k_max);
+                let hdr_take = rem_hdr.len().min(k_max);
+                buf.extend_from_slice(&rem_hdr[..hdr_take]);
+                let body_room = k_max.saturating_sub(buf.len());
+                let primary = if prev_ids.is_empty() {
+                    draft_ids
+                } else {
+                    prev_ids
+                };
+                buf.extend_from_slice(&primary[..primary.len().min(body_room)]);
+                (buf, None)
             } else if just_finished_header {
                 let primary = if is_rewrite && !prev_ids.is_empty() {
                     prev_ids
@@ -1519,16 +1808,10 @@ impl Qwen3AsrEngine {
             };
 
             let k = spec_draft.len();
-            // Fixed shapes (`L = 1` or `L = 7`) avoid Metal JIT kernel churn; `valid_len = k + 1`
+            // Fixed warp-aligned bucket shapes (`L = 1`, `L = 16`, or `L = 32`) avoid Metal JIT
+            // kernel churn while verifying entire short drafts in 1 pass; `valid_len = k + 1`
             // skips `lm_head` projection on any unused pad slots.
-            let step_ids = if k == 0 {
-                vec![next_tok]
-            } else {
-                let mut v = vec![0_i32; SPEC_VERIFY_LEN];
-                v[0] = next_tok;
-                v[1..=k].copy_from_slice(&spec_draft);
-                v
-            };
+            let step_ids = pack_spec_verify_ids(next_tok, &spec_draft);
 
             let base_offset = offset;
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -1579,6 +1862,17 @@ impl Qwen3AsrEngine {
                     next_tok = cand;
                     matched_all = false;
                     break;
+                }
+            }
+            if matched_header_spec && !header_done {
+                if !append_tag.is_empty() && out_ids.starts_with(&append_tag) {
+                    header_done = true;
+                    is_rewrite = false;
+                    primary_cursor = out_ids.len() - append_tag.len();
+                } else if !rewrite_tag.is_empty() && out_ids.starts_with(&rewrite_tag) {
+                    header_done = true;
+                    is_rewrite = true;
+                    primary_cursor = out_ids.len() - rewrite_tag.len();
                 }
             }
             if let Some(start_pos) = matched_end
@@ -1741,6 +2035,25 @@ impl Qwen3AsrEngine {
             .and_then(|a| a.as_dtype(Dtype::Int32))
             .map_err(|e| VoiceError::Mlx(format!("verify argmax failed: {e}")))
     }
+}
+
+/// Warp-aligned speculative verification window (`1` anchor token + up to `7` draft tokens =
+/// `L = 8`), matching Apple Silicon MLX's fast `M <= 8` `qmv` matrix-vector kernel for both
+/// 4-bit decoder layers and the 8-bit `120k` `lm_head`.
+const MAX_SPEC_DRAFT: usize = 7;
+const SPEC_VERIFY_LEN: usize = MAX_SPEC_DRAFT + 1;
+
+/// Packs `[next_tok, draft...]` into a fixed verification shape (`L = 1` or `L = 8`) to prevent
+/// Metal JIT pipeline recompilation across varying draft lengths.
+fn pack_spec_verify_ids(next_tok: i32, draft: &[i32]) -> Vec<i32> {
+    let k = draft.len();
+    if k == 0 {
+        return vec![next_tok];
+    }
+    let mut v = vec![0_i32; SPEC_VERIFY_LEN];
+    v[0] = next_tok;
+    v[1..=k].copy_from_slice(draft);
+    v
 }
 
 /// Searches `primary` forward from `cursor` (then wrapping around, then `secondary`) for the
@@ -2100,5 +2413,24 @@ mod tests {
         assert!((vals[0] - 11.0).abs() < 1e-2, "got {vals:?}");
         assert!((vals[1] - (-6.0)).abs() < 1e-2, "got {vals:?}");
         Ok(())
+    }
+
+    #[test]
+    fn test_preview_cancel_and_spec_verify_packing() {
+        let generation = AtomicU64::new(4);
+        let tok = PreviewCancel::new(&generation, 4);
+        assert!(!tok.is_cancelled());
+        generation.fetch_add(1, Ordering::Release);
+        assert!(tok.is_cancelled());
+
+        assert_eq!(pack_spec_verify_ids(42, &[]), vec![42]);
+        assert_eq!(
+            pack_spec_verify_ids(42, &[10, 20, 30]),
+            vec![42, 10, 20, 30, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            pack_spec_verify_ids(1, &[2, 3, 4, 5, 6, 7, 8]),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
 }

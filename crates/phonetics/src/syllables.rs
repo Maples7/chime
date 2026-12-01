@@ -86,6 +86,60 @@ pub fn canonical_syllable(id: SyllableId) -> &'static str {
         .unwrap_or("")
 }
 
+/// Returns `true` if `s` is a valid Mandarin Pinyin consonant initial (`b..w`, `zh`, `ch`, `sh`).
+#[must_use]
+pub fn is_pinyin_initial(s: &str) -> bool {
+    matches!(
+        s,
+        "b" | "p"
+            | "m"
+            | "f"
+            | "d"
+            | "t"
+            | "n"
+            | "l"
+            | "g"
+            | "k"
+            | "h"
+            | "j"
+            | "q"
+            | "x"
+            | "z"
+            | "c"
+            | "s"
+            | "r"
+            | "y"
+            | "w"
+            | "zh"
+            | "ch"
+            | "sh"
+    )
+}
+
+/// Expands a Mandarin consonant initial (`k`, `b`, `z`, `zh`, `sh`, ...) into all canonical
+/// [`SyllableId`]s sharing that prefix (for `z`/`c`/`s`, also includes `zh`/`ch`/`sh` so mixed
+/// Jianpin+Quanpin like `zme` recovers both `怎么` and `这么`).
+#[must_use]
+pub fn syllables_for_initial(init: &str) -> Vec<SyllableId> {
+    if !is_pinyin_initial(init) {
+        return Vec::new();
+    }
+    let start = CANONICAL_SYLLABLES.partition_point(|&s| s < init);
+    let mut out = Vec::with_capacity(24);
+    for (offset, &syl) in CANONICAL_SYLLABLES[start..].iter().enumerate() {
+        if !syl.starts_with(init) {
+            break;
+        }
+        if matches!(syl, "m" | "n" | "ng") {
+            continue;
+        }
+        if let Ok(id) = u16::try_from(start + offset) {
+            out.push(SyllableId(id));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

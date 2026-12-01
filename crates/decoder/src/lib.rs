@@ -1022,17 +1022,29 @@ impl LatticeDecoder {
             promote_top_completion_into_bar(&mut full_candidates);
         }
 
-        // On OOV / fragmented multi-syllable queries (`yuguigou`, `yugui`) with no coherent
-        // whole-span word, cap the leading full-span guesses to 1 so Slots #2..#5 immediately
-        // offer real prefix words (`玉桂`) and leading single characters (`与 / 于 / 语 / 鱼 / 雨
-        // / 玉...`) for effortless step-by-step composition, rather than 25 Cartesian-product
-        // single-character concatenations! Even on coherent sentences, cap leading full-spans to 6
-        // so prefix words & single chars appear on Page 1 of the 5x5 grid instead of Page 8.
+        // Cap leading full-span candidates by query length so long sentences never fill the entire
+        // visible 1x5 candidate bar with repetitive 10-character sentences:
+        // - OOV / fragmented queries -> 1 full guess, then prefix words + single chars.
+        // - Long sentences (`>= 5` chars) -> 1 best full sentence (or 2 when a `Tab` Completion is
+        //   promoted to Slot #2), then Slots #2..#5 immediately offer word-by-word prefix
+        //   candidates (`今天下午`, `今天`, `今`...) for effortless step-by-step selection!
+        // - 4-char phrases -> top 2 full phrases, then prefix 2-char words in Slots #3..#5.
+        // - Short 2-3 char words -> up to 6 full homophones.
         let mut overflow_full: Vec<Candidate> = Vec::new();
+        let top_full_chars = full_candidates
+            .first()
+            .map_or(0, |c| c.text.chars().count());
         if !is_single_syllable_input {
             let has_user_coined = !user_store.lookup_custom_phrases(&lower_all).is_empty();
+            let has_slot2_completion = full_candidates
+                .get(1)
+                .is_some_and(|c| c.kind == MatchKind::Completion);
             let keep_full = if is_oov_fragmented && !has_user_coined {
                 1
+            } else if top_full_chars >= 5 {
+                if has_slot2_completion { 2 } else { 1 }
+            } else if top_full_chars == 4 {
+                2
             } else {
                 6
             };
@@ -1222,6 +1234,13 @@ impl LatticeDecoder {
                         });
                     }
                 }
+            }
+            // Mixed Jianpin + Quanpin 2-syllable phrase matching (`kyi` -> `可以`, `bshi` ->
+            // `不是`, `zme` -> `怎么`, `rguo` -> `如果`, `zhdao` -> `知道`, `xianz` -> `现在`,
+            // `nikyi` -> `你可以`, `zhegekyi` -> `这个可以`): only runs when `!full_is_canonical`
+            // (0 us overhead and 0% regression on canonical full-Pinyin sentences!).
+            if !full_is_canonical {
+                Self::populate_mixed_jianpin_edges(lower, start_from, lexicon, edges);
             }
         }
 
@@ -1608,6 +1627,147 @@ impl LatticeDecoder {
                     {
                         out.push((end, fid, t_cost - fpen, MatchKind::TypoCorrected));
                     }
+                }
+            }
+        }
+    }
+
+    /// Populates mixed Jianpin + Quanpin 2-syllable phrase edges (`initial + full_syllable` like
+    /// `kyi` -> `可以`, `bshi` -> `不是`, `zme` -> `怎么`, `rguo` -> `如果`, `zhdao` -> `知道`,
+    /// `nikyi` -> `你可以`, `zhegekyi` -> `这个可以`; and trailing `full_syllable + initial` like
+    /// `xianz` -> `现在`, `meiy` -> `没有`, `zhid` -> `知道`).
+    ///
+    /// Only invoked in Full Pinyin mode when the full input cannot already segment as canonical
+    /// exact Pinyin, keeping zero overhead and zero regression on canonical full-Pinyin queries.
+    fn upsert_mixed_jianpin_edges(
+        scratch: &mut Vec<chime_lexicon::WordEntry>,
+        end: usize,
+        penalty: f32,
+        slot: &mut Vec<LatticeEdge>,
+    ) {
+        scratch.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+        let mut pushed = 0usize;
+        for entry in scratch.drain(..) {
+            let new_score = entry.log_prob - penalty;
+            if let Some(existing) = slot
+                .iter_mut()
+                .find(|e| e.end == end && e.surface == entry.surface)
+            {
+                if new_score > existing.score {
+                    existing.score = new_score;
+                    existing.kind = MatchKind::Abbreviation;
+                }
+                continue;
+            }
+            slot.push(LatticeEdge {
+                end,
+                surface: entry.surface,
+                score: new_score,
+                kind: MatchKind::Abbreviation,
+                is_english: false,
+            });
+            pushed += 1;
+            if pushed >= 4 {
+                break;
+            }
+        }
+    }
+
+    fn populate_mixed_jianpin_edges(
+        lower: &str,
+        start_from: usize,
+        lexicon: &Lexicon,
+        edges: &mut [Vec<LatticeEdge>],
+    ) {
+        let bytes = lower.as_bytes();
+        let n = lower.len();
+        let mut scratch: Vec<chime_lexicon::WordEntry> = Vec::with_capacity(8);
+
+        for start in start_from..n {
+            if !bytes[start].is_ascii_lowercase() {
+                continue;
+            }
+            // Pattern A: `initial(1..=2) + full_syllable(2..=6)` (`kyi`, `bshi`, `zme`, `zhdao`).
+            for init_len in [1usize, 2usize] {
+                let mid = start + init_len;
+                if mid >= n || !chime_phonetics::is_pinyin_initial(&lower[start..mid]) {
+                    continue;
+                }
+                let syl_start = if bytes[mid] == b'\'' { mid + 1 } else { mid };
+                if syl_start >= n {
+                    continue;
+                }
+                let init_syls = chime_phonetics::syllables_for_initial(&lower[start..mid]);
+                for syl_len in 2..=(n - syl_start).min(6) {
+                    let end = syl_start + syl_len;
+                    let syl_str = &lower[syl_start..end];
+                    if !syl_str.bytes().all(|b| b.is_ascii_lowercase()) {
+                        break;
+                    }
+                    let Some(s2) = lookup_syllable(syl_str) else {
+                        continue;
+                    };
+                    let sub = &lower[start..end];
+                    if chime_phonetics::is_valid_syllable(sub)
+                        || chime_phonetics::can_segment_exact(sub)
+                        || lexicon
+                            .lookup_english(sub)
+                            .is_some_and(|e| e.log_prob > -5.5)
+                    {
+                        continue;
+                    }
+                    scratch.clear();
+                    for &s1 in &init_syls {
+                        scratch.extend(
+                            lexicon
+                                .lookup_exact(&[s1, s2])
+                                .into_iter()
+                                .take(2)
+                                .filter(|e| e.surface.chars().count() == 2),
+                        );
+                    }
+                    Self::upsert_mixed_jianpin_edges(&mut scratch, end, 0.65, &mut edges[start]);
+                }
+            }
+
+            // Pattern B: trailing `full_syllable(2..=6) + initial(1..=2)` (`xianz`, `meiy`,
+            // `zhid`).
+            for syl_len in 2..=(n - start).min(6) {
+                let mid = start + syl_len;
+                let syl_str = &lower[start..mid];
+                if !syl_str.bytes().all(|b| b.is_ascii_lowercase()) {
+                    break;
+                }
+                let Some(s1) = lookup_syllable(syl_str) else {
+                    continue;
+                };
+                for init_len in [1usize, 2usize] {
+                    let end = mid + init_len;
+                    if end > n || (end < n && bytes[end] != b'\'') {
+                        continue;
+                    }
+                    let init = &lower[mid..end];
+                    let sub = &lower[start..end];
+                    if !chime_phonetics::is_pinyin_initial(init)
+                        || chime_phonetics::is_valid_syllable(sub)
+                        || chime_phonetics::can_segment_exact(sub)
+                        || lexicon
+                            .lookup_english(sub)
+                            .is_some_and(|e| e.log_prob > -5.5)
+                    {
+                        continue;
+                    }
+                    scratch.clear();
+                    for s2 in chime_phonetics::syllables_for_initial(init) {
+                        scratch.extend(
+                            lexicon
+                                .lookup_exact(&[s1, s2])
+                                .into_iter()
+                                .take(2)
+                                .filter(|e| e.surface.chars().count() == 2),
+                        );
+                    }
+                    Self::upsert_mixed_jianpin_edges(&mut scratch, end, 0.75, &mut edges[start]);
                 }
             }
         }
@@ -3017,14 +3177,23 @@ mod tests {
 
         let cands = dec.decode("woshiyigebing", &lex, &store, &ctx);
         assert_eq!(cands[0].text, "我是一个兵");
-        let top6: Vec<&str> = cands.iter().take(6).map(|c| c.text.as_str()).collect();
+        // On a 5-char sentence, Slot #2..#5 immediately offer word-by-word prefix candidates
+        // (`我是`, ...), while alternative full-sentence beams (`我是一个饼`) remain in the
+        // full-span pool for Stage-2 neural reranking & later pages without dangling `并`!
+        assert_eq!(cands[1].text, "我是");
+        let full_texts: Vec<&str> = cands
+            .iter()
+            .filter(|c| c.consumed_bytes == "woshiyigebing".len())
+            .map(|c| c.text.as_str())
+            .collect();
         assert!(
-            top6.contains(&"我是一个饼"),
-            "expected 我是一个饼 in top-6 candidates, got {top6:?}"
+            full_texts.contains(&"我是一个饼"),
+            "expected 我是一个饼 in full-span candidate pool, got {full_texts:?}"
         );
         assert!(
-            !top6.iter().any(|t| t.ends_with('并')),
-            "dangling conjunction 并 after classifier 一个 must not enter top-6: {top6:?}"
+            !full_texts.iter().take(6).any(|t| t.ends_with('并')),
+            "dangling conjunction 并 after classifier 一个 must not enter top-6 full beams: \
+             {full_texts:?}"
         );
 
         let cands_chile = dec.decode("chilelianggebing", &lex, &store, &ctx);
@@ -3110,5 +3279,57 @@ mod tests {
             "lowercase standalone gui should put Chinese char above GUI: {:?}",
             gui_cands[0].text
         );
+    }
+
+    #[test]
+    fn test_should_decode_mixed_jianpin_quanpin_and_limit_long_sentence_candidates() {
+        let mut lex = Lexicon::with_builtin_seed();
+        lex.insert_pinyin_word("可以", "ke yi", -2.5, false);
+        lex.insert_pinyin_word("愧", "kui", -5.2, false);
+        lex.insert_pinyin_word("不是", "bu shi", -2.4, false);
+        lex.insert_pinyin_word("怎么", "zen me", -2.6, false);
+        lex.insert_pinyin_word("现在", "xian zai", -2.7, false);
+        lex.insert_pinyin_word("知道", "zhi dao", -2.5, false);
+        lex.insert_pinyin_word("找到", "zhao dao", -3.2, false);
+        lex.insert_pinyin_word("你", "ni", -2.1, false);
+        lex.insert_pinyin_word("今天", "jin tian", -2.5, false);
+        lex.insert_pinyin_word("今天下午", "jin tian xia wu", -3.2, false);
+        lex.insert_pinyin_word("我们", "wo men", -2.3, false);
+        lex.insert_pinyin_word("一起", "yi qi", -2.6, false);
+        lex.insert_pinyin_word("去", "qu", -2.2, false);
+        lex.insert_pinyin_word("区", "qu", -3.5, false);
+        lex.insert_pinyin_word("取", "qu", -3.6, false);
+        lex.insert_pinyin_word("吃饭", "chi fan", -2.8, false);
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext::default();
+
+        // 1. Mixed Jianpin + Quanpin (`kyi` -> `可以`, `nikyi` -> `你可以`, `bshi` -> `不是`, `zme`
+        //    -> `怎么`, `zhdao` -> `知道`, `xianz` -> `现在`) consumes the FULL byte span!
+        let kyi = dec.decode("kyi", &lex, &store, &ctx);
+        assert_eq!(kyi[0].text, "可以");
+        assert_eq!(kyi[0].consumed_bytes, 3);
+        let nikyi = dec.decode("nikyi", &lex, &store, &ctx);
+        assert_eq!(nikyi[0].text, "你可以");
+        assert_eq!(nikyi[0].consumed_bytes, 5);
+        assert_eq!(dec.decode("bshi", &lex, &store, &ctx)[0].text, "不是");
+        assert_eq!(dec.decode("zme", &lex, &store, &ctx)[0].text, "怎么");
+        assert_eq!(dec.decode("zhdao", &lex, &store, &ctx)[0].text, "知道");
+        assert_eq!(dec.decode("xianz", &lex, &store, &ctx)[0].text, "现在");
+
+        // 2. Long sentences (`>= 5` chars) show ONLY #1 full-sentence prediction, immediately
+        //    followed by word-by-word prefix candidates (`今天下午`, `今天`, ...) in Slots #2..#5!
+        let long_q = "jintianxiawuwomenyiqiquchifan";
+        let long_cands = dec.decode(long_q, &lex, &store, &ctx);
+        assert_eq!(long_cands[0].text, "今天下午我们一起去吃饭");
+        assert_eq!(long_cands[0].consumed_bytes, long_q.len());
+        assert!(
+            long_cands[1].consumed_bytes < long_q.len(),
+            "slot #2 on long sentence must be a prefix word candidate, got {:?}",
+            long_cands[1]
+        );
+        assert_eq!(long_cands[1].text, "今天下午");
+        assert_eq!(long_cands[2].text, "今天");
     }
 }

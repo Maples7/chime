@@ -10,6 +10,8 @@ description = "100% offline MLX Metal Qwen3-ASR voice dictation engine and isola
 workspace = true
 
 [dependencies]
+chime-lexicon = { workspace = true }
+chime-phonetics = { workspace = true }
 mlx-rs = { workspace = true }
 pinyin = { workspace = true }
 serde = { workspace = true }

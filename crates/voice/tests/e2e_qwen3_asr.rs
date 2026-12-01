@@ -240,3 +240,112 @@ fn e2e_qwen3_asr_matches_python_reference() {
         assert_eq!(long_spec, long_greedy, "long PLD must be 100% bit-exact!");
     }
 }
+
+#[test]
+#[ignore = "benchmarks Pass 1 speculative flush & Pass 2 wide PLD on local Wave 13 pack + real WAVs"]
+#[allow(clippy::too_many_lines)]
+fn bench_latency_wave13_bit_exact() {
+    let pack_dir = std::env::var("CHIME_VOICE_PACK_DIR")
+        .unwrap_or_else(|_| "/tmp/chime_wave13_s2_a4e8d4".to_string());
+    let engine = Qwen3AsrEngine::load_from_dir(Path::new(&pack_dir)).expect("load model");
+    engine.warmup();
+    println!("Loaded pack: {} ({})", engine.model_version(), pack_dir);
+
+    // 1. Pass 2 bit-exactness & latency benchmark (short + medium + 163-char long + 240-char long)
+    let pass2_cases = [
+        (
+            "short_25c",
+            "mode: deliver",
+            "通过4-bit进行training可以吗？",
+        ),
+        (
+            "med_55c",
+            "mode: deliver",
+            "我发现现在这版真的感觉还是非常不错的，无论是效率上面还是结果上面，\
+             可能唯一需要提升的就是latency。",
+        ),
+        (
+            "long_163c",
+            "mode: deliver",
+            "在提升每一个特定字体的问题的时候，我觉得。这个代码需要写的非常小心，结构要非常的好，\
+             呃，最好是它就是一个一个小的building \
+             block，然后在各个。字体的配置文件里面去引用对应的building \
+             block，对，呃，这样的话就，呃，使得整个系统非常的。具有可扩展性，呃，同时又不是，呃，\
+             就是很多if else，甚至，呃，在这个代码里面还需要去了解。当下正在做哪一个字体。",
+        ),
+        (
+            "rewrite_2s",
+            "mode: deliver\nprev: 今天先看架构设计。明天下午三点我们把发版脚本测一下。",
+            "不对，改成四点吧。",
+        ),
+    ];
+    for (name, sys, draft) in pass2_cases {
+        let tg = Instant::now();
+        let greedy = engine.deliver_text_greedy(sys, draft, 384).expect("greedy");
+        let g_ms = tg.elapsed().as_secs_f64() * 1000.0;
+
+        let ts = Instant::now();
+        let spec = engine.deliver_text(sys, draft, 384).expect("spec");
+        let s_ms = ts.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "[PASS2 {name:10}] greedy={g_ms:6.1}ms  pld_wide={s_ms:5.1}ms  speedup={:.2}x | {spec}",
+            g_ms / s_ms.max(0.1)
+        );
+        assert_eq!(spec, greedy, "Pass 2 PLD MUST be 100% bit-exact ({name})!");
+    }
+
+    // 2. Pass 1 streaming speculative final-flush benchmark on real recorded WAVs (if provided)
+    if let Ok(wav_list) = std::env::var("CHIME_BENCH_WAVS") {
+        for raw_path in wav_list.split(':').filter(|s| !s.is_empty()) {
+            let p = Path::new(raw_path);
+            let pcm = read_pcm16_wav(p);
+            if pcm.is_empty() {
+                continue;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let dur_s = pcm.len() as f64 / SAMPLE_RATE as f64;
+            let mut cache = StreamCache::default();
+            // Simulate live streaming previews every 0.5 s up to (dur - 0.25 s).
+            let pre_end = pcm.len().saturating_sub(SAMPLE_RATE / 4);
+            let mut cursor = (SAMPLE_RATE / 2).min(pre_end);
+            while cursor <= pre_end && cursor > 0 {
+                let _ = engine
+                    .transcribe_streaming(&pcm[..cursor], "", 160, &mut cache, false)
+                    .expect("preview");
+                if cursor == pre_end {
+                    break;
+                }
+                cursor = (cursor + SAMPLE_RATE / 2).min(pre_end);
+            }
+            let mut final_pcm = pcm.clone();
+            final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
+
+            let t_flush = Instant::now();
+            let streamed = engine
+                .transcribe_streaming(&final_pcm, "", 384, &mut cache, true)
+                .expect("streamed final");
+            let flush_ms = t_flush.elapsed().as_secs_f64() * 1000.0;
+
+            let t_cold = Instant::now();
+            let cold = engine.transcribe(&final_pcm, "", 384).expect("cold final");
+            let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+            println!(
+                "[PASS1 {:20} dur={dur_s:4.1}s] cold={cold_ms:6.1}ms  \
+                 warm_spec_flush={flush_ms:5.1}ms  speedup={:.2}x  exact={}",
+                p.file_name().and_then(|n| n.to_str()).unwrap_or(raw_path),
+                cold_ms / flush_ms.max(0.1),
+                streamed == cold
+            );
+            println!("  warm: {streamed}");
+            println!("  cold: {cold}");
+            if dur_s <= 8.0 {
+                assert_eq!(
+                    streamed, cold,
+                    "Pass 1 short warm speculative flush mismatch!"
+                );
+            }
+        }
+    }
+}

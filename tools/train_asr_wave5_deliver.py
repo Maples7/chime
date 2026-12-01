@@ -337,9 +337,11 @@ def main() -> None:
                 "bias_terms": list(r.get("bias_terms", [])),
             }
             w4_audio_replay.append(item)
-            # Also mix into real_replay (1.7B acoustic distillation) so pure unbiased acoustics
-            # learn bilingual developer/AI vocabulary!
-            real_replay.append(item)
+            # Also mix into real_replay (1.7B acoustic distillation) unless the clip explicitly
+            # opts out of teacher KL (e.g. Verbatim Code-Switch clips where the 1.7B teacher
+            # itself collapses spoken English `training` into Chinese `训练`).
+            if not r.get("no_teacher_kl", False):
+                real_replay.append(item)
             loaded_extra += 1
         print(f"[Wave5 Data] Loaded extra bilingual audio clips: {loaded_extra}", flush=True)
     print(f"[Wave5 Data] Real audio replay={len(real_replay)}, W4+extra audio replay={len(w4_audio_replay)}", flush=True)
