@@ -24,6 +24,8 @@ final class KeyboardViewController: UIInputViewController {
 
     private var voiceReadyObserver: ChimeDarwinNotifier?
     private var settingsObserver: ChimeDarwinNotifier?
+    private var lastSyncedContext: String = ""
+    private var lastReturnKeyType: UIReturnKeyType?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -59,12 +61,16 @@ final class KeyboardViewController: UIInputViewController {
         if isSecureTextField {
             engineBridge?.resetSession()
             lastResponse = .empty
+            lastSyncedContext = ""
             isGridExpanded = false
             gridOverlay.isHidden = true
-        } else {
+            refreshUI()
+        } else if lastResponse.preeditText.isEmpty {
+            // Only query host app surrounding context over XPC when idle, avoiding per-keystroke
+            // cross-process round-trips during active Pinyin composition.
             syncSurroundingContext()
+            refreshUI()
         }
-        refreshUI()
     }
 
     override func didReceiveMemoryWarning() {
@@ -207,12 +213,19 @@ final class KeyboardViewController: UIInputViewController {
     private func syncSurroundingContext() {
         guard !isSecureTextField else { return }
         if let left = textDocumentProxy.documentContextBeforeInput, !left.isEmpty {
-            engineBridge?.syncContext(String(left.suffix(64)))
+            let tail = String(left.suffix(64))
+            if tail != lastSyncedContext {
+                lastSyncedContext = tail
+                engineBridge?.syncContext(tail)
+            }
         }
     }
 
     private func updateReturnKeyAppearance() {
-        switch textDocumentProxy.returnKeyType {
+        let rkt = textDocumentProxy.returnKeyType ?? .default
+        guard rkt != lastReturnKeyType else { return }
+        lastReturnKeyType = rkt
+        switch rkt {
         case .search, .google, .yahoo:
             qwertyView.returnKeyTitle = "搜索"
         case .send:

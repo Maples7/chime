@@ -28,11 +28,38 @@ final class CandidateBarView: UIView {
     private let expandButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
-    private var candidateButtons: [UIButton] = []
+    private final class CandidatePillButton: UIButton {
+        override var intrinsicContentSize: CGSize {
+            let base = super.intrinsicContentSize
+            return CGSize(width: max(36, base.width + 20), height: max(30, base.height + 4))
+        }
+    }
+
+    private var candidateButtons: [CandidatePillButton] = []
     private var currentCandidates: [ChimeCandidate] = []
+    private var lastHighlightedIndex: Int = -1
     private var isGridExpanded = false
     private var isSecureEntry = false
     private var voiceEnabled = false
+
+    // Cached state & static resources to avoid per-keystroke UIKit allocations/relayout
+    private var lastInlineEnglish: Bool?
+    private var lastChinesePunct: Bool?
+    private var lastSchemeName: String = ""
+    private var lastExpandedIconState: Bool?
+    private var lastPreeditText: String = ""
+    private var lastGhostText: String = ""
+    private var lastIsComposing: Bool?
+    private let chevronDownImage = UIImage(
+        systemName: "chevron.down",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+    )
+    private let chevronUpImage = UIImage(
+        systemName: "chevron.up",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+    )
+    private let regularCandidateFont = UIFont.systemFont(ofSize: 18, weight: .regular)
+    private let primaryCandidateFont = UIFont.systemFont(ofSize: 18, weight: .semibold)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -199,38 +226,75 @@ final class CandidateBarView: UIView {
         self.isSecureEntry = isSecureEntry
         self.voiceEnabled = settings.voiceEnabled
         self.isGridExpanded = isGridExpanded
-        self.currentCandidates = response.candidates
-
-        modeButton.setTitle(response.inlineEnglishMode ? "En" : "中", for: .normal)
-        punctButton.setTitle(response.chinesePunctuation ? "。，" : ".,", for: .normal)
-        schemeBadge.text = settings.scheme.displayName
-        // Strict password-field guard (`DES-359 §5.2`): never display mic in secure text entries.
-        micButton.isHidden = isSecureEntry || !settings.voiceEnabled
 
         let isComposing = !response.preeditText.isEmpty || !response.candidates.isEmpty
-        toolbarStack.isHidden = isComposing
-        preeditLabel.isHidden = !isComposing
-        scrollView.isHidden = !isComposing
-        expandButton.isHidden = !isComposing || response.candidates.count <= 3
+        if lastIsComposing != isComposing {
+            lastIsComposing = isComposing
+            toolbarStack.isHidden = isComposing
+            preeditLabel.isHidden = !isComposing
+            scrollView.isHidden = !isComposing
+        }
 
-        let chevronName = isGridExpanded ? "chevron.up" : "chevron.down"
-        let cfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-        expandButton.setImage(UIImage(systemName: chevronName, withConfiguration: cfg), for: .normal)
+        let shouldHideExpand = !isComposing || response.candidates.count <= 3
+        if expandButton.isHidden != shouldHideExpand {
+            expandButton.isHidden = shouldHideExpand
+        }
+        if lastExpandedIconState != isGridExpanded {
+            lastExpandedIconState = isGridExpanded
+            expandButton.setImage(isGridExpanded ? chevronUpImage : chevronDownImage, for: .normal)
+        }
 
         if !isComposing {
-            if !response.ghostText.isEmpty && !isSecureEntry {
-                ghostButton.setTitle("⇥ \(response.ghostText)", for: .normal)
-                ghostButton.isHidden = false
-            } else {
-                ghostButton.isHidden = true
+            if lastInlineEnglish != response.inlineEnglishMode {
+                lastInlineEnglish = response.inlineEnglishMode
+                modeButton.setTitle(response.inlineEnglishMode ? "En" : "中", for: .normal)
             }
+            if lastChinesePunct != response.chinesePunctuation {
+                lastChinesePunct = response.chinesePunctuation
+                punctButton.setTitle(response.chinesePunctuation ? "。，" : ".,", for: .normal)
+            }
+            let schemeName = settings.scheme.displayName
+            if lastSchemeName != schemeName {
+                lastSchemeName = schemeName
+                schemeBadge.text = schemeName
+            }
+            let hideMic = isSecureEntry || !settings.voiceEnabled
+            if micButton.isHidden != hideMic {
+                micButton.isHidden = hideMic
+            }
+            let effectiveGhost = (!response.ghostText.isEmpty && !isSecureEntry) ? response.ghostText : ""
+            if lastGhostText != effectiveGhost {
+                lastGhostText = effectiveGhost
+                if !effectiveGhost.isEmpty {
+                    ghostButton.setTitle("⇥ \(effectiveGhost)", for: .normal)
+                    ghostButton.isHidden = false
+                } else {
+                    ghostButton.isHidden = true
+                }
+            }
+            currentCandidates = []
+            lastHighlightedIndex = -1
+            lastPreeditText = ""
             return
         }
 
-        hintLabel.isHidden = true
-        preeditLabel.text = response.preeditText
-        rebuildCandidateButtons(candidates: response.candidates, highlighted: response.highlightedIndex)
-        scrollView.setContentOffset(.zero, animated: false)
+        if !hintLabel.isHidden {
+            hintLabel.isHidden = true
+        }
+        if lastPreeditText != response.preeditText {
+            lastPreeditText = response.preeditText
+            preeditLabel.text = response.preeditText
+        }
+
+        let candidatesChanged = currentCandidates != response.candidates || lastHighlightedIndex != response.highlightedIndex
+        if candidatesChanged {
+            currentCandidates = response.candidates
+            lastHighlightedIndex = response.highlightedIndex
+            rebuildCandidateButtons(candidates: response.candidates, highlighted: response.highlightedIndex)
+            if scrollView.contentOffset.x != 0 {
+                scrollView.setContentOffset(.zero, animated: false)
+            }
+        }
     }
 
     func showTransientHint(_ text: String) {
@@ -254,11 +318,9 @@ final class CandidateBarView: UIView {
     private func rebuildCandidateButtons(candidates: [ChimeCandidate], highlighted: Int) {
         let count = candidates.count
         while candidateButtons.count < count {
-            let btn = UIButton(type: .system)
-            var cfg = UIButton.Configuration.plain()
-            cfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10)
-            btn.configuration = cfg
+            let btn = CandidatePillButton(type: .custom)
             btn.layer.cornerRadius = 8
+            btn.titleLabel?.lineBreakMode = .byClipping
             btn.addTarget(self, action: #selector(handleCandidateTap(_:)), for: .touchUpInside)
             candidateButtons.append(btn)
             candidateStack.addArrangedSubview(btn)
@@ -272,18 +334,17 @@ final class CandidateBarView: UIView {
 
         for (idx, btn) in candidateButtons.enumerated() {
             if idx < count {
-                btn.isHidden = false
+                if btn.isHidden { btn.isHidden = false }
                 btn.tag = idx
+                let title = candidates[idx].text
+                if btn.currentTitle != title {
+                    btn.setTitle(title, for: .normal)
+                }
                 let isPrimary = idx == highlighted
-                var cfg = btn.configuration ?? UIButton.Configuration.plain()
-                cfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10)
-                var attrs = AttributeContainer()
-                attrs.font = UIFont.systemFont(ofSize: 18, weight: isPrimary ? .semibold : .regular)
-                attrs.foregroundColor = isPrimary ? .systemBlue : normalTextColor
-                cfg.attributedTitle = AttributedString(candidates[idx].text, attributes: attrs)
-                btn.configuration = cfg
+                btn.titleLabel?.font = isPrimary ? primaryCandidateFont : regularCandidateFont
+                btn.setTitleColor(isPrimary ? .systemBlue : normalTextColor, for: .normal)
                 btn.backgroundColor = isPrimary ? highlightBg : .clear
-            } else {
+            } else if !btn.isHidden {
                 btn.isHidden = true
             }
         }
@@ -314,6 +375,9 @@ final class CandidateBarView: UIView {
         micButton.tintColor = .systemBlue
         expandButton.tintColor = fg
         dismissButton.tintColor = fg
+        if !currentCandidates.isEmpty {
+            rebuildCandidateButtons(candidates: currentCandidates, highlighted: max(0, lastHighlightedIndex))
+        }
     }
 
     @objc private func handleCandidateTap(_ sender: UIButton) {

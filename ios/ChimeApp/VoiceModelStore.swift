@@ -397,7 +397,10 @@ private enum PureSwiftZipExtractor {
         try handle.seek(toOffset: cdOffset)
         let cdData = try handle.read(upToCount: Int(cdSize)) ?? Data()
         let fm = FileManager.default
-        let canonicalDest = destDir.standardizedFileURL.path
+        // Resolve the existing staging directory once so `/var/...` and `/private/var/...` never
+        // diverge between the existing parent directory and not-yet-created child entries on iOS.
+        let resolvedDest = destDir.resolvingSymlinksInPath().standardizedFileURL
+        let basePath = resolvedDest.path.hasSuffix("/") ? resolvedDest.path : (resolvedDest.path + "/")
 
         var cursor = 0
         for _ in 0..<cdCount {
@@ -408,6 +411,7 @@ private enum PureSwiftZipExtractor {
             }
             let method = readU16(cdData, at: cursor + 10)
             let compSize = UInt64(readU32(cdData, at: cursor + 20))
+            let uncompSize = UInt64(readU32(cdData, at: cursor + 24))
             let nameLen = Int(readU16(cdData, at: cursor + 28))
             let extraLen = Int(readU16(cdData, at: cursor + 30))
             let commentLen = Int(readU16(cdData, at: cursor + 32))
@@ -424,16 +428,37 @@ private enum PureSwiftZipExtractor {
             if entryName.isEmpty || entryName.hasPrefix("__MACOSX/") {
                 continue
             }
-            if entryName.contains("..") || entryName.hasPrefix("/") {
+            if entryName.hasPrefix("/") || entryName.contains("\\") || entryName.contains("\0") {
+                throw ZipError.pathTraversal(entryName)
+            }
+            let rawComponents = entryName.split(separator: "/", omittingEmptySubsequences: true)
+            var safeComponents: [Substring] = []
+            safeComponents.reserveCapacity(rawComponents.count)
+            for comp in rawComponents {
+                if comp == ".." {
+                    throw ZipError.pathTraversal(entryName)
+                }
+                if comp == "." {
+                    continue
+                }
+                safeComponents.append(comp)
+            }
+            if safeComponents.isEmpty {
+                continue
+            }
+
+            let isDirectoryEntry = entryName.hasSuffix("/")
+            var outURL = resolvedDest
+            for (idx, comp) in safeComponents.enumerated() {
+                let isDir = isDirectoryEntry || (idx < safeComponents.count - 1)
+                outURL.appendPathComponent(String(comp), isDirectory: isDir)
+            }
+            let outPath = outURL.path
+            guard outPath.hasPrefix(basePath) else {
                 throw ZipError.pathTraversal(entryName)
             }
 
-            let outURL = destDir.appendingPathComponent(entryName).standardizedFileURL
-            guard outURL.path.hasPrefix(canonicalDest) else {
-                throw ZipError.pathTraversal(entryName)
-            }
-
-            if entryName.hasSuffix("/") {
+            if isDirectoryEntry {
                 try fm.createDirectory(at: outURL, withIntermediateDirectories: true)
                 continue
             }
@@ -455,29 +480,40 @@ private enum PureSwiftZipExtractor {
             let outHandle = try FileHandle(forWritingTo: outURL)
             defer { try? outHandle.close() }
 
+            let writtenBytes: UInt64
             switch method {
             case 0: // STORED
-                try copyExact(from: handle, to: outHandle, byteCount: compSize)
+                writtenBytes = try copyExact(from: handle, to: outHandle, byteCount: compSize)
             case 8: // DEFLATE (raw)
-                try inflateStream(from: handle, to: outHandle, compressedBytes: compSize)
+                writtenBytes = try inflateStream(from: handle, to: outHandle, compressedBytes: compSize)
             default:
                 throw ZipError.unsupportedCompression(method)
+            }
+            guard writtenBytes == uncompSize else {
+                throw ZipError.invalidArchive("解压长度校验失败（\(entryName)：\(writtenBytes) != \(uncompSize)）")
             }
         }
     }
 
-    private static func copyExact(from src: FileHandle, to dst: FileHandle, byteCount: UInt64) throws {
+    private static func copyExact(from src: FileHandle, to dst: FileHandle, byteCount: UInt64) throws -> UInt64 {
         var remaining = byteCount
+        var totalWritten: UInt64 = 0
         while remaining > 0 {
-            let chunkLen = Int(min(remaining, 256 * 1024))
-            let chunk = try src.read(upToCount: chunkLen) ?? Data()
-            if chunk.isEmpty { break }
-            try dst.write(contentsOf: chunk)
-            remaining -= UInt64(chunk.count)
+            let copied: UInt64 = try autoreleasepool {
+                let chunkLen = Int(min(remaining, 256 * 1024))
+                let chunk = try src.read(upToCount: chunkLen) ?? Data()
+                if chunk.isEmpty { return 0 }
+                try dst.write(contentsOf: chunk)
+                return UInt64(chunk.count)
+            }
+            if copied == 0 { break }
+            remaining -= copied
+            totalWritten += copied
         }
+        return totalWritten
     }
 
-    private static func inflateStream(from src: FileHandle, to dst: FileHandle, compressedBytes: UInt64) throws {
+    private static func inflateStream(from src: FileHandle, to dst: FileHandle, compressedBytes: UInt64) throws -> UInt64 {
         var stream = compression_stream(
             dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
             dst_size: 0,
@@ -495,45 +531,57 @@ private enum PureSwiftZipExtractor {
         defer { dstBuf.deallocate() }
 
         var remaining = compressedBytes
+        var totalWritten: UInt64 = 0
         while true {
-            let inChunk: Data
-            if remaining > 0 {
-                let toRead = Int(min(remaining, 128 * 1024))
-                inChunk = try src.read(upToCount: toRead) ?? Data()
-                remaining -= UInt64(inChunk.count)
-            } else {
-                inChunk = Data()
-            }
-            let flags = Int32(remaining == 0 ? COMPRESSION_STREAM_FINALIZE.rawValue : 0)
+            let done: Bool = try autoreleasepool {
+                let inChunk: Data
+                if remaining > 0 {
+                    let toRead = Int(min(remaining, 128 * 1024))
+                    inChunk = try src.read(upToCount: toRead) ?? Data()
+                    remaining -= UInt64(inChunk.count)
+                } else {
+                    inChunk = Data()
+                }
+                let isFinalizing = (remaining == 0)
+                let flags = Int32(isFinalizing ? COMPRESSION_STREAM_FINALIZE.rawValue : 0)
 
-            let status: compression_status = try inChunk.withUnsafeBytes { rawIn in
-                stream.src_ptr = rawIn.bindMemory(to: UInt8.self).baseAddress
-                    ?? UnsafePointer<UInt8>(bitPattern: 1)!
-                stream.src_size = rawIn.count
+                let status: compression_status = try inChunk.withUnsafeBytes { rawIn in
+                    stream.src_ptr = rawIn.bindMemory(to: UInt8.self).baseAddress
+                        ?? UnsafePointer<UInt8>(bitPattern: 1)!
+                    stream.src_size = rawIn.count
 
-                while true {
-                    stream.dst_ptr = dstBuf
-                    stream.dst_size = dstBufSize
-                    let st = compression_stream_process(&stream, flags)
-                    let produced = dstBufSize - stream.dst_size
-                    if produced > 0 {
-                        try dst.write(contentsOf: Data(bytesNoCopy: dstBuf, count: produced, deallocator: .none))
-                    }
-                    if st == COMPRESSION_STATUS_END {
-                        return st
-                    }
-                    if st == COMPRESSION_STATUS_ERROR {
-                        throw ZipError.decompressionFailed
-                    }
-                    if stream.src_size == 0 && stream.dst_size > 0 {
-                        return st
+                    while true {
+                        stream.dst_ptr = dstBuf
+                        stream.dst_size = dstBufSize
+                        let st = compression_stream_process(&stream, flags)
+                        let produced = dstBufSize - stream.dst_size
+                        if produced > 0 {
+                            try dst.write(contentsOf: Data(bytesNoCopy: dstBuf, count: produced, deallocator: .none))
+                            totalWritten += UInt64(produced)
+                        }
+                        if st == COMPRESSION_STATUS_END {
+                            return st
+                        }
+                        if st == COMPRESSION_STATUS_ERROR {
+                            throw ZipError.decompressionFailed
+                        }
+                        if isFinalizing {
+                            // Keep draining until `COMPRESSION_STATUS_END` (or no further progress).
+                            if produced == 0 && stream.src_size == 0 {
+                                return st
+                            }
+                        } else if stream.src_size == 0 && stream.dst_size > 0 {
+                            return st
+                        }
                     }
                 }
+                return status == COMPRESSION_STATUS_END || (isFinalizing && inChunk.isEmpty)
             }
-            if status == COMPRESSION_STATUS_END || (remaining == 0 && inChunk.isEmpty) {
+            if done {
                 break
             }
         }
+        return totalWritten
     }
 
     private static func findEOCD(in data: Data) -> Int? {

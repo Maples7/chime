@@ -111,6 +111,7 @@ final class QwertyKeyboardView: UIView {
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
             label.frame = bounds.insetBy(dx: 2, dy: 2)
             let iconSide = min(bounds.width, bounds.height) * 0.48
             iconView.frame = CGRect(
@@ -124,13 +125,23 @@ final class QwertyKeyboardView: UIView {
 
     private var keyCaps: [KeyCapView] = []
     private var rowSpecs: [[KeySpec]] = []
+    private var normalLetterBg: UIColor = .white
+    private var normalActionBg: UIColor = UIColor(red: 0.68, green: 0.71, blue: 0.76, alpha: 1.0)
+    private var pressedBg: UIColor = UIColor(white: 0.82, alpha: 1.0)
 
     // Key pop-up preview bubble
     private let popupBubble = UILabel()
 
-    // Active touch tracking
-    private weak var activeCap: KeyCapView?
-    private var activeTouchStartPoint: CGPoint = .zero
+    // Multi-touch rollover tracking (enables native two-thumb overlapping typing)
+    private struct TrackedTouch {
+        var cap: KeyCapView
+        var startPoint: CGPoint
+        var lastPoint: CGPoint
+        var committedEarly: Bool = false
+    }
+    private var trackedTouches: [UITouch: TrackedTouch] = [:]
+    private weak var spaceTrackpadTouch: UITouch?
+    private weak var backspaceTouch: UITouch?
 
     // Backspace repeat timer
     private var backspaceTimer: Timer?
@@ -146,7 +157,8 @@ final class QwertyKeyboardView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        isMultipleTouchEnabled = false
+        isMultipleTouchEnabled = true
+        impactGenerator.prepare()
         setupPopupBubble()
         rebuildKeys()
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
@@ -235,6 +247,13 @@ final class QwertyKeyboardView: UIView {
     }
 
     private func rebuildKeys() {
+        stopBackspaceRepeat()
+        cancelSpaceTrackpadTimer()
+        isSpaceTrackpadActive = false
+        trackedTouches.removeAll(keepingCapacity: true)
+        spaceTrackpadTouch = nil
+        backspaceTouch = nil
+        hidePopup()
         for cap in keyCaps {
             cap.removeFromSuperview()
         }
@@ -290,33 +309,41 @@ final class QwertyKeyboardView: UIView {
         }
     }
 
+    private func baseBackgroundColor(for cap: KeyCapView) -> UIColor {
+        switch cap.spec.kind {
+        case .letter, .symbol, .space:
+            return normalLetterBg
+        case .returnKey:
+            return .systemBlue
+        case .shift:
+            return (shiftState == .off) ? normalActionBg : normalLetterBg
+        default:
+            return normalActionBg
+        }
+    }
+
     private func applyTheme() {
         let isDark = traitCollection.userInterfaceStyle == .dark
         backgroundColor = .clear
 
-        let letterBg = isDark ? UIColor(white: 0.36, alpha: 1.0) : .white
-        let actionBg = isDark ? UIColor(white: 0.24, alpha: 1.0) : UIColor(red: 0.68, green: 0.71, blue: 0.76, alpha: 1.0)
+        normalLetterBg = isDark ? UIColor(white: 0.36, alpha: 1.0) : .white
+        normalActionBg = isDark ? UIColor(white: 0.24, alpha: 1.0) : UIColor(red: 0.68, green: 0.71, blue: 0.76, alpha: 1.0)
+        pressedBg = isDark ? UIColor(white: 0.50, alpha: 1.0) : UIColor(white: 0.84, alpha: 1.0)
         let fg: UIColor = isDark ? .white : .label
 
-        popupBubble.backgroundColor = letterBg
+        popupBubble.backgroundColor = normalLetterBg
         popupBubble.textColor = fg
         popupBubble.layer.borderColor = (isDark ? UIColor.white : UIColor.black).withAlphaComponent(0.18).cgColor
 
         for cap in keyCaps {
+            cap.backgroundColor = baseBackgroundColor(for: cap)
             switch cap.spec.kind {
-            case .letter, .symbol, .space:
-                cap.backgroundColor = letterBg
-                cap.label.textColor = fg
-                cap.iconView.tintColor = fg
             case .returnKey:
-                cap.backgroundColor = .systemBlue
                 cap.label.textColor = .white
                 cap.iconView.tintColor = .white
             case .shift:
-                cap.backgroundColor = (shiftState == .off) ? actionBg : letterBg
                 cap.iconView.tintColor = (shiftState == .off) ? fg : (isDark ? .white : .black)
             default:
-                cap.backgroundColor = actionBg
                 cap.label.textColor = fg
                 cap.iconView.tintColor = fg
             }
@@ -406,8 +433,8 @@ final class QwertyKeyboardView: UIView {
         let pdy = (touchPoint.y - primary.center.y) / keyPitchY
         let primaryDistSq = pdx * pdx + pdy * pdy
 
-        // Dead-center taps (< 0.18 key pitch) are unambiguous — emit zero neighbor overhead!
-        if primaryDistSq < 0.032 {
+        // Center taps (< 0.28 key pitch from center) are unambiguous — emit zero neighbor overhead!
+        if primaryDistSq < 0.078 {
             return []
         }
 
@@ -429,82 +456,165 @@ final class QwertyKeyboardView: UIView {
             }
         }
         ranked.sort { $0.1 < $1.1 }
-        return ranked.prefix(3).map { ChimeTouchNeighbor(key: $0.0, cost: $0.1) }
+        return ranked.prefix(2).map { ChimeTouchNeighbor(key: $0.0, cost: $0.1) }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
-        let pt = touch.location(in: self)
-        guard let cap = hitKey(at: pt) else { return }
+        // Two-thumb rollover: commit any earlier held letter/symbol/space tap immediately when
+        // the next thumb lands so fast overlapping typing never stalls or drops keys.
+        commitPendingRolloverTouches()
 
-        activeCap = cap
-        activeTouchStartPoint = pt
-        highlight(cap: cap, pressed: true)
-        fireHaptic()
+        for touch in touches {
+            let pt = touch.location(in: self)
+            guard let cap = hitKey(at: pt) else { continue }
 
-        switch cap.spec.kind {
-        case .letter, .symbol:
-            showPopup(for: cap)
-        case .backspace:
-            onBackspaceTap?(false)
-            startBackspaceRepeat()
-        case .space:
-            startSpaceTrackpadTimer(anchorX: pt.x)
-        default:
-            break
+            trackedTouches[touch] = TrackedTouch(cap: cap, startPoint: pt, lastPoint: pt)
+            highlight(cap: cap, pressed: true)
+            fireHaptic()
+
+            switch cap.spec.kind {
+            case .letter, .symbol:
+                showPopup(for: cap)
+            case .backspace:
+                backspaceTouch = touch
+                onBackspaceTap?(false)
+                startBackspaceRepeat()
+            case .space:
+                spaceTrackpadTouch = touch
+                startSpaceTrackpadTimer(anchorX: pt.x)
+            default:
+                break
+            }
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
-        let pt = touch.location(in: self)
+        for touch in touches {
+            let pt = touch.location(in: self)
 
-        if isSpaceTrackpadActive {
-            let deltaX = pt.x - spaceTrackpadAnchorX
-            let stepWidth: CGFloat = 10
-            let steps = Int(deltaX / stepWidth)
-            if steps != 0 {
-                spaceTrackpadAnchorX += CGFloat(steps) * stepWidth
-                onCursorSlide?(steps)
+            if touch === spaceTrackpadTouch && isSpaceTrackpadActive {
+                let deltaX = pt.x - spaceTrackpadAnchorX
+                let stepWidth: CGFloat = 10
+                let steps = Int(deltaX / stepWidth)
+                if steps != 0 {
+                    spaceTrackpadAnchorX += CGFloat(steps) * stepWidth
+                    onCursorSlide?(steps)
+                }
+                continue
             }
-            return
-        }
 
-        if let current = activeCap, case .space = current.spec.kind {
-            if abs(pt.x - activeTouchStartPoint.x) > 12 {
-                cancelSpaceTrackpadTimer()
-            }
-            return
-        }
+            guard var entry = trackedTouches[touch], !entry.committedEarly else { continue }
+            entry.lastPoint = pt
 
-        if let current = activeCap, case .backspace = current.spec.kind {
-            return
-        }
+            if case .space = entry.cap.spec.kind {
+                if abs(pt.x - entry.startPoint.x) > 12 {
+                    cancelSpaceTrackpadTimer()
+                }
+                trackedTouches[touch] = entry
+                continue
+            }
 
-        if let hovered = hitKey(at: pt), hovered !== activeCap {
-            if let old = activeCap {
-                highlight(cap: old, pressed: false)
+            if case .backspace = entry.cap.spec.kind {
+                trackedTouches[touch] = entry
+                continue
             }
-            activeCap = hovered
-            highlight(cap: hovered, pressed: true)
-            switch hovered.spec.kind {
-            case .letter, .symbol:
-                showPopup(for: hovered)
-            default:
-                hidePopup()
+
+            if let hovered = hitKey(at: pt), hovered !== entry.cap {
+                highlight(cap: entry.cap, pressed: false)
+                entry.cap = hovered
+                highlight(cap: hovered, pressed: true)
+                switch hovered.spec.kind {
+                case .letter, .symbol:
+                    showPopup(for: hovered)
+                default:
+                    hidePopup()
+                }
             }
+            trackedTouches[touch] = entry
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        defer { cleanupActiveTouch() }
-        guard let touch = touches.first, let cap = activeCap else { return }
-        let pt = touch.location(in: self)
+        for touch in touches {
+            let pt = touch.location(in: self)
+            let wasSpaceTrackpad = (touch === spaceTrackpadTouch && isSpaceTrackpadActive)
 
-        if isSpaceTrackpadActive {
-            return
+            if touch === backspaceTouch {
+                stopBackspaceRepeat()
+                backspaceTouch = nil
+            }
+            if touch === spaceTrackpadTouch {
+                cancelSpaceTrackpadTimer()
+                if isSpaceTrackpadActive {
+                    isSpaceTrackpadActive = false
+                    updateDynamicLabels()
+                }
+                spaceTrackpadTouch = nil
+            }
+
+            guard let entry = trackedTouches.removeValue(forKey: touch) else { continue }
+            if !entry.committedEarly {
+                unhighlightIfUnused(cap: entry.cap)
+                if !wasSpaceTrackpad {
+                    commitKey(cap: entry.cap, at: pt)
+                }
+            }
         }
+        if trackedTouches.isEmpty {
+            hidePopup()
+        }
+    }
 
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            if touch === backspaceTouch {
+                stopBackspaceRepeat()
+                backspaceTouch = nil
+            }
+            if touch === spaceTrackpadTouch {
+                cancelSpaceTrackpadTimer()
+                if isSpaceTrackpadActive {
+                    isSpaceTrackpadActive = false
+                    updateDynamicLabels()
+                }
+                spaceTrackpadTouch = nil
+            }
+            if let entry = trackedTouches.removeValue(forKey: touch) {
+                unhighlightIfUnused(cap: entry.cap)
+            }
+        }
+        if trackedTouches.isEmpty {
+            hidePopup()
+        }
+    }
+
+    private func commitPendingRolloverTouches() {
+        guard !trackedTouches.isEmpty else { return }
+        let keys = Array(trackedTouches.keys)
+        for touch in keys {
+            guard var entry = trackedTouches[touch], !entry.committedEarly else { continue }
+            switch entry.cap.spec.kind {
+            case .letter, .symbol:
+                entry.committedEarly = true
+                trackedTouches[touch] = entry
+                unhighlightIfUnused(cap: entry.cap)
+                commitKey(cap: entry.cap, at: entry.lastPoint)
+            case .space:
+                if !isSpaceTrackpadActive {
+                    cancelSpaceTrackpadTimer()
+                    spaceTrackpadTouch = nil
+                    entry.committedEarly = true
+                    trackedTouches[touch] = entry
+                    unhighlightIfUnused(cap: entry.cap)
+                    commitKey(cap: entry.cap, at: entry.lastPoint)
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func commitKey(cap: KeyCapView, at pt: CGPoint) {
         switch cap.spec.kind {
         case .letter(let ch):
             let shifted = shiftState != .off
@@ -547,26 +657,19 @@ final class QwertyKeyboardView: UIView {
         }
     }
 
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        cleanupActiveTouch()
-    }
-
-    private func cleanupActiveTouch() {
-        stopBackspaceRepeat()
-        cancelSpaceTrackpadTimer()
-        if isSpaceTrackpadActive {
-            isSpaceTrackpadActive = false
-            updateDynamicLabels()
-        }
-        if let cap = activeCap {
+    private func unhighlightIfUnused(cap: KeyCapView) {
+        let stillHeld = trackedTouches.values.contains { !$0.committedEarly && $0.cap === cap }
+        if !stillHeld {
             highlight(cap: cap, pressed: false)
         }
-        activeCap = nil
-        hidePopup()
     }
 
     private func highlight(cap: KeyCapView, pressed: Bool) {
-        cap.alpha = pressed ? 0.72 : 1.0
+        if case .returnKey = cap.spec.kind {
+            cap.backgroundColor = pressed ? UIColor.systemBlue.withAlphaComponent(0.72) : .systemBlue
+        } else {
+            cap.backgroundColor = pressed ? pressedBg : baseBackgroundColor(for: cap)
+        }
     }
 
     private func showPopup(for cap: KeyCapView) {
@@ -586,6 +689,7 @@ final class QwertyKeyboardView: UIView {
     private func fireHaptic() {
         guard hapticsEnabled else { return }
         impactGenerator.impactOccurred(intensity: 0.55)
+        impactGenerator.prepare()
     }
 
     private func startBackspaceRepeat() {
