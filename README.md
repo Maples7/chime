@@ -12,32 +12,32 @@
 
 **Chime** 是一款专为 **macOS 14+（Apple Silicon）** 打造的 **100% 本地离线、零遥测**中文神经拼音与离线双语语音输入法，使用 **Rust** 编写核心解码、语音推理与 MLX Metal 引擎、**Swift 6** 编写原生 `InputMethodKit` 界面。
 
-在 **`v0.22.0`** 中，Chime 实现了**键盘拼音 + 双档离线双语语音双擎协同**与 **Mac ↔ iPhone `.chimesync` 离线词库同步**：
+在 **`v0.22.1`** 中，Chime 实现了**键盘拼音 + 双档离线双语语音双擎协同**与 **Mac ↔ iPhone `.chimesync` 离线词库同步**：
 - **键盘拼音引擎**：基于 **`139.6 MB` BI-12L `SOUP-50 + SNLM`** 底座、动态个人实体直注 `Route A` 束搜索、**Route-A 神经网络混合简拼（`kyi → 可以`、`bshi → 不是`）**与中英混输纠错，纯单模型盲测达 **`94.06%`**（`MRR 0.9530`，逐键 `p50 = 13.1 ms`）；挂载 **`481 MB 14B-BI-16L`** 可选 Tier-2 后盲测刷新 **`94.55%`**（`MRR 0.9560`，仅 `14.5%` 触发率），并配备 `< 0.8 ms` `mmap` 双轨词图、`8.3 MB` `EAGLE-1L` 神经灰字 `Tab` 续写、`1.1 MB` `SmartPunctHead` 智能标点提示，以及一键导出/导入 **`.chimesync` 跨设备词库快照**（通过 AirDrop 直接同步 Mac 长期积累的词频、二元组、应用偏好与负反馈至 iPhone）。
-- **双档离线双语语音引擎（Wave 15 0.6B 标准版 + 可选 Mac Pro 1.7B 旗舰版）**：在「偏好设置 → 语音输入」中支持一键切换两档 100% 本地模型——默认 **Wave 15 标准版（`460 MB` `a4e8d4`）**经由 `Pro 1.7B` 教师在线蒸馏与联合编解码 QAT，真实人声中英混说（`ASCEND`）CER 从 `17.22%` 暴降 **2.1×** 至 **`8.10%`**，`Deliver-75` 动作准确率 **`75/75 (100%)`**、`Deliver CER 5.58%`、`0/10` 静音回声、`0/18` 误改写；可选 **Mac Pro 1.7B 旗舰版（`1.16 GB` `a4e8d4`）**进一步将 `FLEURS` 压至 **`4.71%`**、`ASCEND` 实声中英混说压至 **`5.79%`**、`Deliver CER 5.04%`（`75/75` 满分），全系复用同模型两阶段 **Chime Deliver Protocol v1**、**统一双语 Phonetic RAG** 与 **应用升级自动同步更新**。
+- **双档离线双语语音引擎（默认满血标点标准版 + 可选 Mac Pro 1.7B + `#252` 防误删前文护栏）**：在「偏好设置 → 语音输入」中支持一键切换两档 100% 本地模型——默认标准版采用 **`Wave 10` 联合编解码 QAT（`550 MB` `a8e8d4`）**，提供 **100% 稳定中文标点、双语技术词有偏置 CER `0.85%`、`PR #33 / #252` 自动数字井号 ITN 与句首口误重说回退**；可选 **Mac Pro 1.7B（`1.16 GB` `a4e8d4`）**主打极限口音与中英混说声学精度（`ASCEND 5.79%`、`FLEURS 4.71%`）；全系搭载永久防吞句与 **`#252` 防纯删减式误 `[REWRITE]` 护栏**、统一双语 Phonetic RAG 与应用升级自动同步更新。
 
 - **在线交互体验与下载中心**：[https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **学术论文预印本（PDF）**：[*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf)（Typst 源码位于 [`paper/`](paper/)）
-- **最新发布版本（`v0.22.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **最新发布版本（`v0.22.1`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## 下载与安装（`v0.22.0`）
+## 下载与安装（`v0.22.1`）
 
 系统要求：**macOS 14.0（Sonoma）/ macOS 15（Sequoia）/ macOS 26（Tahoe）及以上**，搭载 **Apple Silicon（`M1` / `M2` / `M3` / `M4` / `M5`）** 的 Mac。
 
 | 发布产物 | 下载直链 | 体积 | 说明 |
 | :--- | :--- | ---: | :--- |
-| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.22.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `163 MB` | 内置 `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` 智能标点头（`macOS 14.0+` 全兼容 Metal 库）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`16 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型** |
-| **便携版应用包（`.zip`）** | [**`Chime-v0.22.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `163 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
-| **Wave 15 标准版语音包（0.6B）** | [**`chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.22.0/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip) | `460 MB` | 默认推荐：Pro 1.7B 蒸馏 + 联合编解码 QAT（`a4e8d4-g64`），`ASCEND` 实声混说 CER **`8.10%`**，`Deliver-75` **`75/75 (100%)`**、`Deliver CER 5.58%`，零静音回声；推荐在 **偏好设置 → 语音输入** 一键安装 |
-| **Mac Pro 1.7B 旗舰语音包（可选）** | [**`chime-voice-pro-1.7b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.22.0/chime-voice-pro-1.7b-a4e8d4-g64.zip) | `1.16 GB` | Mac 旗舰画质：`Qwen3-ASR-1.7B` Joint QAT（`a4e8d4-g64`），`FLEURS 4.71%`、`ASCEND 5.79%`、`Deliver-75` **`75/75 (100%)`**、`Deliver CER 5.04%`；在 **偏好设置 → 语音输入** 一键切换 |
+| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.22.1-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `163 MB` | 内置 `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` 智能标点头（`macOS 14.0+` 全兼容 Metal 库）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`16 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型** |
+| **便携版应用包（`.zip`）** | [**`Chime-v0.22.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `163 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
+| **标准版离线语音包（0.6B · 默认推荐）** | [**`chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.22.1/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip) | `550 MB` | 默认推荐：`Wave 10` 联合编解码 QAT（`a8e8d4-g64`），100% 稳定中文标点、双语技术词有偏置 CER **`0.85%`**、自动 `PR #33` ITN 与句首重说回退、零静音回声；推荐在 **偏好设置 → 语音输入** 一键安装 |
+| **Mac Pro 1.7B 语音包（可选）** | [**`chime-voice-pro-1.7b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.22.1/chime-voice-pro-1.7b-a4e8d4-g64.zip) | `1.16 GB` | Mac 大模型档：`Qwen3-ASR-1.7B` Joint QAT（`a4e8d4-g64`），`FLEURS 4.71%`、`ASCEND 5.79%`、`Deliver-75` **`75/75 (100%)`**；在 **偏好设置 → 语音输入** 一键切换 |
 | **古诗词曲赋与古文卡带** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/classics-poetry.imepack.zip) | `15 MB` | `266,816` 古典词条 + `231,593` 条全篇 `Tab` 续写链 + 12L SNLM 锚定 Rank-8 古文 LoRA（`4.14 MB`） |
 | **开发者中英双语卡带** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/tech-developer.imepack.zip) | `3.8 MB` | 系统/AI/云原生中英术语 + 精确驼峰大小写 + 12L SNLM 锚定 Rank-8 技术 LoRA（`4.14 MB`） |
 | **可选 `<500 MB` 超级 Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` 蒸馏 BI-16L 4-bit QAT（量化损仅 `0.0049 nats`），解压后在偏好设置指向该目录即可盲测冲上 **`94.55%`**（5 分钟空闲自动卸载） |
 | **SHA-256 校验清单** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `1 KB` | 安装包、双档离线语音包、卡带与 Tier-2 完整性哈希校验值 |
 
-> **Apple 官方公证 + 零密码静默升级 + 双档模型自动同步（`v0.22.0`）**：
+> **Apple 官方公证 + 零密码静默升级 + 双档模型自动同步（`v0.22.1`）**：
 > - `.pkg` 与 `.zip` 均已通过 **Apple Developer ID 正式签名与 Apple Notary Service 公证装订**；内置零遥测自动更新器（双重校验 `SHA-256` 与 `Developer ID` 证书链，支持随时关闭）。
 > - 安装后后续版本更新仅下载 **`16 MB` 瘦身 App 包**，免密静默完成且不中断已打开窗口；若用户已安装基础模型或离线语音模型且 `releases-manifest.json` 发布了新版本，升级后会在后台**自动静默校验并同步更新模型**，无需手工重新下载。
 

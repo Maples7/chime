@@ -150,7 +150,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.22.0 · 键盘拼音 + 双档离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.22.1 · 键盘拼音 + 双档离线语音）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -408,23 +408,23 @@
           <article class="pack-card">
             <div class="pack-top">
               <div>
-                <span class="routing-tag routing-classical">Offline Voice · Wave 15 Standard (0.6B)</span>
-                <h3>qwen3-asr-0.6b-a4e8d4-g64</h3>
-                <p class="pack-subtitle" data-i18n="p4.sub">默认推荐 · Pro 1.7B 蒸馏两阶段离线双语语音</p>
+                <span class="routing-tag routing-classical">Offline Voice · Standard (0.6B · Default)</span>
+                <h3>qwen3-asr-0.6b-a8e8d4-g64</h3>
+                <p class="pack-subtitle" data-i18n="p4.sub">默认推荐 · 100% 稳定标点与 0.85% 技术词 CER</p>
               </div>
-              <span class="pack-version" id="ver-voice">460 MB</span>
+              <span class="pack-version" id="ver-voice">550 MB</span>
             </div>
             <p class="pack-body" data-i18n="p4.body">
-              经由 <code>Pro 1.7B</code> 教师在线蒸馏与联合编解码 QAT（Wave 15），体积压缩至 <strong>460 MB</strong>，真实人声中英混说 <code>ASCEND</code> CER 暴降 2.1× 至 <strong>8.10%</strong>，<code>Deliver-75</code> 动作准确率 <strong>75/75 (100%)</strong>、<code>Deliver CER 5.58%</code>、零静音回声（<code>0/10</code>）。推荐在「偏好设置 → 语音输入」一键下载更新。
+              采用经过千锤百炼的 <code>Wave 10</code> 联合编解码 QAT（<code>a8e8d4-g64</code>，<strong>550 MB</strong>）：100% 稳定中文标点、双语技术词有偏置 CER 仅 <strong>0.85%</strong>、原生支持 <code>PR #33</code> 自动井号 ITN 与句首口误重说回退、零静音回声（<code>0/10</code>）。推荐在「偏好设置 → 语音输入」一键下载更新。
             </p>
             <ul class="pack-specs">
-              <li><strong>model.safetensors</strong>: Audio 4-bit · Embed 8-bit · Decoder 4-bit (G64)</li>
-              <li><strong>核心指标</strong>: <code>ASCEND 8.10%</code> · <code>Deliver 75/75</code> · <code>0/18</code> 误改写</li>
+              <li><strong>model.safetensors</strong>: Audio 8-bit · Embed 8-bit · Decoder 4-bit (G64)</li>
+              <li><strong>核心指标</strong>: <code>100% 标点</code> · <code>Tech CER 0.85%</code> · <code>0/10</code> 静音回声</li>
               <li><strong>SHA-256</strong>: <code id="sha-voice">见发布页 SHA256SUMS.txt</code></li>
             </ul>
             <div class="pack-footer">
               <a class="btn btn-primary btn-sm" id="dl-voice" href="https://github.com/tyrchen/chime/releases/latest/download/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip" data-i18n="packs.dlVoice">
-                下载标准版语音包 (460 MB)
+                下载标准版语音包 (550 MB)
               </a>
             </div>
           </article>
