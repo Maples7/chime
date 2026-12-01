@@ -12,6 +12,7 @@ struct DictationSheetView: View {
     let modelStore: VoiceModelStore
     let settings: ChimeSharedSettings
     let autoStart: Bool
+    var keepaliveHintVisible: Bool = false
     let onCommittedLocally: ((String) -> Void)?
 
     @State private var audioManager = AudioCaptureManager()
@@ -38,6 +39,20 @@ struct DictationSheetView: View {
                 VStack(spacing: 20) {
                     statusPill
                         .padding(.top, 4)
+
+                    if keepaliveHintVisible || BackgroundVoiceDaemon.shared.isKeepaliveActive {
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform.badge.checkmark")
+                                .foregroundStyle(.green)
+                            Text("后台原地语音已激活 · 切回原 App 后 10 分钟内可直接原地说话")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(Color.green.opacity(0.10), in: Capsule())
+                        .padding(.horizontal, 18)
+                    }
 
                     transcriptCanvas
                         .padding(.horizontal, 18)
@@ -81,6 +96,7 @@ struct DictationSheetView: View {
             }
             .onDisappear {
                 audioManager.stopRecording()
+                BackgroundVoiceDaemon.shared.resumeKeepaliveIfNeeded()
             }
         }
     }
@@ -389,6 +405,10 @@ struct DictationSheetView: View {
             isLoadingModel = false
         }
 
+        if keepaliveHintVisible && errorNotice == nil {
+            _ = await BackgroundVoiceDaemon.shared.activateKeepalive(modelStore: modelStore)
+        }
+
         if autoStart && errorNotice == nil {
             await toggleRecording()
         }
@@ -434,6 +454,8 @@ struct DictationSheetView: View {
         }
 
         await backend.resetAudio()
+        await backend.setCPUMode(false)
+        BackgroundVoiceDaemon.shared.suspendForForegroundRecorder()
         let activeBackend = backend
         let started = await audioManager.startRecording { chunk in
             Task {
@@ -449,8 +471,14 @@ struct DictationSheetView: View {
 
     private func finalizeTranscription() async {
         isDecoding = true
+        await backend.setCPUMode(false)
         let res = await backend.flush(systemPrompt: "", outputStyle: settings.voiceOutputStyle)
         isDecoding = false
+        if keepaliveHintVisible && !BackgroundVoiceDaemon.shared.isKeepaliveActive {
+            _ = await BackgroundVoiceDaemon.shared.activateKeepalive(modelStore: modelStore)
+        } else {
+            BackgroundVoiceDaemon.shared.resumeKeepaliveIfNeeded()
+        }
 
         if res.audioMs > 0 {
             let secs = Double(res.audioMs) / 1000.0

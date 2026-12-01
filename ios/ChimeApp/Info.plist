@@ -81,6 +81,10 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Chime 仅在您主动点击离线语音听写时使用麦克风，所有音频均在设备本地实时识别，绝不上传至任何服务器。</string>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>

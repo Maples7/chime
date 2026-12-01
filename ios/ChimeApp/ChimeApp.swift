@@ -6,10 +6,12 @@ import SwiftUI
 /// App Group settings, on-demand voice model management, and foreground offline dictation.
 @main
 struct ChimeIOSApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var settings = ChimeSharedSettings.load()
     @State private var modelStore = VoiceModelStore()
     @State private var showDictationSheet = false
     @State private var autoStartDictation = false
+    @State private var keepaliveModeBanner = false
     @State private var scratchpadText = ""
     @State private var syncAlertTitle = ""
     @State private var syncAlertMessage = ""
@@ -53,6 +55,7 @@ struct ChimeIOSApp: App {
                     modelStore: modelStore,
                     settings: settings,
                     autoStart: autoStartDictation,
+                    keepaliveHintVisible: keepaliveModeBanner,
                     onCommittedLocally: { text in
                         if !scratchpadText.isEmpty && !scratchpadText.hasSuffix("\n") {
                             scratchpadText.append(" ")
@@ -69,6 +72,11 @@ struct ChimeIOSApp: App {
             .onOpenURL { url in
                 handleIncomingURL(url)
             }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .background {
+                    BackgroundVoiceDaemon.shared.resumeKeepaliveIfNeeded()
+                }
+            }
         }
     }
 
@@ -80,6 +88,9 @@ struct ChimeIOSApp: App {
         guard url.scheme?.lowercased() == "chime" else { return }
         if url.host?.lowercased() == "dictate" || url.path.lowercased().contains("dictate") {
             settings = ChimeSharedSettings.load()
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let isKeepalive = comps?.queryItems?.first(where: { $0.name == "mode" })?.value == "keepalive"
+            keepaliveModeBanner = isKeepalive
             autoStartDictation = true
             showDictationSheet = true
         }

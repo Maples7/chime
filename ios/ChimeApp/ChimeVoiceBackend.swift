@@ -21,6 +21,7 @@ public protocol ChimeVoiceBackend: Sendable {
     var diagnosticStatus: String { get }
 
     func loadModel(at directory: URL) async throws
+    func setCPUMode(_ useCPU: Bool) async
     func pushPCM(_ samples: [Float]) async
     func resetAudio() async
     func flush(systemPrompt: String, outputStyle: String) async -> VoiceTranscriptionResult
@@ -91,6 +92,10 @@ public actor MLXInProcessVoiceBackend: ChimeVoiceBackend {
         }
         self.handle = created
         self.loadedDir = directory
+    }
+
+    public func setCPUMode(_ useCPU: Bool) async {
+        _ = chime_voice_inprocess_set_cpu_mode(useCPU)
     }
 
     public func pushPCM(_ samples: [Float]) async {
@@ -180,6 +185,10 @@ public actor DiagnosticVoiceBackend: ChimeVoiceBackend {
     public func loadModel(at directory: URL) async throws {
         // Non-blocking check in diagnostic mode so Simulator testing never fails.
         _ = directory
+    }
+
+    public func setCPUMode(_ useCPU: Bool) async {
+        _ = useCPU
     }
 
     public func pushPCM(_ samples: [Float]) async {

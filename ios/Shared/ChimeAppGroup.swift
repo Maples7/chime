@@ -7,7 +7,12 @@ public enum ChimeAppGroup {
     public static let voiceReadyNotificationName = "group.app.tyrchen.chime.voiceReady"
     public static let settingsChangedNotificationName = "group.app.tyrchen.chime.settingsChanged"
     public static let habitsSyncedNotificationName = "group.app.tyrchen.chime.habitsSynced"
+    public static let voiceBgStartNotificationName = "group.app.tyrchen.chime.voiceBgStart"
+    public static let voiceBgStopNotificationName = "group.app.tyrchen.chime.voiceBgStop"
+    public static let voiceBgCancelNotificationName = "group.app.tyrchen.chime.voiceBgCancel"
+    public static let voiceBgStateChangedNotificationName = "group.app.tyrchen.chime.voiceBgStateChanged"
     public static let dictateURL = URL(string: "chime://dictate")!
+    public static let dictateKeepaliveURL = URL(string: "chime://dictate?mode=keepalive")!
 
     /// Shared App Group container URL when entitlements + Full Access permit access.
     public static var containerURL: URL? {
@@ -48,6 +53,11 @@ public enum ChimeAppGroup {
     /// Atomic JSON file carrying finalized voice dictation text from `Chime.app` to `ChimeKeyboard`.
     public static func voiceHandoffFileURL() -> URL? {
         containerURL?.appendingPathComponent("voice-handoff.json", isDirectory: false)
+    }
+
+    /// Atomic JSON file carrying live Mode B background voice session state & audio level.
+    public static func voiceBackgroundStateFileURL() -> URL? {
+        containerURL?.appendingPathComponent("voice-bg-state.json", isDirectory: false)
     }
 
     public static var sharedDefaults: UserDefaults {
@@ -216,6 +226,68 @@ public enum VoiceHandoffStore {
     public static func clear() {
         guard let url = ChimeAppGroup.voiceHandoffFileURL() else { return }
         try? FileManager.default.removeItem(at: url)
+    }
+}
+
+/// Cross-process live state shared between background `Chime.app` audio daemon and inline
+/// `ChimeKeyboard.appex` voice overlay (`Mode B`: zero app-switching after one-time wake).
+public struct VoiceBackgroundState: Codable, Equatable, Sendable {
+    public enum Phase: String, Codable, Sendable {
+        case inactive
+        case standby
+        case listening
+        case decoding
+        case error
+    }
+
+    public let phase: Phase
+    public let heartbeatTimestamp: TimeInterval
+    public let level: Float
+    public let elapsedSeconds: Double
+    public let errorMessage: String?
+
+    public init(
+        phase: Phase,
+        heartbeatTimestamp: TimeInterval = Date().timeIntervalSince1970,
+        level: Float = 0,
+        elapsedSeconds: Double = 0,
+        errorMessage: String? = nil
+    ) {
+        self.phase = phase
+        self.heartbeatTimestamp = heartbeatTimestamp
+        self.level = level
+        self.elapsedSeconds = elapsedSeconds
+        self.errorMessage = errorMessage
+    }
+}
+
+public enum VoiceBackgroundStateStore {
+    public static let maxHeartbeatAgeSeconds: TimeInterval = 7.0
+
+    public static func write(_ state: VoiceBackgroundState, notify: Bool = true) {
+        guard let url = ChimeAppGroup.voiceBackgroundStateFileURL() else { return }
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: url, options: .atomic)
+            if notify {
+                ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgStateChangedNotificationName)
+            }
+        }
+    }
+
+    public static func read() -> VoiceBackgroundState? {
+        guard let url = ChimeAppGroup.voiceBackgroundStateFileURL(),
+              let data = try? Data(contentsOf: url),
+              let state = try? JSONDecoder().decode(VoiceBackgroundState.self, from: data)
+        else {
+            return nil
+        }
+        return state
+    }
+
+    public static func isBackgroundSessionAlive() -> Bool {
+        guard let state = read(), state.phase != .inactive else { return false }
+        let age = Date().timeIntervalSince1970 - state.heartbeatTimestamp
+        return age >= -5.0 && age <= maxHeartbeatAgeSeconds
     }
 }
 

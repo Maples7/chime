@@ -127,6 +127,7 @@ char *chime_voice_inprocess_flush(
     const char *system_prompt,
     const char *output_style
 );
+bool chime_voice_inprocess_set_cpu_mode(bool use_cpu);
 void chime_voice_inprocess_destroy(ChimeInProcessVoiceHandle *handle);
 
 void chime_string_free(char *ptr);

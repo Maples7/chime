@@ -20,9 +20,11 @@ final class KeyboardViewController: UIInputViewController {
     private let candidateBar = CandidateBarView()
     private let qwertyView = QwertyKeyboardView()
     private let gridOverlay = CandidateGridOverlayView()
+    private let inlineVoiceOverlay = InlineVoiceOverlayView()
     private var heightConstraint: NSLayoutConstraint?
 
     private var voiceReadyObserver: ChimeDarwinNotifier?
+    private var voiceBgStateObserver: ChimeDarwinNotifier?
     private var settingsObserver: ChimeDarwinNotifier?
     private var habitsSyncedObserver: ChimeDarwinNotifier?
     private var lastSyncedContext: String = ""
@@ -102,10 +104,13 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.translatesAutoresizingMaskIntoConstraints = false
         gridOverlay.translatesAutoresizingMaskIntoConstraints = false
         gridOverlay.isHidden = true
+        inlineVoiceOverlay.translatesAutoresizingMaskIntoConstraints = false
+        inlineVoiceOverlay.isHidden = true
 
         root.addSubview(candidateBar)
         root.addSubview(qwertyView)
         root.addSubview(gridOverlay)
+        root.addSubview(inlineVoiceOverlay)
 
         NSLayoutConstraint.activate([
             candidateBar.topAnchor.constraint(equalTo: root.topAnchor),
@@ -122,6 +127,11 @@ final class KeyboardViewController: UIInputViewController {
             gridOverlay.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             gridOverlay.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             gridOverlay.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+
+            inlineVoiceOverlay.topAnchor.constraint(equalTo: candidateBar.bottomAnchor),
+            inlineVoiceOverlay.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            inlineVoiceOverlay.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            inlineVoiceOverlay.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
     }
 
@@ -158,6 +168,19 @@ final class KeyboardViewController: UIInputViewController {
             self?.setGridExpanded(false)
         }
 
+        inlineVoiceOverlay.onStopAndTranscribe = {
+            ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgStopNotificationName)
+        }
+        inlineVoiceOverlay.onCancel = { [weak self] in
+            ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgCancelNotificationName)
+            self?.inlineVoiceOverlay.isHidden = true
+        }
+        inlineVoiceOverlay.onOpenFullStudio = { [weak self] in
+            ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgCancelNotificationName)
+            self?.inlineVoiceOverlay.isHidden = true
+            self?.openURLViaResponderChain(ChimeAppGroup.dictateKeepaliveURL)
+        }
+
         qwertyView.onLetterTap = { [weak self] ascii, shifted, neighbors in
             self?.handleLetterTap(ascii: ascii, shifted: shifted, neighbors: neighbors)
         }
@@ -189,7 +212,13 @@ final class KeyboardViewController: UIInputViewController {
     private func installDarwinObservers() {
         voiceReadyObserver = ChimeDarwinNotifier(name: ChimeAppGroup.voiceReadyNotificationName) { [weak self] in
             Task { @MainActor [weak self] in
+                self?.inlineVoiceOverlay.isHidden = true
                 self?.consumePendingVoiceHandoffIfSafe()
+            }
+        }
+        voiceBgStateObserver = ChimeDarwinNotifier(name: ChimeAppGroup.voiceBgStateChangedNotificationName) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleBackgroundVoiceStateUpdate()
             }
         }
         settingsObserver = ChimeDarwinNotifier(name: ChimeAppGroup.settingsChangedNotificationName) { [weak self] in
@@ -442,7 +471,7 @@ final class KeyboardViewController: UIInputViewController {
         )
     }
 
-    // MARK: - Cross-Process Offline Voice Handoff (Mode A: DES-359 §5.2)
+    // MARK: - Cross-Process Offline Voice Handoff (Mode A + Mode B In-Context Keepalive)
 
     private func launchHostVoiceDictation() {
         guard !isSecureTextField else { return }
@@ -451,7 +480,27 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         flushMarkedPreeditIfNeeded()
-        openURLViaResponderChain(ChimeAppGroup.dictateURL)
+        setGridExpanded(false)
+
+        // Mode B: if `Chime.app` background audio daemon is alive, stay right inside the host
+        // app (WeChat / Notes) with zero app switching!
+        if VoiceBackgroundStateStore.isBackgroundSessionAlive() {
+            inlineVoiceOverlay.resetForListening()
+            inlineVoiceOverlay.isHidden = false
+            ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgStartNotificationName)
+            return
+        }
+
+        // One-time wake to activate 10-minute background keepalive + foreground Metal GPU studio.
+        openURLViaResponderChain(ChimeAppGroup.dictateKeepaliveURL)
+    }
+
+    private func handleBackgroundVoiceStateUpdate() {
+        guard !inlineVoiceOverlay.isHidden, let state = VoiceBackgroundStateStore.read() else { return }
+        inlineVoiceOverlay.apply(state: state)
+        if state.phase == .standby || state.phase == .inactive {
+            inlineVoiceOverlay.isHidden = true
+        }
     }
 
     private func consumePendingVoiceHandoffIfSafe() {
@@ -464,12 +513,26 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Standard documented iOS App Extension responder-chain URL handoff to open `chime://dictate`
     /// inside host `Chime.app` without referencing unavailable `UIApplication.shared`.
+    ///
+    /// Uses the 3-argument `openURL:options:completionHandler:` selector required on iOS 18+
+    /// (Apple removed the legacy 1-argument `openURL:` selector on modern iOS).
     private func openURLViaResponderChain(_ url: URL) {
+        let modernSelector = NSSelectorFromString("openURL:options:completionHandler:")
+        let legacySelector = NSSelectorFromString("openURL:")
+        typealias ModernOpenIMP = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+
         var responder: UIResponder? = self
-        let selector = NSSelectorFromString("openURL:")
         while let current = responder {
-            if current.responds(to: selector) {
-                _ = current.perform(selector, with: url)
+            if current.responds(to: modernSelector),
+               let method = class_getInstanceMethod(type(of: current), modernSelector)
+            {
+                let imp = method_getImplementation(method)
+                let fn = unsafeBitCast(imp, to: ModernOpenIMP.self)
+                fn(current, modernSelector, url as NSURL, NSDictionary(), nil)
+                return
+            }
+            if current.responds(to: legacySelector) {
+                _ = current.perform(legacySelector, with: url)
                 return
             }
             responder = current.next
