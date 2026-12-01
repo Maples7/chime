@@ -655,17 +655,19 @@ fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
     if prev_chars.is_empty() {
         return false;
     }
+    let has_repair_cue = REPAIR_CUES.iter().any(|c| draft.contains(c));
+    let has_delete_cue = DELETE_CUES.iter().any(|c| draft.contains(c));
     let shared = prev_chars.iter().filter(|&&c| body_t.contains(c)).count();
     let overlap_pct = shared.saturating_mul(100) / prev_chars.len();
     // If `< 35%` of `prev` survives in `body` AND the user gave no explicit delete/repair cue,
     // treat it as a normal `[APPEND]` continuation rather than erasing `prev`!
-    if overlap_pct < 35 && !REPAIR_CUES.iter().any(|c| draft.contains(c)) {
+    if overlap_pct < 35 && !has_repair_cue {
         return false;
     }
     // Even with a repair cue like `"错了"`, if `< 25%` of `prev` survives AND no explicit delete
     // cue was spoken, it is usually a comment *about* `prev` (`但是后面的这个句号是错的。`), not
     // an instruction to wipe out `prev`.
-    if overlap_pct < 25 && !DELETE_CUES.iter().any(|c| draft.contains(c)) {
+    if overlap_pct < 25 && !has_delete_cue {
         return false;
     }
     // Hallucination / prompt-echo grounding invariant (#64, #185): a genuine `[REWRITE]` must be
@@ -681,6 +683,21 @@ fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
                 && !matches!(c, '，' | '。' | '！' | '？' | '、' | ',' | '.' | '!' | '?')
         })
         .collect();
+    // Destructive truncation guard (#252): a non-command `draft` without any explicit repair or
+    // delete cue (e.g., stray single-char `draft="看"` while `prev` mentions "回退") must NEVER
+    // wipe out a large chunk of `prev` via a pure-truncation `[REWRITE]`. Legitimate short entity
+    // swaps (`prev="我用的是大样。"`, `draft="小样"` -> `body="我用的是小样。"`) preserve `prev`'s
+    // length and pass unaffected.
+    if !has_repair_cue && !has_delete_cue {
+        let draft_len = count_substantive_chars(draft);
+        let prev_len = prev_chars.len();
+        let body_len = body_chars.len();
+        if (prev_len >= body_len + 4 && body_len.saturating_mul(100) < prev_len.saturating_mul(70))
+            || (draft_len <= 2 && prev_len >= body_len + 3)
+        {
+            return false;
+        }
+    }
     if body_chars.len() >= 5 {
         let grounded = body_chars
             .iter()
@@ -689,10 +706,7 @@ fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
         if grounded.saturating_mul(100) < body_chars.len().saturating_mul(55) {
             return false;
         }
-    } else if body_chars.len() >= 2
-        && !REPAIR_CUES.iter().any(|c| draft.contains(c))
-        && !DELETE_CUES.iter().any(|c| draft.contains(c))
-    {
+    } else if body_chars.len() >= 2 && !has_repair_cue && !has_delete_cue {
         let has_ungrounded_char = body_chars
             .iter()
             .any(|&c| !prev_t.contains(c) && !draft.contains(c));
@@ -2642,5 +2656,24 @@ mod tests {
         let hits = mem.retrieve_for_draft("北宋徽宗皇帝的受精体离现在的圣下门很远。", 6);
         assert!(hits.contains(&"瘦金体".to_string()), "hits={hits:?}");
         assert!(hits.contains(&"上下文".to_string()), "hits={hits:?}");
+
+        // Flight-recorder #252: a stray 1-char draft without any repair/delete cue MUST NEVER
+        // delete half of `prev` via a pure-truncation `[REWRITE]`, whereas legitimate short
+        // entity swaps and explicit delete commands remain allowed.
+        assert!(!is_valid_rewrite_action(
+            "把看debug看看为什么这句话没有把前面的那句说错的给回退。",
+            "看",
+            "把前面的那句说错的给回退。"
+        ));
+        assert!(is_valid_rewrite_action(
+            "我用的是大样。",
+            "小样",
+            "我用的是小样。"
+        ));
+        assert!(is_valid_rewrite_action(
+            "把看debug看看为什么这句话没有把前面的那句说错的给回退。",
+            "删掉前半句",
+            "把前面的那句说错的给回退。"
+        ));
     }
 }
