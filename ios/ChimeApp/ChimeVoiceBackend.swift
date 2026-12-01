@@ -207,6 +207,10 @@ public actor DiagnosticVoiceBackend: ChimeVoiceBackend {
 }
 
 public enum ChimeVoiceBackendFactory {
+    /// Shared process-wide backend instance so the loaded MLX Metal weights remain warm across
+    /// repeated `chime://dictate` sessions (0 ms reload overhead on subsequent dictations).
+    public static let shared: any ChimeVoiceBackend = makeDefault()
+
     public static func makeDefault() -> any ChimeVoiceBackend {
         #if canImport(ChimeVoice)
         return MLXInProcessVoiceBackend()

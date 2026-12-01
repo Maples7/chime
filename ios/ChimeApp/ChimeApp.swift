@@ -9,6 +9,7 @@ struct ChimeIOSApp: App {
     @State private var settings = ChimeSharedSettings.load()
     @State private var modelStore = VoiceModelStore()
     @State private var showDictationSheet = false
+    @State private var autoStartDictation = false
     @State private var scratchpadText = ""
 
     var body: some Scene {
@@ -17,7 +18,10 @@ struct ChimeIOSApp: App {
                 SetupView(
                     scratchpadText: $scratchpadText,
                     settings: settings,
-                    onOpenDictation: { showDictationSheet = true }
+                    onOpenDictation: {
+                        autoStartDictation = false
+                        showDictationSheet = true
+                    }
                 )
                 .tabItem {
                     Label("开始使用", systemImage: "keyboard")
@@ -31,7 +35,10 @@ struct ChimeIOSApp: App {
                 VoiceSettingsView(
                     settings: $settings,
                     modelStore: modelStore,
-                    onOpenDictation: { showDictationSheet = true }
+                    onOpenDictation: {
+                        autoStartDictation = false
+                        showDictationSheet = true
+                    }
                 )
                 .tabItem {
                     Label("离线语音", systemImage: "mic.fill")
@@ -41,6 +48,7 @@ struct ChimeIOSApp: App {
                 DictationSheetView(
                     modelStore: modelStore,
                     settings: settings,
+                    autoStart: autoStartDictation,
                     onCommittedLocally: { text in
                         if !scratchpadText.isEmpty && !scratchpadText.hasSuffix("\n") {
                             scratchpadText.append(" ")
@@ -59,6 +67,7 @@ struct ChimeIOSApp: App {
         guard url.scheme?.lowercased() == "chime" else { return }
         if url.host?.lowercased() == "dictate" || url.path.lowercased().contains("dictate") {
             settings = ChimeSharedSettings.load()
+            autoStartDictation = true
             showDictationSheet = true
         }
     }

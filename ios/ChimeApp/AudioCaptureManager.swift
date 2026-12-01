@@ -10,13 +10,14 @@ final class AudioCaptureManager {
     private(set) var isRecording: Bool = false
     private(set) var elapsedSeconds: TimeInterval = 0
     private(set) var currentLevel: Float = 0
-    private(set) var waveformSamples: [Float] = Array(repeating: 0.05, count: 36)
+    private(set) var waveformSamples: [Float] = Array(repeating: 0.06, count: 40)
     private(set) var permissionDenied: Bool = false
     private(set) var errorMessage: String?
 
     private let engine = AVAudioEngine()
     private var startDate: Date?
     private var elapsedTimer: Timer?
+    private var smoothedLevel: Float = 0
     private var onPCMChunk: (@Sendable ([Float]) -> Void)?
 
     func requestPermissionIfNeeded() async -> Bool {
@@ -34,7 +35,9 @@ final class AudioCaptureManager {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: [.duckOthers])
+            // Use `.default` mode (not `.measurement`) so iOS enables natural microphone gain
+            // for speech capture & vivid real-time waveform metering.
+            try session.setCategory(.record, mode: .default, options: [.duckOthers])
             try session.setPreferredSampleRate(16_000)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
@@ -79,7 +82,8 @@ final class AudioCaptureManager {
             isRecording = true
             startDate = Date()
             elapsedSeconds = 0
-            waveformSamples = Array(repeating: 0.05, count: 36)
+            smoothedLevel = 0
+            waveformSamples = Array(repeating: 0.06, count: 40)
             startElapsedTimer()
             return true
         } catch {
@@ -99,12 +103,13 @@ final class AudioCaptureManager {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         isRecording = false
         currentLevel = 0
+        smoothedLevel = 0
         onPCMChunk = nil
     }
 
     private func startElapsedTimer() {
         elapsedTimer?.invalidate()
-        elapsedTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        elapsedTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, let start = self.startDate else { return }
                 self.elapsedSeconds = Date().timeIntervalSince(start)
@@ -113,11 +118,14 @@ final class AudioCaptureManager {
     }
 
     private func recordLevelSample(_ level: Float) {
-        currentLevel = level
-        if waveformSamples.count >= 36 {
+        // Fast attack, smooth release for organic studio-grade waveform motion.
+        let alpha: Float = level > smoothedLevel ? 0.68 : 0.30
+        smoothedLevel = smoothedLevel + alpha * (level - smoothedLevel)
+        currentLevel = smoothedLevel
+        if waveformSamples.count >= 40 {
             waveformSamples.removeFirst()
         }
-        waveformSamples.append(max(0.05, min(1.0, level)))
+        waveformSamples.append(max(0.06, min(1.0, smoothedLevel)))
     }
 
     private nonisolated static func installNonisolatedTap(
@@ -183,10 +191,18 @@ final class AudioCaptureManager {
     private nonisolated static func computeRMSLevel(_ samples: [Float]) -> Float {
         guard !samples.isEmpty else { return 0 }
         var sumSq: Float = 0
+        var peak: Float = 0
         for s in samples {
+            let a = abs(s)
+            if a > peak { peak = a }
             sumSq += s * s
         }
         let rms = sqrt(sumSq / Float(samples.count))
-        return min(1.0, rms * 6.5)
+        // Blend RMS and peak in perceptual decibels (`-56 dB .. -10 dB` -> `0.0 .. 1.0`)
+        // so normal conversational speech produces lively, responsive waveform bars.
+        let blended = rms * 0.72 + peak * 0.28
+        let db = 20.0 * log10f(max(blended, 1e-6))
+        let normalized = max(0.0, min(1.0, (db + 56.0) / 46.0))
+        return powf(normalized, 1.2)
     }
 }
