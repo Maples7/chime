@@ -98,6 +98,23 @@ public struct ChimeEngineStatus: Codable, Equatable, Sendable {
     }
 }
 
+/// Summary returned after idempotently merging a `.chimesync` personal dictionary snapshot.
+public struct ChimeUserSyncImportReport: Codable, Equatable, Sendable {
+    public let habitsMerged: Int
+    public let bigramsMerged: Int
+    public let appAffinityMerged: Int
+    public let negativeFeedbackMerged: Int
+    public let totalHabits: Int
+
+    enum CodingKeys: String, CodingKey {
+        case habitsMerged = "habits_merged"
+        case bigramsMerged = "bigrams_merged"
+        case appAffinityMerged = "app_affinity_merged"
+        case negativeFeedbackMerged = "negative_feedback_merged"
+        case totalHabits = "total_habits"
+    }
+}
+
 /// Main-actor safe Swift wrapper around `ChimeIME` (`libchime_ime_ios.a` — pure Rust, zero MLX/Metal).
 @MainActor
 public final class ChimeEngineBridge {
@@ -319,6 +336,35 @@ public final class ChimeEngineBridge {
     public func clearUserHabits() {
         guard let engine else { return }
         chime_clear_user_habits(engine)
+        ChimeDarwinNotifier.post(ChimeAppGroup.habitsSyncedNotificationName)
+    }
+
+    public func exportUserSyncData() -> Data? {
+        guard let engine, let ptr = chime_export_user_sync_json(engine) else { return nil }
+        defer { chime_string_free(ptr) }
+        return String(cString: ptr).data(using: .utf8)
+    }
+
+    public func importUserSyncData(_ data: Data) -> ChimeUserSyncImportReport? {
+        guard let engine, let jsonStr = String(data: data, encoding: .utf8) else { return nil }
+        let rawPtr: UnsafeMutablePointer<CChar>? = jsonStr.withCString { ptr in
+            chime_import_user_sync_json(engine, ptr)
+        }
+        guard let rawPtr else { return nil }
+        defer { chime_string_free(rawPtr) }
+        guard let respData = String(cString: rawPtr).data(using: .utf8),
+              let report = try? decoder.decode(ChimeUserSyncImportReport.self, from: respData)
+        else {
+            return nil
+        }
+        ChimeDarwinNotifier.post(ChimeAppGroup.habitsSyncedNotificationName)
+        return report
+    }
+
+    @discardableResult
+    public func reloadUserHabits() -> Bool {
+        guard let engine else { return false }
+        return chime_reload_user_habits(engine)
     }
 
     public func status() -> ChimeEngineStatus? {

@@ -1,11 +1,22 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+private extension UTType {
+    static let chimeSync = UTType(exportedAs: "app.tyrchen.chime.sync", conformingTo: .json)
+}
 
 /// Keyboard preferences synchronized to `group.app.tyrchen.chime` (`DES-359 §3.1`).
 struct SettingsView: View {
     @Binding var settings: ChimeSharedSettings
+    var syncGeneration: Int = 0
+
     @State private var engineStatus: ChimeEngineStatus?
     @State private var showClearHabitsConfirm: Bool = false
     @State private var clearedNotice: Bool = false
+    @State private var showSyncImporter: Bool = false
+    @State private var syncStatusMessage: String?
+    @State private var syncStatusIsError: Bool = false
+    @State private var exportedSyncURL: URL?
 
     var body: some View {
         NavigationStack {
@@ -44,7 +55,7 @@ struct SettingsView: View {
                     Toggle("uan ↔ uang", isOn: $settings.fuzzyUanUang)
                 }
 
-                Section("离线词库与隐私习惯") {
+                Section {
                     if let status = engineStatus {
                         LabeledContent("索引拼音键", value: "\(status.pinyinKeys)")
                         LabeledContent("词条总量", value: "\(status.wordEntries)")
@@ -53,6 +64,30 @@ struct SettingsView: View {
                         Text("词库在首次加载时自动挂载（零网络，mmap 只读映射）。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                    }
+
+                    Button {
+                        showSyncImporter = true
+                    } label: {
+                        Label("从文件 / AirDrop 导入词库 (.chimesync)", systemImage: "square.and.arrow.down")
+                    }
+
+                    if let exportURL = exportedSyncURL {
+                        ShareLink(item: exportURL) {
+                            Label("导出个人词库（AirDrop 到 Mac）", systemImage: "square.and.arrow.up")
+                        }
+                    } else {
+                        Button {
+                            prepareExportSnapshot()
+                        } label: {
+                            Label("准备导出个人词库 (.chimesync)", systemImage: "square.and.arrow.up")
+                        }
+                    }
+
+                    if let msg = syncStatusMessage {
+                        Label(msg, systemImage: syncStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(syncStatusIsError ? .orange : .green)
                     }
 
                     Button(role: .destructive) {
@@ -66,11 +101,27 @@ struct SettingsView: View {
                             .font(.footnote)
                             .foregroundStyle(.green)
                     }
+                } header: {
+                    Text("离线词库与跨设备同步")
+                } footer: {
+                    Text("从 Mac 通过 AirDrop 发送 .chimesync 文件到 iPhone 并选择用 Chime 打开，即可无损增量合并个人高频词与上下文连词（绝不包含原始日志或录音）。")
                 }
             }
             .navigationTitle("键盘设置")
             .onAppear {
                 refreshEngineStatus()
+                prepareExportSnapshot()
+            }
+            .onChange(of: syncGeneration) { _, _ in
+                refreshEngineStatus()
+                prepareExportSnapshot()
+            }
+            .fileImporter(
+                isPresented: $showSyncImporter,
+                allowedContentTypes: [.chimeSync, .json],
+                allowsMultipleSelection: false
+            ) { result in
+                handleImportedSyncFile(result)
             }
             .confirmationDialog(
                 "确认清空本地 SQLite 个人习惯？",
@@ -81,7 +132,9 @@ struct SettingsView: View {
                     let bridge = ChimeEngineBridge(appBundleID: "app.tyrchen.chime.settings")
                     bridge.clearUserHabits()
                     clearedNotice = true
+                    syncStatusMessage = nil
                     refreshEngineStatus()
+                    prepareExportSnapshot()
                 }
                 Button("取消", role: .cancel) {}
             }
@@ -91,5 +144,54 @@ struct SettingsView: View {
     private func refreshEngineStatus() {
         let bridge = ChimeEngineBridge(appBundleID: "app.tyrchen.chime.settings")
         engineStatus = bridge.status()
+    }
+
+    private func prepareExportSnapshot() {
+        let bridge = ChimeEngineBridge(appBundleID: "app.tyrchen.chime.settings")
+        guard let data = bridge.exportUserSyncData() else {
+            exportedSyncURL = nil
+            return
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd"
+        let filename = "Chime-iPhone-词库-\(formatter.string(from: Date())).chimesync"
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+        do {
+            try data.write(to: outURL, options: .atomic)
+            exportedSyncURL = outURL
+        } catch {
+            exportedSyncURL = nil
+        }
+    }
+
+    private func handleImportedSyncFile(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            syncStatusIsError = true
+            syncStatusMessage = "选择文件失败：\(error.localizedDescription)"
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let data = try Data(contentsOf: url)
+                let bridge = ChimeEngineBridge(appBundleID: "app.tyrchen.chime.sync")
+                if let report = bridge.importUserSyncData(data) {
+                    syncStatusIsError = false
+                    syncStatusMessage = "已合并 \(report.habitsMerged) 条个人词习惯、\(report.bigramsMerged) 条连词（累计 \(report.totalHabits) 条）"
+                    clearedNotice = false
+                    refreshEngineStatus()
+                    prepareExportSnapshot()
+                } else {
+                    syncStatusIsError = true
+                    syncStatusMessage = "无法解析同步文件，请确认是有效的 .chimesync 文件。"
+                }
+            } catch {
+                syncStatusIsError = true
+                syncStatusMessage = "读取同步文件失败：\(error.localizedDescription)"
+            }
+        }
     }
 }

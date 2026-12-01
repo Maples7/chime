@@ -221,7 +221,8 @@ final class CandidateBarView: UIView {
         response: ChimeEngineResponse,
         settings: ChimeSharedSettings,
         isSecureEntry: Bool,
-        isGridExpanded: Bool
+        isGridExpanded: Bool,
+        hasFullAccess: Bool = true
     ) {
         self.isSecureEntry = isSecureEntry
         self.voiceEnabled = settings.voiceEnabled
@@ -258,10 +259,13 @@ final class CandidateBarView: UIView {
                 lastSchemeName = schemeName
                 schemeBadge.text = schemeName
             }
-            let hideMic = isSecureEntry || !settings.voiceEnabled
+            // Show mic in non-password fields when voice is enabled OR when Full Access is off
+            // (so tapping it clearly guides the user to enable Allow Full Access instead of vanishing).
+            let hideMic = isSecureEntry || (hasFullAccess && !settings.voiceEnabled)
             if micButton.isHidden != hideMic {
                 micButton.isHidden = hideMic
             }
+            micButton.tintColor = hasFullAccess ? .systemBlue : .secondaryLabel
             let effectiveGhost = (!response.ghostText.isEmpty && !isSecureEntry) ? response.ghostText : ""
             if lastGhostText != effectiveGhost {
                 lastGhostText = effectiveGhost

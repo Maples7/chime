@@ -24,6 +24,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private var voiceReadyObserver: ChimeDarwinNotifier?
     private var settingsObserver: ChimeDarwinNotifier?
+    private var habitsSyncedObserver: ChimeDarwinNotifier?
     private var lastSyncedContext: String = ""
     private var lastReturnKeyType: UIReturnKeyType?
 
@@ -195,6 +196,11 @@ final class KeyboardViewController: UIInputViewController {
             Task { @MainActor [weak self] in
                 self?.refreshSettingsFromSharedContainer()
                 self?.refreshUI()
+            }
+        }
+        habitsSyncedObserver = ChimeDarwinNotifier(name: ChimeAppGroup.habitsSyncedNotificationName) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.engineBridge?.reloadUserHabits()
             }
         }
     }
@@ -431,7 +437,8 @@ final class KeyboardViewController: UIInputViewController {
             response: lastResponse,
             settings: settings,
             isSecureEntry: isSecureTextField,
-            isGridExpanded: isGridExpanded
+            isGridExpanded: isGridExpanded,
+            hasFullAccess: hasFullAccess
         )
     }
 

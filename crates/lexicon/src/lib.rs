@@ -24,7 +24,10 @@ pub use crate::{
         ImportStats, import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml,
         parse_scel_bytes, parse_tsv_dict,
     },
-    user_store::{TypingSample, UserHabit, UserStore},
+    user_store::{
+        TypingSample, UserHabit, UserStore, UserSyncAppAffinity, UserSyncBigram, UserSyncHabit,
+        UserSyncImportReport, UserSyncNegativeFeedback, UserSyncSnapshot,
+    },
 };
 
 /// Errors raised during lexicon loading, `mmap` validation, or `SQLite` persistence.

@@ -11,6 +11,10 @@ struct ChimeIOSApp: App {
     @State private var showDictationSheet = false
     @State private var autoStartDictation = false
     @State private var scratchpadText = ""
+    @State private var syncAlertTitle = ""
+    @State private var syncAlertMessage = ""
+    @State private var showSyncAlert = false
+    @State private var syncGeneration = 0
 
     var body: some Scene {
         WindowGroup {
@@ -27,7 +31,7 @@ struct ChimeIOSApp: App {
                     Label("开始使用", systemImage: "keyboard")
                 }
 
-                SettingsView(settings: $settings)
+                SettingsView(settings: $settings, syncGeneration: syncGeneration)
                     .tabItem {
                         Label("键盘设置", systemImage: "slider.horizontal.3")
                     }
@@ -57,6 +61,11 @@ struct ChimeIOSApp: App {
                     }
                 )
             }
+            .alert(syncAlertTitle, isPresented: $showSyncAlert) {
+                Button("好的", role: .cancel) {}
+            } message: {
+                Text(syncAlertMessage)
+            }
             .onOpenURL { url in
                 handleIncomingURL(url)
             }
@@ -64,11 +73,43 @@ struct ChimeIOSApp: App {
     }
 
     private func handleIncomingURL(_ url: URL) {
+        if url.isFileURL {
+            importSyncFileURL(url)
+            return
+        }
         guard url.scheme?.lowercased() == "chime" else { return }
         if url.host?.lowercased() == "dictate" || url.path.lowercased().contains("dictate") {
             settings = ChimeSharedSettings.load()
             autoStartDictation = true
             showDictationSheet = true
         }
+    }
+
+    private func importSyncFileURL(_ url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+            if url.path.contains("/Documents/Inbox/") {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let bridge = ChimeEngineBridge(appBundleID: "app.tyrchen.chime.sync")
+            if let report = bridge.importUserSyncData(data) {
+                syncGeneration += 1
+                syncAlertTitle = "个人词库同步完成"
+                syncAlertMessage = "已无损合并 \(report.habitsMerged) 条个人高频词、\(report.bigramsMerged) 条上下文连词、\(report.appAffinityMerged) 条应用偏好（当前累计 \(report.totalHabits) 条个人习惯），已实时同步至 Chime 键盘。"
+            } else {
+                syncAlertTitle = "导入失败"
+                syncAlertMessage = "文件不是有效的 Chime 词库同步包（.chimesync）。"
+            }
+        } catch {
+            syncAlertTitle = "读取同步文件失败"
+            syncAlertMessage = error.localizedDescription
+        }
+        showSyncAlert = true
     }
 }

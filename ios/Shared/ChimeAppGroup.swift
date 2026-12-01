@@ -6,6 +6,7 @@ public enum ChimeAppGroup {
     public static let identifier = "group.app.tyrchen.chime"
     public static let voiceReadyNotificationName = "group.app.tyrchen.chime.voiceReady"
     public static let settingsChangedNotificationName = "group.app.tyrchen.chime.settingsChanged"
+    public static let habitsSyncedNotificationName = "group.app.tyrchen.chime.habitsSynced"
     public static let dictateURL = URL(string: "chime://dictate")!
 
     /// Shared App Group container URL when entitlements + Full Access permit access.
