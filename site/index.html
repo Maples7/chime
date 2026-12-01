@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Chime 拼音 — macOS Apple Silicon 端侧神经拼音与离线语音输入法</title>
-  <meta name="description" content="100% 离线、零遥测的 macOS 14+ Apple Silicon 中文神经拼音与双档离线双语语音输入法。键盘侧 BI-12L SOUP-50 + SNLM（139.6 MB / 逐键 13.1 ms）单模型盲测 94.06% / Tier-2 94.55%；语音侧支持 Wave 15 0.6B 标准版（460 MB）与 Mac Pro 1.7B 旗舰版（1.16 GB）一键切换，Deliver-75 达 75/75 满分，并支持 Mac ↔ iPhone .chimesync 词库同步。" />
+  <meta name="description" content="100% 离线、零遥测的 macOS 14+ Apple Silicon 中文神经拼音与双档离线双语语音输入法。键盘侧 BI-12L SOUP-50 + SNLM（139.6 MB / 逐键 13.1 ms）单模型盲测 94.06% / Tier-2 94.55%；语音侧支持 Wave 15 0.6B 标准版（460 MB）与 Mac Pro 1.7B 旗舰版（853 MB）一键切换，Deliver-75 达 75/75 满分，并支持 Mac ↔ iPhone .chimesync 词库同步。" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -35,7 +35,7 @@
           <p class="eyebrow" data-i18n="hero.eyebrow">macOS 14+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0</p>
           <h1 data-i18n="hero.title">139.6 MB 十二层 SNLM 单模型破 94%，+481 MB Tier-2 盲测冲上 94.55%。</h1>
           <p class="lead" data-i18n="hero.lead">
-            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法与双档离线语音引擎（Rust + Swift 6）。键盘侧基于 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>实现纯单模型盲测 <strong>94.06%</strong>，挂载 <strong>481 MB <code>14B-BI-16L</code></strong> Tier-2 达 <strong>94.55%</strong>（<code>MRR 0.9560</code>），支持 AirDrop <code>.chimesync</code> 跨设备同步个人词库；语音侧提供 <strong>Wave 15 标准版（0.6B · 460 MB）</strong> 与可选 <strong>Mac Pro 旗舰版（1.7B · 1.16 GB）</strong>一键切换，真实人声中英混说 <code>ASCEND</code> CER 低至 <strong>5.79%</strong>、<code>Deliver-75</code> 动作准确率 <strong>75/75 (100%)</strong>。
+            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法与双档离线语音引擎（Rust + Swift 6）。键盘侧基于 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>实现纯单模型盲测 <strong>94.06%</strong>，挂载 <strong>481 MB <code>14B-BI-16L</code></strong> Tier-2 达 <strong>94.55%</strong>（<code>MRR 0.9560</code>），支持 AirDrop <code>.chimesync</code> 跨设备同步个人词库；语音侧提供 <strong>Wave 15 标准版（0.6B · 460 MB）</strong> 与可选 <strong>Mac Pro 旗舰版（1.7B · 853 MB）</strong>一键切换，真实人声中英混说 <code>ASCEND</code> CER 低至 <strong>5.79%</strong>、<code>Deliver-75</code> 动作准确率 <strong>75/75 (100%)</strong>。
           </p>
           <div class="cta-row">
             <a class="btn btn-primary" id="dl-pkg" href="https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg">
@@ -109,7 +109,7 @@
           <p class="eyebrow" data-i18n="arch.eyebrow">BI-12L SNLM 拼音引擎 · EAGLE-1L 灰字 · &lt;500 MB Tier-2 · 双档离线双语语音</p>
           <h2 data-i18n="arch.title">端侧键盘拼音与双档离线语音协同架构</h2>
           <p data-i18n="arch.desc">
-            键盘侧通过 Born-Again + <code>Qwen3-14B-Base</code> 在线蒸馏权重融合（<code>SOUP-50</code>）与原生自归一化输出头（<code>SNLM</code>）将主力模型精简至 12 层 <code>139.6 MB</code>，并支持 <code>.chimesync</code> 离线词库快照跨设备同步；语音侧提供 <code>Wave 15 0.6B</code>（460 MB）与 <code>Mac Pro 1.7B</code>（1.16 GB）双档同模型两阶段引擎，并支持应用升级自动同步更新。
+            键盘侧通过 Born-Again + <code>Qwen3-14B-Base</code> 在线蒸馏权重融合（<code>SOUP-50</code>）与原生自归一化输出头（<code>SNLM</code>）将主力模型精简至 12 层 <code>139.6 MB</code>，并支持 <code>.chimesync</code> 离线词库快照跨设备同步；语音侧提供 <code>Wave 15 0.6B</code>（460 MB）与 <code>Mac Pro 1.7B</code>（853 MB）双档同模型两阶段引擎，并支持应用升级自动同步更新。
           </p>
         </div>
 
@@ -136,10 +136,10 @@
             </p>
           </article>
           <article class="arch-card">
-            <div class="arch-step">04 · Dual-Tier Voice: Wave 15 0.6B (460 MB) &amp; Pro 1.7B (1.16 GB)</div>
+            <div class="arch-step">04 · Dual-Tier Voice: Wave 15 0.6B (460 MB) &amp; Pro 1.7B (853 MB)</div>
             <h3 data-i18n="arch.c4Title">双档同模型两阶段离线语音：Deliver 75/75 满分与实声混说 2–3× 降错</h3>
             <p data-i18n="arch.c4Body">
-              默认 <strong>Wave 15 标准版（0.6B · 460 MB）</strong>由 <code>Pro 1.7B</code> 教师蒸馏并经联合编解码 QAT，真实人声中英混说 <code>ASCEND</code> CER 骤降至 <strong>8.10%</strong>；可选 <strong>Mac Pro 旗舰版（1.7B · 1.16 GB）</strong>更达 <strong>4.71%</strong> <code>FLEURS</code> 与 <strong>5.79%</strong> <code>ASCEND</code>。全系支持两阶段 <code>Chime Deliver Protocol v1</code>、终身 Phonetic RAG 与外挂双路 MLX LoRA。
+              默认 <strong>Wave 15 标准版（0.6B · 460 MB）</strong>由 <code>Pro 1.7B</code> 教师蒸馏并经联合编解码 QAT，真实人声中英混说 <code>ASCEND</code> CER 骤降至 <strong>8.10%</strong>；可选 <strong>Mac Pro 旗舰版（1.7B · 853 MB）</strong>更达 <strong>4.71%</strong> <code>FLEURS</code> 与 <strong>5.79%</strong> <code>ASCEND</code>。全系支持两阶段 <code>Chime Deliver Protocol v1</code>、终身 Phonetic RAG 与外挂双路 MLX LoRA。
             </p>
           </article>
         </div>
@@ -150,7 +150,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.22.1 · 键盘拼音 + 双档离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.23.0 · 键盘拼音 + 双档离线语音）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -292,7 +292,7 @@
               </tr>
               <tr>
                 <td><code>v0.21.0</code> · Wave 10 联合编解码 QAT + Modes H–M2 (<code>a8e8d4</code>)</td>
-                <td class="num">550 MB</td>
+                <td class="num">486 MB</td>
                 <td class="num">4.81%</td>
                 <td class="num">—</td>
                 <td class="num"><strong>0.85% / 98.7%</strong></td>
@@ -308,7 +308,7 @@
               </tr>
               <tr class="highlight">
                 <td><code>v0.22.0</code> · <strong>Mac Pro 旗舰版 1.7B</strong>（S2 Joint QAT <code>a4e8d4</code>）</td>
-                <td class="num"><strong>1.16 GB (.zip)</strong></td>
+                <td class="num"><strong>853 MB (.zip)</strong></td>
                 <td class="num"><strong>4.71%</strong></td>
                 <td class="num"><strong>5.79%</strong> (-3.0×)</td>
                 <td class="num">W12-Grad <strong>24/24</strong></td>
@@ -412,10 +412,10 @@
                 <h3>qwen3-asr-0.6b-a8e8d4-g64</h3>
                 <p class="pack-subtitle" data-i18n="p4.sub">默认推荐 · 100% 稳定标点与 0.85% 技术词 CER</p>
               </div>
-              <span class="pack-version" id="ver-voice">550 MB</span>
+              <span class="pack-version" id="ver-voice">486 MB</span>
             </div>
             <p class="pack-body" data-i18n="p4.body">
-              采用经过千锤百炼的 <code>Wave 10</code> 联合编解码 QAT（<code>a8e8d4-g64</code>，<strong>550 MB</strong>）：100% 稳定中文标点、双语技术词有偏置 CER 仅 <strong>0.85%</strong>、原生支持 <code>PR #33</code> 自动井号 ITN 与句首口误重说回退、零静音回声（<code>0/10</code>）。推荐在「偏好设置 → 语音输入」一键下载更新。
+              采用经过千锤百炼的 <code>Wave 10</code> 联合编解码 QAT（<code>a8e8d4-g64</code>，<strong>486 MB</strong>）：100% 稳定中文标点、双语技术词有偏置 CER 仅 <strong>0.85%</strong>、原生支持 <code>PR #33</code> 自动井号 ITN 与句首口误重说回退、零静音回声（<code>0/10</code>）。推荐在「偏好设置 → 语音输入」一键下载更新。
             </p>
             <ul class="pack-specs">
               <li><strong>model.safetensors</strong>: Audio 8-bit · Embed 8-bit · Decoder 4-bit (G64)</li>
@@ -424,7 +424,7 @@
             </ul>
             <div class="pack-footer">
               <a class="btn btn-primary btn-sm" id="dl-voice" href="https://github.com/tyrchen/chime/releases/latest/download/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip" data-i18n="packs.dlVoice">
-                下载标准版语音包 (550 MB)
+                下载标准版语音包 (486 MB)
               </a>
             </div>
           </article>
@@ -436,7 +436,7 @@
                 <h3>pro-1.7b-a4e8d4-g64</h3>
                 <p class="pack-subtitle" data-i18n="p5.sub">Mac 旗舰可选 · 极致口音与中英混说精度</p>
               </div>
-              <span class="pack-version" id="ver-voice-pro">1.16 GB</span>
+              <span class="pack-version" id="ver-voice-pro">853 MB</span>
             </div>
             <p class="pack-body" data-i18n="p5.body">
               基于 <code>Qwen3-ASR-1.7B</code> 联合编解码 QAT（S2），专为大内存 Apple Silicon Mac 打造：<code>FLEURS</code> CER 压至 <strong>4.71%</strong>、真实人声中英混说 <code>ASCEND</code> 低至 <strong>5.79%</strong>、<code>Deliver-75</code> <strong>75/75 (100%)</strong>（<code>5.04%</code> CER）且 <code>W12-Grad24</code> 达 <strong>24/24 满分</strong>。在「偏好设置 → 语音输入」中可随时一键切换。
@@ -448,7 +448,7 @@
             </ul>
             <div class="pack-footer">
               <a class="btn btn-primary btn-sm" id="dl-voice-pro" href="https://github.com/tyrchen/chime/releases/latest/download/chime-voice-pro-1.7b-a4e8d4-g64.zip" data-i18n="packs.dlVoicePro">
-                下载 Mac Pro 1.7B 语音包 (1.16 GB)
+                下载 Mac Pro 1.7B 语音包 (853 MB)
               </a>
             </div>
           </article>

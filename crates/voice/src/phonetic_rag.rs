@@ -477,6 +477,10 @@ impl DraftBilingualContext {
                 spoken_syls.push((syl.clone(), cjk_syllable_consonant(syl)));
             } else if let Some(dsyl) = digit_to_mandarin_fuzzy(c) {
                 spoken_syls.push((dsyl.to_string(), cjk_syllable_consonant(dsyl)));
+            } else if !spoken_syls.last().is_some_and(|(s, _)| s.is_empty()) {
+                // Insert a clause/token boundary marker so cross-lingual CJK windows never bridge
+                // across punctuation, spaces, or interleaved ASCII tokens.
+                spoken_syls.push((String::new(), None));
             }
         }
         Self {
@@ -514,6 +518,9 @@ impl DraftBilingualContext {
             let total = dlen + tlen;
             if self.spoken_syls.len() >= total {
                 for start in 0..=(self.spoken_syls.len() - total) {
+                    if (0..total).any(|k| self.spoken_syls[start + k].0.is_empty()) {
+                        continue;
+                    }
                     let digits_match =
                         (0..dlen).all(|k| self.spoken_syls[start + k].0 == entry.digit_syls[k]);
                     if !digits_match {
@@ -532,7 +539,10 @@ impl DraftBilingualContext {
 
         // 3. General English phonetic-skeleton fuzzy match with voicing fold (`p/b, t/d, k/g`) and
         //    Damerau-Levenshtein transposition (`Hydrogen` <-> `Hydrgen` / `Hyperion`, `postmortem`
-        //    <-> `postmodern`, `Colab` <-> `Collab`, `GitHub` <-> `GetHub`).
+        //    <-> `postmodern`, `Colab` <-> `Collab`, `GitHub` <-> `GetHub`), plus vowel-rich exact
+        //    skeleton recall (`Lyria` <-> `Laria` / `Learia`) and clause-bounded cross-lingual CJK
+        //    consonant-skeleton recall (`第八个` `tbk` <-> `debug` `tbk`, `克莱德` `klt` <->
+        //    `Clade` `klt`).
         if entry.alpha_raw.len() >= 4 && entry.alpha_skel.len() >= 3 {
             let target_folded = cross_lingual_voicing_fold(&entry.alpha_skel);
             let lead = target_folded.as_bytes()[0];
@@ -550,6 +560,30 @@ impl DraftBilingualContext {
                     usize::from(target_folded.len() >= 4)
                 };
                 if ascii_edit_distance(&w_folded, &target_folded) <= max_dist {
+                    return Some(1);
+                }
+            }
+            // Cross-lingual Mandarin homophone recall: require an exact contiguous 3+ consonant
+            // match within a single CJK clause (no punctuation/ASCII bridging) so `第八个` (`tbk`)
+            // recalls `debug` (`tbk`) and `克莱德` (`klt`) recalls `Clade` (`klt`) at tier 2.
+            if self.matches_cjk_consonant_skeleton(&target_folded) {
+                return Some(2);
+            }
+            return None;
+        }
+
+        // 3b. Vowel-rich English entities (`len >= 5`, `alpha_skel.len() == 2`, e.g. `Lyria` ->
+        //     `lr`): match ASCII ASR mishearings (`Laria`, `Learia`) that share the exact same
+        //     folded consonant skeleton and sit within edit distance `<= 2`.
+        if entry.alpha_raw.len() >= 5 && entry.alpha_skel.len() == 2 {
+            let target_folded = cross_lingual_voicing_fold(&entry.alpha_skel);
+            for (w, w_skel) in &self.ascii_words {
+                if w.len() < 4 || w_skel.len() != 2 {
+                    continue;
+                }
+                if cross_lingual_voicing_fold(w_skel) == target_folded
+                    && ascii_edit_distance(w, &entry.alpha_raw) <= 2
+                {
                     return Some(1);
                 }
             }
@@ -572,6 +606,24 @@ impl DraftBilingualContext {
             }
         }
         None
+    }
+
+    fn matches_cjk_consonant_skeleton(&self, target_folded: &str) -> bool {
+        let tlen = target_folded.len();
+        if tlen < 3 || self.spoken_syls.len() < tlen {
+            return false;
+        }
+        for start in 0..=(self.spoken_syls.len() - tlen) {
+            let window = &self.spoken_syls[start..start + tlen];
+            if window.iter().any(|(s, c)| s.is_empty() || c.is_none()) {
+                continue;
+            }
+            let cjk_skel: String = window.iter().filter_map(|(_, c)| *c).collect();
+            if cjk_skel == target_folded {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1441,6 +1493,40 @@ mod tests {
                 .retrieve_for_draft("打开我的手机看看。", 4)
                 .is_empty(),
             "must reject coda-drop (`手机` !-> `瘦金`) and onset mismatch (`打开` !-> `颜楷`)"
+        );
+
+        // Flight-recorder #264 / #321: clause-bounded cross-lingual Mandarin consonant-skeleton
+        // recall (`第八个` `tbk` -> `debug` `tbk`, `克莱德` `klt` -> `Clade` `klt`) and vowel-rich
+        // exact-skeleton recall (`Laria` / `Learia` -> `Lyria`), without bridging punctuation or
+        // firing on ordinary prose!
+        let dev_idx = PhoneticMemoryIndex::from_terms(["debug", "Clade", "Lyria", "commit"]);
+        assert_eq!(
+            dev_idx.retrieve_for_draft("你查看一下第八个，看看是怎么回事儿。", 4),
+            vec!["debug".to_string()]
+        );
+        assert_eq!(
+            dev_idx.retrieve_for_draft("把这个文档写到克莱德里面。", 4),
+            vec!["Clade".to_string()]
+        );
+        assert_eq!(
+            dev_idx.retrieve_for_draft("目前使用 Laria 3.5 去生成音乐。", 4),
+            vec!["Lyria".to_string()]
+        );
+        assert_eq!(
+            dev_idx.retrieve_for_draft("目前使用 Learia 3.5 去生成音乐。", 4),
+            vec!["Lyria".to_string()]
+        );
+        assert!(
+            dev_idx
+                .retrieve_for_draft("今天天气真不错，我们去公园散步吧。", 4)
+                .is_empty(),
+            "ordinary prose must not falsely recall English dev terms"
+        );
+        assert!(
+            dev_idx
+                .retrieve_for_draft("等一下，吧，个头很大。", 4)
+                .is_empty(),
+            "cross-lingual window must never bridge across punctuation (`等，吧，个` !-> `debug`)"
         );
     }
 }

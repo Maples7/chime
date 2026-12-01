@@ -309,6 +309,7 @@ def main() -> None:
     ap.add_argument("--model-size", choices=["0.6b", "1.7b"], default="1.7b")
     ap.add_argument("--backbone-ckpt", type=Path, default=None)
     ap.add_argument("--init-eagle-ckpt", type=Path, default=None, help="Warm-start from an existing eagle_draft_fp16.safetensors")
+    ap.add_argument("--init-eagle-hf", type=str, default="", help="Optional HF repo path to warm-start EAGLE draft weights from")
     ap.add_argument("--rollout-k", type=int, default=4, help="Multi-step TTT rollout depth (1..4)")
     ap.add_argument("--num-layers", type=int, default=1, help="Number of EAGLE draft transformer layers (1 or 2)")
     ap.add_argument("--hf-suffix", type=str, default="", help="Optional suffix appended to HF dir (e.g. -ttt4)")
@@ -391,7 +392,28 @@ def main() -> None:
     backbone.thinker.config.audio_start_token_id = int(sp["<|audio_start|>"])
     backbone.thinker.config.audio_end_token_id = int(sp["<|audio_end|>"])
     sd = load_file(str(ckpt), device=str(device))
-    backbone.thinker.load_state_dict({k: v.to(dtype=torch.bfloat16) for k, v in sd.items()}, strict=False)
+    # Auto-detect pruned decoder depth (e.g., Pro-Mini BI-20L) so layers 20..27 never remain unpruned!
+    ckpt_layer_indices = [
+        int(k.split(".")[2])
+        for k in sd.keys()
+        if k.startswith("model.layers.") and len(k.split(".")) > 2 and k.split(".")[2].isdigit()
+    ]
+    if ckpt_layer_indices:
+        n_ckpt_layers = max(ckpt_layer_indices) + 1
+        if n_ckpt_layers < len(backbone.thinker.model.layers):
+            new_layers = nn.ModuleList([backbone.thinker.model.layers[i] for i in range(n_ckpt_layers)])
+            for ni, lyr in enumerate(new_layers):
+                if hasattr(lyr, "self_attn") and hasattr(lyr.self_attn, "layer_idx"):
+                    lyr.self_attn.layer_idx = ni
+            backbone.thinker.model.layers = new_layers
+            backbone.thinker.config.text_config.num_hidden_layers = n_ckpt_layers
+            if hasattr(backbone.thinker.model, "config") and hasattr(backbone.thinker.model.config, "num_hidden_layers"):
+                backbone.thinker.model.config.num_hidden_layers = n_ckpt_layers
+            print(f"[EAGLE-{args.model_size}] Auto-sliced backbone decoder to {n_ckpt_layers} layers matching {ckpt.name}", flush=True)
+    clean_backbone_sd = {k: v.to(dtype=torch.bfloat16) for k, v in sd.items() if not k.startswith("lm_head.")}
+    b_missing, b_unexpected = backbone.thinker.load_state_dict(clean_backbone_sd, strict=False)
+    assert not b_unexpected, f"Unexpected backbone keys: {b_unexpected[:8]}"
+    assert all(k == "lm_head.weight" for k in b_missing), f"Missing backbone keys: {b_missing[:8]}"
     backbone.thinker.lm_head.weight = backbone.thinker.model.embed_tokens.weight
     backbone.eval()
     for p in backbone.parameters():
@@ -414,14 +436,17 @@ def main() -> None:
         eps=eps,
         num_layers=args.num_layers,
     ).to(device)
-    if args.init_eagle_ckpt is not None and args.init_eagle_ckpt.is_file():
-        esd = load_file(str(args.init_eagle_ckpt), device=str(device))
+    init_eagle_path = args.init_eagle_ckpt
+    if (init_eagle_path is None or not init_eagle_path.is_file()) and args.init_eagle_hf:
+        init_eagle_path = Path(hf_hub_download(HF_REPO, args.init_eagle_hf, local_dir=str(args.work_dir / "hf_cache")))
+    if init_eagle_path is not None and init_eagle_path.is_file():
+        esd = load_file(str(init_eagle_path), device=str(device))
         clean_esd = {
             (k[len("eagle.") :] if k.startswith("eagle.") else k): v.to(dtype=torch.float32)
             for k, v in esd.items()
         }
         missing, unexpected = eagle.load_state_dict(clean_esd, strict=False)
-        print(f"[EAGLE-{args.model_size}] Warm-started from {args.init_eagle_ckpt} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
+        print(f"[EAGLE-{args.model_size}] Warm-started from {init_eagle_path} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
     cos, sin = build_rope_cache(2048, head_dim, rope_theta, device)
     emb_w = backbone.thinker.model.embed_tokens.weight.detach()
     captured_h: List[torch.Tensor] = []
@@ -437,16 +462,9 @@ def main() -> None:
         orig = tok(text, add_special_tokens=False)["input_ids"]
         return [int(old_to_new_cpu[o]) for o in orig if 0 <= o < orig_vocab and int(old_to_new_cpu[o]) >= 0]
 
-    # Load audio + deliver corpora
+    # Load 100%-punctuated audio + deliver corpora (reusing punct_cure_cache.json when present)
     base_train, fleurs_eval = load_bilingual_corpora()
-    audio_pool = []
-    for it in base_train:
-        if "target_raw" not in it:
-            lang = str(it.get("lang", "Chinese"))
-            it["target_raw"] = f"language {lang}<asr_text>{str(it['raw_text']).strip()}"
-        tids = tok.encode(it["target_raw"], add_special_tokens=False)
-        if tids and all(t < orig_vocab and valid_vocab_mask_cpu[t] for t in tids):
-            audio_pool.append(it)
+    raw_audio_items: List[Dict] = list(base_train)
     for cand in [args.work_dir / "wave14_combined_audio_manifest.jsonl", args.work_dir / "wave13_combined_audio_manifest.jsonl"]:
         if cand.is_file():
             for ln in cand.read_text(encoding="utf-8").splitlines():
@@ -457,13 +475,28 @@ def main() -> None:
                 if not wp.is_file():
                     continue
                 w, sr = sf.read(str(wp), dtype="float32")
-                raw_txt = str(r["raw_text"]).strip()
-                lang = str(r.get("lang", "Chinese"))
-                tgt_raw = f"language {lang}<asr_text>{raw_txt}"
-                tids = tok.encode(tgt_raw, add_special_tokens=False)
-                if tids and all(t < orig_vocab and valid_vocab_mask_cpu[t] for t in tids):
-                    audio_pool.append({"audio": resample_to_16k(w, sr), "raw_text": raw_txt, "target_raw": tgt_raw, "lang": lang, "bias_terms": list(r.get("bias_terms", []))})
+                raw_audio_items.append(
+                    {
+                        "audio": resample_to_16k(w, sr),
+                        "raw_text": str(r["raw_text"]).strip(),
+                        "lang": str(r.get("lang", "Chinese")),
+                        "bias_terms": list(r.get("bias_terms", [])),
+                    }
+                )
             break
+    punct_cache = args.work_dir / "punct_cure_cache.json"
+    if punct_cache.is_file():
+        from train_asr_punct_cure import restore_missing_punctuation
+
+        restore_missing_punctuation(raw_audio_items, punct_cache, batch_size=64)
+    audio_pool = []
+    for it in raw_audio_items:
+        if "target_raw" not in it:
+            lang = str(it.get("lang", "Chinese"))
+            it["target_raw"] = f"language {lang}<asr_text>{str(it['raw_text']).strip()}"
+        tids = tok.encode(it["target_raw"], add_special_tokens=False)
+        if tids and all(t < orig_vocab and valid_vocab_mask_cpu[t] for t in tids):
+            audio_pool.append(it)
 
     def read_jsonl(p: Path) -> List[Dict]:
         return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()] if p.is_file() else []
@@ -611,7 +644,7 @@ def main() -> None:
         lr_cur = args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         opt.param_groups[0]["lr"] = lr_cur
         opt.zero_grad(set_to_none=True)
-        do_r2 = (args.init_eagle_ckpt is not None) or ((step > 200) and (rng.random() < 0.65))
+        do_r2 = (init_eagle_path is not None) or ((step > 200) and (rng.random() < 0.65))
         l_aud, a_aud = step_audio_batch(bsz=4, rollout2=do_r2)
         (0.55 * l_aud).backward()
         l_del, a_del = step_deliver_batch(bsz=8, rollout2=do_r2)

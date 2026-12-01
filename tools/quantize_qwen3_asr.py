@@ -84,7 +84,7 @@ def convert(
 
     for k, v in raw_weights.items():
         name = k[len("thinker.") :] if k.startswith("thinker.") else k
-        if name == "lm_head.weight":
+        if name in ("lm_head.weight", "lm_head.shared_embed.weight") or name.startswith("lm_head."):
             continue
         if "conv2d" in name and name.endswith(".weight") and v.ndim == 4:
             # PyTorch OIHW -> MLX OHWI
@@ -94,7 +94,7 @@ def convert(
             continue
 
         bits = should_quantize_group(name, v, audio_bits, embed_bits, decoder_bits)
-        if bits in (4, 8):
+        if bits in (3, 4, 6, 8):
             if v.shape[-1] % group_size != 0:
                 raise ValueError(f"Tensor {name} shape {v.shape} not divisible by group_size={group_size}")
             wq, scales, biases = quantize_weight(v, bits=bits, group_size=group_size)
@@ -207,9 +207,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Quantize Qwen3-ASR-0.6B for Chime MLX voice")
     parser.add_argument("--src", type=Path, required=True, help="Source HF Qwen3-ASR-0.6B directory")
     parser.add_argument("--out", type=Path, required=True, help="Output directory")
-    parser.add_argument("--audio-bits", type=int, choices=(4, 8, 16), default=4)
-    parser.add_argument("--embed-bits", type=int, choices=(4, 8, 16), default=8)
-    parser.add_argument("--decoder-bits", type=int, choices=(4, 8, 16), default=4)
+    parser.add_argument("--audio-bits", type=int, choices=(3, 4, 6, 8, 16), default=4)
+    parser.add_argument("--embed-bits", type=int, choices=(3, 4, 6, 8, 16), default=8)
+    parser.add_argument("--decoder-bits", type=int, choices=(3, 4, 6, 8, 16), default=4)
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--model-tag", type=str, default="", help="Human-readable wave/build tag (e.g. wave10-a8e8d4)")
     args = parser.parse_args()

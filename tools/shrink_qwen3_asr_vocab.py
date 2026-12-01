@@ -243,17 +243,18 @@ def main() -> None:
             ref_tokens = [str(x) for x in rv]
 
     voice_cfg = json.loads((args.src / "voice_config.json").read_text(encoding="utf-8"))
-    tok_cfg = json.loads((args.src / "tokenizer_config.json").read_text(encoding="utf-8"))
+    tok_cfg_path = args.src / "tokenizer_config.json"
+    tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8")) if tok_cfg_path.is_file() else {}
 
-    # Preserve all Qwen3-ASR special tokens declared in voice_config + tokenizer_config.
+    # Preserve all Qwen3-ASR special tokens declared in vocab.json, voice_config, and tokenizer_config.
     special_ids: Dict[str, int] = {
-        "<|endoftext|>": 151643,
-        "<|im_start|>": 151644,
-        "<|im_end|>": 151645,
-        "<|audio_start|>": int(voice_cfg.get("audio_start_token_id", 151669)),
-        "<|audio_end|>": int(voice_cfg.get("audio_end_token_id", 151670)),
-        "<|audio_pad|>": int(voice_cfg.get("audio_token_id", 151676)),
-        "<asr_text>": 151704,
+        "<|endoftext|>": int(src_vocab.get("<|endoftext|>", 151643)),
+        "<|im_start|>": int(src_vocab.get("<|im_start|>", 151644)),
+        "<|im_end|>": int(src_vocab.get("<|im_end|>", 151645)),
+        "<|audio_start|>": int(src_vocab.get("<|audio_start|>", voice_cfg.get("audio_start_token_id", 151669))),
+        "<|audio_end|>": int(src_vocab.get("<|audio_end|>", voice_cfg.get("audio_end_token_id", 151670))),
+        "<|audio_pad|>": int(src_vocab.get("<|audio_pad|>", voice_cfg.get("audio_token_id", 151676))),
+        "<asr_text>": int(src_vocab.get("<asr_text>", 151704)),
     }
     for id_str, entry in tok_cfg.get("added_tokens_decoder", {}).items():
         content = entry.get("content")
