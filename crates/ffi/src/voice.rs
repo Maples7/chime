@@ -356,7 +356,7 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
     let eng = h.engine.lock().unwrap_or_else(PoisonError::into_inner);
     let res = match eng.transcribe(&pcm, &prompt, 384) {
         Ok(raw) => InProcessVoiceResult {
-            text: clean_transcript_with_style(&raw, style),
+            text: chime_voice::deliver_single_utterance(&eng, &raw, &prompt, style),
             elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
             audio_ms,
             error: None,

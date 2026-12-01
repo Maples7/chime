@@ -24,11 +24,30 @@ final class BackgroundVoiceDaemon {
 
     private let keepaliveEngine = AVAudioEngine()
     private var silentSourceNode: AVAudioSourceNode?
+    private var inputTapInstalled: Bool = false
+    private let captureGate = CaptureGate()
     private var isCapturingSpeech: Bool = false
     private var captureStartDate: Date?
     private var lastActivityDate: Date = Date()
     private var lastLevelPushTime: TimeInterval = 0
     private var smoothedLevel: Float = 0
+
+    private final class CaptureGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var capturing = false
+
+        var isCapturing: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return capturing
+        }
+
+        func setCapturing(_ active: Bool) {
+            lock.lock()
+            capturing = active
+            lock.unlock()
+        }
+    }
 
     private var heartbeatTimer: Timer?
     private var startObserver: ChimeDarwinNotifier?
@@ -104,6 +123,10 @@ final class BackgroundVoiceDaemon {
     /// Temporarily yields audio capture while the foreground `DictationSheetView` records directly.
     func suspendForForegroundRecorder() {
         stopSpeechTapOnly()
+        if inputTapInstalled {
+            keepaliveEngine.inputNode.removeTap(onBus: 0)
+            inputTapInstalled = false
+        }
         if keepaliveEngine.isRunning {
             keepaliveEngine.stop()
         }
@@ -126,6 +149,10 @@ final class BackgroundVoiceDaemon {
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         stopSpeechTapOnly()
+        if inputTapInstalled {
+            keepaliveEngine.inputNode.removeTap(onBus: 0)
+            inputTapInstalled = false
+        }
         if keepaliveEngine.isRunning {
             keepaliveEngine.stop()
         }
@@ -158,6 +185,45 @@ final class BackgroundVoiceDaemon {
             keepaliveEngine.connect(node, to: keepaliveEngine.mainMixerNode, format: format)
             keepaliveEngine.mainMixerNode.outputVolume = 0.0
             silentSourceNode = node
+        }
+
+        // Pre-install the hardware microphone input tap WHILE IN FOREGROUND so iOS initializes
+        // `inputNode` before backgrounding. When idle (`!captureGate.isCapturing`), buffers are
+        // discarded in O(1); when `voiceBgStart` fires from WeChat/Notes, PCM flows immediately!
+        if !inputTapInstalled {
+            let inputNode = keepaliveEngine.inputNode
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            if hwFormat.sampleRate > 0, hwFormat.channelCount > 0,
+               let targetFormat = AVAudioFormat(
+                   commonFormat: .pcmFormatFloat32,
+                   sampleRate: 16_000,
+                   channels: 1,
+                   interleaved: false
+               )
+            {
+                let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
+                let backend = ChimeVoiceBackendFactory.shared
+                let gate = captureGate
+                inputNode.removeTap(onBus: 0)
+                Self.installNonisolatedTap(
+                    on: inputNode,
+                    hwFormat: hwFormat,
+                    converter: converter,
+                    targetFormat: targetFormat,
+                    gate: gate,
+                    onPCM: { chunk in
+                        Task {
+                            await backend.pushPCM(chunk)
+                        }
+                    },
+                    onLevel: { level in
+                        Task { @MainActor in
+                            BackgroundVoiceDaemon.shared.handleRemoteLevel(level)
+                        }
+                    }
+                )
+                inputTapInstalled = true
+            }
         }
 
         if !keepaliveEngine.isRunning {
@@ -213,43 +279,17 @@ final class BackgroundVoiceDaemon {
         await backend.resetAudio()
 
         do {
-            if !keepaliveEngine.isRunning {
+            if !keepaliveEngine.isRunning || !inputTapInstalled {
                 try startSilentAudioSession()
             }
-            let inputNode = keepaliveEngine.inputNode
-            let hwFormat = inputNode.outputFormat(forBus: 0)
-            guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0,
-                  let targetFormat = AVAudioFormat(
-                      commonFormat: .pcmFormatFloat32,
-                      sampleRate: 16_000,
-                      channels: 1,
-                      interleaved: false
-                  )
-            else {
-                publishState(phase: .error, errorMessage: "麦克风通道不可用")
+            guard inputTapInstalled else {
+                publishState(phase: .error, errorMessage: "麦克风通道不可用，请切回 Chime 重新激活")
                 return
             }
-            let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
-            inputNode.removeTap(onBus: 0)
-            Self.installNonisolatedTap(
-                on: inputNode,
-                hwFormat: hwFormat,
-                converter: converter,
-                targetFormat: targetFormat,
-                onPCM: { chunk in
-                    Task {
-                        await backend.pushPCM(chunk)
-                    }
-                },
-                onLevel: { level in
-                    Task { @MainActor in
-                        BackgroundVoiceDaemon.shared.handleRemoteLevel(level)
-                    }
-                }
-            )
             isCapturingSpeech = true
             captureStartDate = Date()
             smoothedLevel = 0
+            captureGate.setCapturing(true)
             phase = .listening
             publishState(phase: .listening, level: 0.08, elapsedSeconds: 0)
         } catch {
@@ -326,8 +366,8 @@ final class BackgroundVoiceDaemon {
     }
 
     private func stopSpeechTapOnly() {
+        captureGate.setCapturing(false)
         if isCapturingSpeech {
-            keepaliveEngine.inputNode.removeTap(onBus: 0)
             isCapturingSpeech = false
             smoothedLevel = 0
         }
@@ -357,10 +397,12 @@ final class BackgroundVoiceDaemon {
         hwFormat: AVAudioFormat,
         converter: AVAudioConverter?,
         targetFormat: AVAudioFormat,
+        gate: CaptureGate,
         onPCM: @escaping @Sendable ([Float]) -> Void,
         onLevel: @escaping @Sendable (Float) -> Void
     ) {
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, _ in
+            guard gate.isCapturing else { return }
             let samples = Self.convertTo16kMono(buffer: buffer, converter: converter, targetFormat: targetFormat)
             guard !samples.isEmpty else { return }
             let level = Self.computePerceptualLevel(samples)

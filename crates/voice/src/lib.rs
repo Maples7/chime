@@ -35,5 +35,5 @@ pub use crate::{
     protocol::{HostMsg, VoiceDebugTrace, WorkerMsg},
     session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},
-    worker::{DEFAULT_IDLE_EXIT_SECS, run_stdio_worker},
+    worker::{DEFAULT_IDLE_EXIT_SECS, deliver_single_utterance, run_stdio_worker},
 };
