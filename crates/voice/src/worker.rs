@@ -1530,6 +1530,62 @@ impl ActiveUtterance {
     }
 }
 
+/// Runs Pass 2 Chime Deliver Mode (self-correction, filler removal, punctuation & ITN polish) on
+/// a single Pass 1 draft for in-process mobile/embedded callers (`chime_voice_inprocess_flush`).
+#[must_use]
+pub fn deliver_single_utterance(
+    eng: &Qwen3AsrEngine,
+    raw_draft: &str,
+    system_prompt: &str,
+    style: VoiceOutputStyle,
+) -> String {
+    let draft = raw_draft.trim();
+    if draft.is_empty() {
+        return String::new();
+    }
+    if style == VoiceOutputStyle::Raw || !eng.supports_deliver_mode() {
+        return clean_transcript_with_style(draft, style);
+    }
+    let bias_terms: Vec<&str> = system_prompt
+        .lines()
+        .flat_map(|line| {
+            let body = line
+                .trim()
+                .strip_prefix("terms:")
+                .or_else(|| line.trim().strip_prefix("bias:"))
+                .unwrap_or(line.trim());
+            body.split([',', '，', ';', '；'])
+        })
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let rag_hits = if bias_terms.is_empty() {
+        Vec::new()
+    } else {
+        PhoneticMemoryIndex::from_terms(bias_terms).retrieve_for_draft(draft, 8)
+    };
+    let deliv_sys = build_deliver_system_prompt_with_rag(&rag_hits, "");
+    let max_tokens = (draft.chars().count() * 2 + 48).clamp(96, 512);
+    let deliv_raw = eng
+        .deliver_text(&deliv_sys, draft, max_tokens)
+        .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
+    match parse_deliver_output(&deliv_raw, false) {
+        DeliverAction::Append(body) | DeliverAction::Rewrite(body) => {
+            let safe_body = if is_severe_append_truncation(draft, body) {
+                clean_transcript_with_style(draft, VoiceOutputStyle::LightClean)
+            } else {
+                repair_doubled_char_hallucination(draft, body)
+            };
+            clean_deliver_residual_artifacts(&safe_body)
+        }
+        DeliverAction::Noop if should_allow_noop(draft) => String::new(),
+        DeliverAction::Noop => clean_deliver_residual_artifacts(&clean_transcript_with_style(
+            draft,
+            VoiceOutputStyle::LightClean,
+        )),
+    }
+}
+
 /// Entry point invoked by `Chime --voice-worker`. Reads frames from `stdin`, writes replies to
 /// `stdout`, and exits cleanly on `Shutdown`, EOF, or `idle_timeout`.
 ///

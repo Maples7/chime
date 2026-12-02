@@ -2,9 +2,14 @@
 //! flight-recorder debug logging, cross-modal phonetic repair learning, and `BI-12L` filler
 //! pruning.
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
+#[cfg(feature = "neural-mlx")]
+use std::time::Duration;
 
-use chime_lexicon::{Lexicon, UserStore};
+use chime_lexicon::Lexicon;
+#[cfg(feature = "neural-mlx")]
+use chime_lexicon::UserStore;
+#[cfg(feature = "neural-mlx")]
 use chime_neural::AsyncRerankHandle;
 
 use crate::{ChimeEngine, discover_installed_packs};
@@ -315,7 +320,7 @@ impl ChimeEngine {
             return trimmed.to_string();
         }
 
-        let mut text = strip_custom_voice_fillers(trimmed, &self.config.voice.custom_fillers);
+        let text = strip_custom_voice_fillers(trimmed, &self.config.voice.custom_fillers);
         // Native two-pass `mode: deliver` / Wave 3+ models already run unified bilingual
         // `PhoneticMemoryIndex` + zero-copy `.imepack` `PackDictRag` inside Pass 2 with full
         // acoustic grounding. Bypass legacy post-hoc `BI-12L` text-only homophone swapping so it
@@ -323,54 +328,62 @@ impl ChimeEngine {
         if native_written {
             return text;
         }
-        let Some(worker) = self.async_reranker.as_ref() else {
-            return text;
-        };
-
-        let mut running_ctx = self
-            .sessions
-            .iter()
-            .find(|s| s.id == session_id)
-            .map_or_default(|s| s.left_context.clone());
-
-        let run_legacy_filler_pruner = self.config.voice.output_style == "written_polish";
-        let sentences = split_voice_sentences(&text);
-        let mut polished = String::with_capacity(text.len());
-        for sent in sentences {
-            // 1. Acoustic-phonetic lexicon + lifetime personal memory homophone rescue: fixes OOV
-            //    ASR slips (`受精体 -> 瘦金体`, `圣下门 -> 上下文`) using BOTH lifetime
-            //    `user_store` entities AND installed `.imepack` dictionaries scored by `BI-12L`.
-            let rescued = rescue_lexicon_homophones_with_lm(
-                worker,
-                &self.lexicon,
-                &self.user_store,
-                &running_ctx,
-                sent,
-            );
-            let refined = if run_legacy_filler_pruner {
-                prune_sentence_fillers_with_lm(worker, &running_ctx, &rescued)
-            } else {
-                rescued
-            };
-            polished.push_str(&refined);
-            running_ctx.push_str(&refined);
-            if running_ctx.chars().count() > 128 {
-                let tail: String = running_ctx
-                    .chars()
-                    .rev()
-                    .take(128)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                running_ctx = tail;
-            }
-        }
-        text = polished;
-        if text.trim().is_empty() {
-            trimmed.to_string()
-        } else {
+        #[cfg(not(feature = "neural-mlx"))]
+        {
+            let _ = session_id;
             text
+        }
+        #[cfg(feature = "neural-mlx")]
+        {
+            let Some(worker) = self.async_reranker.as_ref() else {
+                return text;
+            };
+
+            let mut running_ctx = self
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .map_or_default(|s| s.left_context.clone());
+
+            let run_legacy_filler_pruner = self.config.voice.output_style == "written_polish";
+            let sentences = split_voice_sentences(&text);
+            let mut polished = String::with_capacity(text.len());
+            for sent in sentences {
+                // 1. Acoustic-phonetic lexicon + lifetime personal memory homophone rescue: fixes
+                //    OOV ASR slips (`受精体 -> 瘦金体`, `圣下门 -> 上下文`) using BOTH lifetime
+                //    `user_store` entities AND installed `.imepack` dictionaries scored by
+                //    `BI-12L`.
+                let rescued = rescue_lexicon_homophones_with_lm(
+                    worker,
+                    &self.lexicon,
+                    &self.user_store,
+                    &running_ctx,
+                    sent,
+                );
+                let refined = if run_legacy_filler_pruner {
+                    prune_sentence_fillers_with_lm(worker, &running_ctx, &rescued)
+                } else {
+                    rescued
+                };
+                polished.push_str(&refined);
+                running_ctx.push_str(&refined);
+                if running_ctx.chars().count() > 128 {
+                    let tail: String = running_ctx
+                        .chars()
+                        .rev()
+                        .take(128)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    running_ctx = tail;
+                }
+            }
+            if polished.trim().is_empty() {
+                trimmed.to_string()
+            } else {
+                polished
+            }
         }
     }
 }
@@ -931,6 +944,7 @@ pub(crate) fn strip_custom_voice_fillers(input: &str, custom_fillers: &str) -> S
 }
 
 /// Splits a transcript into sentence segments while preserving trailing terminators (`。？！\n`).
+#[cfg(feature = "neural-mlx")]
 fn split_voice_sentences(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -950,6 +964,7 @@ fn split_voice_sentences(text: &str) -> Vec<&str> {
 /// Generates single-edit deletion proposals for ambiguous spoken fillers (`那个`, `这个`, `就是`,
 /// `其实`, `然后`, `的话`) outside quotes so `BI-12L` can verify whether deleting them strictly
 /// lowers sentence perplexity.
+#[cfg(any(test, feature = "neural-mlx"))]
 pub(crate) fn generate_filler_deletion_proposals(sentence: &str) -> Vec<String> {
     const AMBIGUOUS_FILLERS: &[&str] = &["那个", "这个", "就是", "其实", "然后", "的话"];
     const FALSE_START_FIRST: &[&str] = &[
@@ -1046,6 +1061,7 @@ pub(crate) fn generate_filler_deletion_proposals(sentence: &str) -> Vec<String> 
 /// Generates phonetic homophone/near-homophone replacement proposals for OOV 2..=4 CJK spans
 /// using the loaded `Lexicon` (`core.imedict` + installed `.imepack` dictionaries), e.g.,
 /// `受精体 (shou jing ti)` -> `瘦金体 (shou jin ti)` or `一体字` -> `异体字`.
+#[cfg(feature = "neural-mlx")]
 fn build_personal_fuzzy_map(
     lexicon: &Lexicon,
     user_store: &UserStore,
@@ -1078,6 +1094,7 @@ fn build_personal_fuzzy_map(
 }
 
 #[allow(clippy::too_many_lines)]
+#[cfg(feature = "neural-mlx")]
 fn generate_lexicon_homophone_proposals(
     lexicon: &Lexicon,
     user_store: &UserStore,
@@ -1225,6 +1242,7 @@ fn generate_lexicon_homophone_proposals(
         .collect()
 }
 
+#[cfg(feature = "neural-mlx")]
 fn fold_mandarin_fuzzy_syllable(raw: &str) -> String {
     let mut s = raw.trim().to_ascii_lowercase();
     if let Some(rest) = s.strip_prefix("zh") {
@@ -1247,6 +1265,7 @@ fn fold_mandarin_fuzzy_syllable(raw: &str) -> String {
 /// Applies batched `BI-12L` contextual log-prob passes (`< 5 ms`) to rescue OOV acoustic homophones
 /// (`受精体 -> 瘦金体`, `一体字 -> 异体字`) using BOTH lifetime `user_store` personal memory and
 /// loaded `.imepack` dictionaries.
+#[cfg(feature = "neural-mlx")]
 fn rescue_lexicon_homophones_with_lm(
     worker: &AsyncRerankHandle,
     lexicon: &Lexicon,
@@ -1303,6 +1322,7 @@ fn rescue_lexicon_homophones_with_lm(
     current
 }
 
+#[cfg(feature = "neural-mlx")]
 fn prune_sentence_fillers_with_lm(
     worker: &AsyncRerankHandle,
     left_context: &str,

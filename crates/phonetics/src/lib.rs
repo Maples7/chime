@@ -16,7 +16,10 @@ pub use crate::{
         SyllableId, canonical_syllable, is_pinyin_initial, is_proper_syllable_prefix,
         is_valid_syllable, lookup_syllable, syllables_for_initial, unicode_chars_for_syllable,
     },
-    typo::{TypoEdit, generate_typo_variants, keyboard_substitution_cost},
+    typo::{
+        TouchKeyAlt, TouchKeyHint, TypoEdit, generate_touch_typo_variants, generate_typo_variants,
+        keyboard_substitution_cost,
+    },
 };
 
 /// Configurable fuzzy Pinyin equivalence flags.

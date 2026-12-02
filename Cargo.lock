@@ -195,6 +195,7 @@ version = "0.26.1"
 dependencies = [
  "chime-core",
  "chime-voice",
+ "mlx-rs",
  "serde",
  "serde_json",
 ]
@@ -755,8 +756,6 @@ dependencies = [
 [[package]]
 name = "mlx-sys"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da965f83ce211b80f9b681d9bbd6fa625fe6bb2e659ba7bc55dd95eea8d3b028"
 dependencies = [
  "bindgen",
  "cc",

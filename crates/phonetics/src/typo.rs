@@ -1,8 +1,137 @@
-//! `MacBook` QWERTY keyboard spatial proximity and transposition typo model.
+//! `MacBook` QWERTY keyboard spatial proximity and transposition typo model, plus iOS 2D
+//! touch-zone neighbor probability hints (`DES-359 §4.2`).
 
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::syllables::{SyllableId, lookup_syllable};
+
+/// Single alternative key produced by an on-screen 2D touch-zone Gaussian proximity model.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TouchKeyAlt {
+    /// Lowercase ASCII letter (`b'a'..=b'z'`) of the neighboring key.
+    pub key: u8,
+    /// Positive substitution cost relative to the primary key (lower = closer touch to this key).
+    pub cost: f32,
+}
+
+/// Per-keystroke 2D touch-zone hint carrying up to 3 nearest neighbor keys ordered by proximity.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TouchKeyHint {
+    /// Nearest neighbor alternatives with ascending substitution cost.
+    pub neighbors: SmallVec<[TouchKeyAlt; 3]>,
+}
+
+/// Generates plausible Mandarin syllable variants driven by per-position 2D touch-zone hints.
+///
+/// Unlike static QWERTY neighbor penalties, 2D touch hints carry actual thumb offset proximity
+/// `(dx, dy)` so a tap on the boundary between `i` and `o` (`cost ≈ 0.25`) recovers `ni` from `no`
+/// (or `de` from `da`) with far lower penalty than blind physical substitution.
+#[must_use]
+pub fn generate_touch_typo_variants(
+    token: &str,
+    hints: &[TouchKeyHint],
+) -> SmallVec<[(SyllableId, f32); 8]> {
+    let mut out: SmallVec<[(SyllableId, f32); 8]> = SmallVec::new();
+    let bytes = token.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 6
+        || hints.len() != bytes.len()
+        || !bytes.iter().all(u8::is_ascii_lowercase)
+        || hints.iter().all(|h| h.neighbors.is_empty())
+    {
+        return out;
+    }
+
+    let mut push_best = |id: SyllableId, cost: f32| {
+        if let Some(existing) = out.iter_mut().find(|(eid, _)| *eid == id) {
+            if cost < existing.1 {
+                existing.1 = cost;
+            }
+        } else if out.len() < 8 {
+            out.push((id, cost));
+        } else if let Some((max_i, (_, max_cost))) = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            && cost < *max_cost
+        {
+            out[max_i] = (id, cost);
+        }
+    };
+
+    let mut buf = bytes.to_vec();
+
+    // 1. Single-key 2D touch neighbor substitutions.
+    for (i, hint) in hints.iter().enumerate() {
+        let orig = buf[i];
+        for alt in &hint.neighbors {
+            let k = alt.key.to_ascii_lowercase();
+            if k == orig || !k.is_ascii_lowercase() || !alt.cost.is_finite() || alt.cost < 0.0 {
+                continue;
+            }
+            buf[i] = k;
+            if let Ok(cand) = std::str::from_utf8(&buf)
+                && let Some(id) = lookup_syllable(cand)
+            {
+                push_best(id, alt.cost);
+            }
+        }
+        buf[i] = orig;
+    }
+
+    // 2. Bounded dual-key 2D touch neighbor substitutions for rapid two-thumb drift when both taps
+    //    landed near key borders (`cost_i + cost_j <= 1.35`).
+    if bytes.len() >= 2 {
+        for i in 0..bytes.len() {
+            if hints[i].neighbors.is_empty() {
+                continue;
+            }
+            let orig_i = buf[i];
+            for alt_i in hints[i].neighbors.iter().take(2) {
+                let ki = alt_i.key.to_ascii_lowercase();
+                if ki == orig_i
+                    || !ki.is_ascii_lowercase()
+                    || !alt_i.cost.is_finite()
+                    || alt_i.cost < 0.0
+                    || alt_i.cost > 1.0
+                {
+                    continue;
+                }
+                buf[i] = ki;
+                for j in (i + 1)..bytes.len() {
+                    if hints[j].neighbors.is_empty() {
+                        continue;
+                    }
+                    let orig_j = buf[j];
+                    for alt_j in hints[j].neighbors.iter().take(2) {
+                        let kj = alt_j.key.to_ascii_lowercase();
+                        let combined = alt_i.cost + alt_j.cost;
+                        if kj == orig_j
+                            || !kj.is_ascii_lowercase()
+                            || !alt_j.cost.is_finite()
+                            || alt_j.cost < 0.0
+                            || combined > 1.35
+                        {
+                            continue;
+                        }
+                        buf[j] = kj;
+                        if let Ok(cand) = std::str::from_utf8(&buf)
+                            && let Some(id) = lookup_syllable(cand)
+                        {
+                            push_best(id, combined + 0.15);
+                        }
+                    }
+                    buf[j] = orig_j;
+                }
+            }
+            buf[i] = orig_i;
+        }
+    }
+
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    out
+}
 
 /// Kind of keystroke typo edit applied to recover a valid syllable.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -210,5 +339,31 @@ mod tests {
                 .iter()
                 .any(|(id, _)| canonical_syllable(*id) == "ni")
         );
+    }
+
+    #[test]
+    fn test_should_generate_2d_touch_typo_variants_with_low_spatial_cost() {
+        let hints = vec![
+            TouchKeyHint::default(),
+            TouchKeyHint {
+                neighbors: SmallVec::from_slice(&[
+                    TouchKeyAlt {
+                        key: b'i',
+                        cost: 0.22,
+                    },
+                    TouchKeyAlt {
+                        key: b'p',
+                        cost: 0.85,
+                    },
+                ]),
+            },
+        ];
+        let variants = generate_touch_typo_variants("no", &hints);
+        let ni = variants
+            .iter()
+            .find(|(id, _)| canonical_syllable(*id) == "ni")
+            .copied();
+        assert!(ni.is_some());
+        assert!(ni.is_some_and(|(_, cost)| (cost - 0.22).abs() < 1e-4));
     }
 }

@@ -6,13 +6,15 @@
 use std::{
     ffi::{CStr, c_char},
     path::PathBuf,
-    time::Duration,
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use chime_voice::{
-    DEFAULT_IDLE_EXIT_SECS, StartSessionRequest, VoiceCoordinator, VoiceOutputStyle,
-    run_stdio_worker,
+    DEFAULT_IDLE_EXIT_SECS, Qwen3AsrEngine, SAMPLE_RATE, StartSessionRequest, VoiceCoordinator,
+    VoiceOutputStyle, has_speech_energy, run_stdio_worker,
 };
+use serde::Serialize;
 
 use crate::{encode_json, ffi_guard, to_c_string};
 
@@ -223,5 +225,241 @@ pub unsafe extern "C" fn chime_voice_snapshot(voice: *mut ChimeVoiceHandle) -> *
         with_voice_ref(voice, std::ptr::null_mut(), |coord| {
             encode_json(&coord.take_snapshot())
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-process voice engine FFI (for iOS `Chime.app`, where `fork/exec` is
+// forbidden by sandbox Wall #2; `DES-359 §2 & §5.1`).
+// ---------------------------------------------------------------------------
+
+/// Thread-safe in-process MLX `Qwen3-ASR-0.6B` engine handle for iOS foreground dictation.
+#[derive(Debug)]
+pub struct ChimeInProcessVoiceHandle {
+    engine: Mutex<Qwen3AsrEngine>,
+    pcm_buffer: Mutex<Vec<f32>>,
+}
+
+#[derive(Debug, Serialize)]
+struct InProcessVoiceResult {
+    text: String,
+    elapsed_ms: u64,
+    audio_ms: u64,
+    error: Option<String>,
+}
+
+/// Loads `Qwen3-ASR-0.6B` in-process from `model_dir` (no `fork/exec`). Returns null if loading
+/// fails.
+///
+/// # Safety
+///
+/// `model_dir` must be a valid NUL-terminated UTF-8 path string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_inprocess_create(
+    model_dir: *const c_char,
+) -> *mut ChimeInProcessVoiceHandle {
+    // SAFETY: Caller contract.
+    let Some(dir) = (unsafe { opt_str(model_dir) }) else {
+        return std::ptr::null_mut();
+    };
+    match Qwen3AsrEngine::load_from_dir(PathBuf::from(dir).as_path()) {
+        Ok(engine) => {
+            engine.warmup();
+            Box::into_raw(Box::new(ChimeInProcessVoiceHandle {
+                engine: Mutex::new(engine),
+                pcm_buffer: Mutex::new(Vec::with_capacity(SAMPLE_RATE * 10)),
+            }))
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Appends `len` mono `16 kHz` `f32` PCM samples to the in-process voice buffer (capped at 120s).
+///
+/// # Safety
+///
+/// `handle` must be null or valid; `samples` must point to `len` readable `f32` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_inprocess_push_pcm(
+    handle: *mut ChimeInProcessVoiceHandle,
+    samples: *const f32,
+    len: usize,
+) {
+    if handle.is_null() || samples.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `len` readable samples.
+    let pcm = unsafe { std::slice::from_raw_parts(samples, len) };
+    // SAFETY: `handle` is valid and internally synchronized.
+    let h = unsafe { &*handle };
+    let mut buf = h.pcm_buffer.lock().unwrap_or_else(PoisonError::into_inner);
+    let max_samples = SAMPLE_RATE * 120;
+    let room = max_samples.saturating_sub(buf.len());
+    let take = room.min(pcm.len());
+    buf.extend_from_slice(&pcm[..take]);
+}
+
+/// Discards buffered PCM audio without unloading the resident in-process MLX model.
+///
+/// # Safety
+///
+/// `handle` must be null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_inprocess_reset(handle: *mut ChimeInProcessVoiceHandle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `handle` is valid and internally synchronized.
+    let h = unsafe { &*handle };
+    let mut buf = h.pcm_buffer.lock().unwrap_or_else(PoisonError::into_inner);
+    buf.clear();
+}
+
+/// Flushes accumulated PCM audio through in-process `Qwen3-ASR-0.6B`, returning JSON
+/// `{"text": "...", "elapsed_ms": N, "audio_ms": N, "error": null}`. Free with
+/// [`crate::chime_string_free`].
+///
+/// # Safety
+///
+/// `handle` must be valid; `system_prompt` and `output_style` may be null or valid NUL-terminated
+/// UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_inprocess_flush(
+    handle: *mut ChimeInProcessVoiceHandle,
+    system_prompt: *const c_char,
+    output_style: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return to_c_string(
+            &serde_json::to_string(&InProcessVoiceResult {
+                text: String::new(),
+                elapsed_ms: 0,
+                audio_ms: 0,
+                error: Some("voice handle is null".into()),
+            })
+            .unwrap_or_else(|_| "{}".into()),
+        );
+    }
+    // SAFETY: Caller contract.
+    let prompt = unsafe { opt_str(system_prompt) }.unwrap_or_default();
+    // SAFETY: Caller contract.
+    let style = unsafe { opt_str(output_style) }.map_or(VoiceOutputStyle::LightClean, |s| {
+        VoiceOutputStyle::from_config_str(&s)
+    });
+    // SAFETY: `handle` is valid and internally synchronized.
+    let h = unsafe { &*handle };
+    let mut pcm = {
+        let mut buf = h.pcm_buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *buf)
+    };
+    let audio_ms = (pcm.len() as u64).saturating_mul(1000) / (SAMPLE_RATE as u64);
+    if pcm.is_empty() || !has_speech_energy(&pcm) {
+        let res = InProcessVoiceResult {
+            text: String::new(),
+            elapsed_ms: 0,
+            audio_ms,
+            error: None,
+        };
+        return to_c_string(&serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()));
+    }
+    // Pad 200 ms trailing silence for clean punctuation closure.
+    pcm.resize(pcm.len() + SAMPLE_RATE / 5, 0.0);
+    let t0 = Instant::now();
+    let eng = h.engine.lock().unwrap_or_else(PoisonError::into_inner);
+    let res = match eng.transcribe(&pcm, &prompt, 384) {
+        Ok(raw) => InProcessVoiceResult {
+            text: chime_voice::deliver_single_utterance(&eng, &raw, &prompt, style),
+            elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            audio_ms,
+            error: None,
+        },
+        Err(e) => InProcessVoiceResult {
+            text: String::new(),
+            elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            audio_ms,
+            error: Some(e.to_string()),
+        },
+    };
+    to_c_string(&serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
+}
+
+/// Switches the MLX default compute device between Apple Accelerate CPU (`use_cpu = true`,
+/// legally permitted while an iOS app runs in background audio mode!) and Metal GPU
+/// (`use_cpu = false`, optimal for foreground dictation).
+///
+/// # Safety
+///
+/// Must not race with an in-flight `chime_voice_inprocess_flush` call on another thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_inprocess_set_cpu_mode(use_cpu: bool) -> bool {
+    let dev = if use_cpu {
+        mlx_rs::Device::cpu()
+    } else {
+        mlx_rs::Device::gpu()
+    };
+    // SAFETY: Caller serializes device changes through the Swift actor.
+    unsafe { mlx_rs::Device::set_default(&dev) }.is_ok()
+}
+
+/// Destroys an in-process voice handle and immediately reclaims resident MLX unified memory.
+///
+/// # Safety
+///
+/// `handle` must be null or an un-freed pointer returned by [`chime_voice_inprocess_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_inprocess_destroy(handle: *mut ChimeInProcessVoiceHandle) {
+    if !handle.is_null() {
+        // SAFETY: Allocated via `Box::into_raw`.
+        unsafe { drop(Box::from_raw(handle)) };
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod cpu_bg_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires local installed voice model and debug WAV"]
+    fn bench_cpu_vs_gpu_qwen3_asr_06b() {
+        let model_dir = format!(
+            "{}/Library/Application Support/Chime/voice-models/qwen3-asr-0.6b-a4e8d4-g64",
+            std::env::var("HOME").unwrap_or_default()
+        );
+        let wav_path = format!(
+            "{}/Library/Application Support/Chime/voice-debug/utt_1796101972132.wav",
+            std::env::var("HOME").unwrap_or_default()
+        );
+        let raw = std::fs::read(&wav_path).expect("wav");
+        let (chunks, _) = raw[44..].as_chunks::<2>();
+        let pcm: Vec<f32> = chunks
+            .iter()
+            .map(|&c| f32::from(i16::from_le_bytes(c)) / 32768.0)
+            .collect();
+
+        let eng = Qwen3AsrEngine::load_from_dir(std::path::Path::new(&model_dir)).expect("load");
+        eng.warmup();
+
+        // 1. GPU
+        unsafe { mlx_rs::Device::set_default(&mlx_rs::Device::gpu()) }.expect("gpu");
+        let t0 = Instant::now();
+        let gpu_txt = eng.transcribe(&pcm, "", 128).expect("gpu transcribe");
+        let gpu_ms = t0.elapsed().as_millis();
+
+        // 2. CPU (Accelerate AMX — background safe on iOS!)
+        unsafe { mlx_rs::Device::set_default(&mlx_rs::Device::cpu()) }.expect("cpu");
+        let t1 = Instant::now();
+        let cpu_txt = eng.transcribe(&pcm, "", 128).expect("cpu transcribe");
+        let cpu_ms = t1.elapsed().as_millis();
+
+        // 3. CPU warm second run
+        let t2 = Instant::now();
+        let cpu_txt2 = eng.transcribe(&pcm, "", 128).expect("cpu transcribe 2");
+        let cpu_ms2 = t2.elapsed().as_millis();
+
+        eprintln!("GPU ({gpu_ms} ms): {gpu_txt}");
+        eprintln!("CPU cold ({cpu_ms} ms): {cpu_txt}");
+        eprintln!("CPU warm ({cpu_ms2} ms): {cpu_txt2}");
+        assert_ne!(cpu_txt2, "");
     }
 }

@@ -983,6 +983,18 @@ impl UserStore {
         self.habits.len()
     }
 
+    /// Releases SQLite page cache and runs a passive WAL checkpoint to stay within iOS keyboard
+    /// extension Jetsam memory limits.
+    pub fn trim_memory(&self) {
+        if let Some(conn) = &self.conn {
+            let _ = conn.execute_batch(
+                "PRAGMA cache_size = -1024;
+                 PRAGMA shrink_memory;
+                 PRAGMA wal_checkpoint(PASSIVE);",
+            );
+        }
+    }
+
     /// Clears all learned personal word habits, negative feedback overrides, per-app affinities,
     /// and user bigrams from both RAM and `SQLite` WAL storage.
     pub fn clear_all(&mut self) {

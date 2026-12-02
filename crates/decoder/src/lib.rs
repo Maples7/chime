@@ -10,8 +10,9 @@ use std::collections::HashMap;
 
 use chime_lexicon::{Lexicon, UserStore, WordEntry};
 use chime_phonetics::{
-    CodeSwitchSignal, FuzzyConfig, ShuangpinScheme, SyllableId, classify_code_switch,
-    expand_shuangpin_initial, expand_shuangpin_pair, generate_typo_variants, lookup_syllable,
+    CodeSwitchSignal, FuzzyConfig, ShuangpinScheme, SyllableId, TouchKeyHint, classify_code_switch,
+    expand_shuangpin_initial, expand_shuangpin_pair, generate_touch_typo_variants,
+    generate_typo_variants, lookup_syllable,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -82,6 +83,9 @@ pub struct DecodeContext<'a> {
     pub english_auto_correct: bool,
     /// Current UNIX timestamp in seconds (for user habit decay).
     pub now_epoch_secs: u64,
+    /// Optional per-keystroke 2D touch-zone neighbor hints (`touch_hints.len() == raw_input.len()`
+    /// when supplied by a mobile touchscreen keyboard; empty on hardware keyboards).
+    pub touch_hints: &'a [TouchKeyHint],
 }
 
 impl Default for DecodeContext<'_> {
@@ -95,6 +99,7 @@ impl Default for DecodeContext<'_> {
             uppercase_triggers_english: true,
             english_auto_correct: true,
             now_epoch_secs: 0,
+            touch_hints: &[],
         }
     }
 }
@@ -359,6 +364,7 @@ impl LatticeDecoder {
             .as_ref()
             .is_some_and(|r| r.supports_final_rerank());
         let can_reuse = ctx.scheme == ShuangpinScheme::Full
+            && ctx.touch_hints.is_empty()
             && !has_final_reranker
             && !cache.raw_input.is_empty()
             && raw_input.len() > cache.raw_input.len()
@@ -1612,6 +1618,7 @@ impl LatticeDecoder {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn build_syllable_spans(
         lower: &str,
         ctx: &DecodeContext<'_>,
@@ -1622,6 +1629,9 @@ impl LatticeDecoder {
         let bytes = lower.as_bytes();
         let full_already_exact = n >= 10 && full_is_canonical;
         let mut spans: Vec<Vec<(usize, SyllableId, f32, MatchKind)>> = vec![Vec::new(); n];
+
+        let has_touch_hints =
+            ctx.touch_hints.len() == n && ctx.touch_hints.iter().any(|h| !h.neighbors.is_empty());
 
         let initial_mask = (ctx.scheme != ShuangpinScheme::Full)
             .then(|| chime_phonetics::shuangpin::shuangpin_initial_mask(ctx.scheme, bytes));
@@ -1636,6 +1646,39 @@ impl LatticeDecoder {
                         let canonical = chime_phonetics::canonical_syllable(id);
                         for (fid, pen) in ctx.fuzzy.expand(canonical) {
                             spans[i].push((i + 2, fid, -pen, MatchKind::Fuzzy));
+                        }
+                    }
+                    if has_touch_hints {
+                        // 2D touch neighbor recovery for Shuangpin pairs.
+                        for alt in &ctx.touch_hints[i].neighbors {
+                            let k = alt.key.to_ascii_lowercase();
+                            if k == bytes[i] || !alt.cost.is_finite() || alt.cost < 0.0 {
+                                continue;
+                            }
+                            let score = -(0.45 + alt.cost);
+                            for id in expand_shuangpin_pair(ctx.scheme, k, bytes[i + 1]) {
+                                if !spans[i]
+                                    .iter()
+                                    .any(|&(e, existing, _, _)| e == i + 2 && existing == id)
+                                {
+                                    spans[i].push((i + 2, id, score, MatchKind::TypoCorrected));
+                                }
+                            }
+                        }
+                        for alt in &ctx.touch_hints[i + 1].neighbors {
+                            let k = alt.key.to_ascii_lowercase();
+                            if k == bytes[i + 1] || !alt.cost.is_finite() || alt.cost < 0.0 {
+                                continue;
+                            }
+                            let score = -(0.45 + alt.cost);
+                            for id in expand_shuangpin_pair(ctx.scheme, bytes[i], k) {
+                                if !spans[i]
+                                    .iter()
+                                    .any(|&(e, existing, _, _)| e == i + 2 && existing == id)
+                                {
+                                    spans[i].push((i + 2, id, score, MatchKind::TypoCorrected));
+                                }
+                            }
                         }
                     }
                 }
@@ -1714,6 +1757,24 @@ impl LatticeDecoder {
                             .any(|&(e, existing, _, _)| e == i + len && existing == gem_id)
                     {
                         spans[i].push((i + len, gem_id, -0.85, MatchKind::TypoCorrected));
+                    }
+                }
+                if has_touch_hints && len <= 6 {
+                    let touch_base_pen = if is_exact_syl.is_some() { 0.55 } else { 0.35 };
+                    for (tid, tcost) in
+                        generate_touch_typo_variants(sub, &ctx.touch_hints[i..i + len])
+                    {
+                        let score = -(touch_base_pen + tcost);
+                        if let Some(existing) = spans[i]
+                            .iter_mut()
+                            .find(|(e, existing_id, _, _)| *e == i + len && *existing_id == tid)
+                        {
+                            if score > existing.2 {
+                                existing.2 = score;
+                            }
+                        } else {
+                            spans[i].push((i + len, tid, score, MatchKind::TypoCorrected));
+                        }
                     }
                 }
                 if len >= 2 && !full_already_exact {
@@ -2518,6 +2579,35 @@ mod tests {
             gui_cands[0].text, "GUI",
             "lowercase standalone gui should put Chinese char above GUI: {:?}",
             gui_cands[0].text
+        );
+    }
+
+    #[test]
+    fn test_should_recover_touch_neighbor_near_miss_with_2d_hints() {
+        let mut lex = Lexicon::with_builtin_seed();
+        lex.insert_pinyin_word("我的", "wo de", -2.10, false);
+        lex.insert_pinyin_word("我大", "wo da", -6.50, false);
+        lex.insert_pinyin_word("你好", "ni hao", -2.00, false);
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+
+        // User tapped `woda` intending `wode`, with thumb landing near the `a`/`e` boundary.
+        let mut hints = vec![TouchKeyHint::default(); 4];
+        hints[3] = TouchKeyHint {
+            neighbors: SmallVec::from_slice(&[chime_phonetics::TouchKeyAlt {
+                key: b'e',
+                cost: 0.20,
+            }]),
+        };
+        let ctx = DecodeContext {
+            touch_hints: &hints,
+            ..DecodeContext::default()
+        };
+        let cands = dec.decode("woda", &lex, &store, &ctx);
+        assert!(
+            cands.iter().take(3).any(|c| c.text == "我的"),
+            "2D touch hints should surface 我的 near top for near-miss woda: {cands:?}"
         );
     }
 

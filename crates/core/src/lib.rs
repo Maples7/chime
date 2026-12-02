@@ -18,22 +18,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chime_decoder::{
-    Candidate, DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind,
-    apply_anti_jitter_freeze_window, promote_top_completion_into_bar,
-};
+use chime_decoder::{Candidate, DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
+#[cfg(feature = "neural-mlx")]
+use chime_decoder::{apply_anti_jitter_freeze_window, promote_top_completion_into_bar};
 use chime_lexicon::{
     CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore,
     import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml, parse_scel_bytes,
     parse_tsv_dict,
 };
 pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
+#[cfg(feature = "neural-mlx")]
 use chime_neural::{
     AsyncRerankHandle, LoraMountSpec, RerankJob, RouteADecodeRequest, ScoringMode, Tier2Config,
 };
-use chime_phonetics::{
-    ShuangpinScheme, format_segmented_preedit, shuangpin::shuangpin_initial_mask,
-};
+#[cfg(feature = "neural-mlx")]
+use chime_phonetics::shuangpin::shuangpin_initial_mask;
+use chime_phonetics::{ShuangpinScheme, format_segmented_preedit};
+pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -67,6 +68,7 @@ pub enum EngineError {
     #[error(transparent)]
     Lexicon(#[from] chime_lexicon::LexiconError),
     /// Neural model load error.
+    #[cfg(feature = "neural-mlx")]
     #[error(transparent)]
     Neural(#[from] chime_neural::NeuralError),
     /// Personalization pack error.
@@ -181,6 +183,8 @@ struct InputSession {
     full_sentence_keys: String,
     /// Remaining unconsumed raw ASCII keys.
     raw_buffer: String,
+    /// Per-byte 2D touch-zone neighbor hints aligned 1:1 with `raw_buffer`.
+    touch_hints: Vec<TouchKeyHint>,
     left_context: String,
     last_committed_char: Option<char>,
     punctuation: PunctuationState,
@@ -200,6 +204,7 @@ struct InputSession {
     generation_id: u64,
     /// Timestamp of the previous keystroke recompute in the current composition (for burst-typing
     /// CPU throttling).
+    #[cfg(feature = "neural-mlx")]
     last_recompute_at: Option<Instant>,
     /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
     /// retype correction learning and unified rolling context.
@@ -217,6 +222,7 @@ impl InputSession {
             partial_prefix: String::new(),
             full_sentence_keys: String::new(),
             raw_buffer: String::new(),
+            touch_hints: Vec::new(),
             left_context: String::new(),
             last_committed_char: None,
             punctuation: PunctuationState::default(),
@@ -234,6 +240,7 @@ impl InputSession {
             en_suppressed_words: Vec::new(),
             decode_cache: IncrementalDecodeCache::default(),
             generation_id: 0,
+            #[cfg(feature = "neural-mlx")]
             last_recompute_at: None,
             last_voice_commit: None,
             last_voice_log_id: 0,
@@ -261,12 +268,16 @@ impl InputSession {
         self.partial_prefix.clear();
         self.full_sentence_keys.clear();
         self.raw_buffer.clear();
+        self.touch_hints.clear();
         self.all_candidates.clear();
         self.selected_global_idx = 0;
         self.grid_expanded = false;
         self.typo_rollback_prev_idx = None;
         self.decode_cache.clear();
-        self.last_recompute_at = None;
+        #[cfg(feature = "neural-mlx")]
+        {
+            self.last_recompute_at = None;
+        }
     }
 
     fn record_emitted_text(&mut self, emitted: &str) {
@@ -298,6 +309,7 @@ pub struct ChimeEngine {
     lexicon: Lexicon,
     user_store: UserStore,
     decoder: LatticeDecoder,
+    #[cfg(feature = "neural-mlx")]
     async_reranker: Option<AsyncRerankHandle>,
     installed_packs_count: usize,
     installed_packs_meta: Vec<InstalledPackSummary>,
@@ -331,6 +343,7 @@ impl ChimeEngine {
             lexicon: Lexicon::with_builtin_seed(),
             user_store: UserStore::new(),
             decoder: LatticeDecoder::new(),
+            #[cfg(feature = "neural-mlx")]
             async_reranker: None,
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
@@ -370,6 +383,7 @@ impl ChimeEngine {
             lexicon: Lexicon::with_builtin_seed(),
             user_store,
             decoder: LatticeDecoder::new(),
+            #[cfg(feature = "neural-mlx")]
             async_reranker: None,
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
@@ -405,6 +419,7 @@ impl ChimeEngine {
         if let Some(core_path) = core_dict_path {
             let _ = lex.mount_compiled_mmap(&core_path);
         }
+        #[cfg(feature = "neural-mlx")]
         let mut lora_specs: Vec<LoraMountSpec> = Vec::new();
         self.installed_packs_count = 0;
         self.installed_packs_meta.clear();
@@ -436,6 +451,7 @@ impl ChimeEngine {
                 if let Some(dp) = pack.dict_path {
                     let _ = lex.mount_compiled_mmap(&dp);
                 }
+                #[cfg(feature = "neural-mlx")]
                 if let Some(lp) = pack.lora_path {
                     lora_specs.push(LoraMountSpec {
                         id: eff_id,
@@ -455,23 +471,32 @@ impl ChimeEngine {
                 }
             }
 
-            let user_neural_dir = dir.join("neural");
-            let bundle_neural_dir = self.bundle_resources_dir.as_ref().map(|r| r.join("neural"));
-            let chosen_neural = if user_neural_dir.join("model.safetensors").exists() {
-                Some(user_neural_dir)
-            } else {
-                bundle_neural_dir.filter(|b| b.join("model.safetensors").exists())
-            };
-            if let Some(n_dir) = chosen_neural
-                && let Ok(worker) = AsyncRerankHandle::spawn_from_dir_with_loras(&n_dir, lora_specs)
+            #[cfg(feature = "neural-mlx")]
             {
-                self.decoder
-                    .set_reranker(Some(Box::new(MidpointPrefixAdapter {
-                        worker: worker.clone(),
-                    })));
-                self.async_reranker = Some(worker);
-                self.sync_tier2_worker();
-            } else {
+                let user_neural_dir = dir.join("neural");
+                let bundle_neural_dir =
+                    self.bundle_resources_dir.as_ref().map(|r| r.join("neural"));
+                let chosen_neural = if user_neural_dir.join("model.safetensors").exists() {
+                    Some(user_neural_dir)
+                } else {
+                    bundle_neural_dir.filter(|b| b.join("model.safetensors").exists())
+                };
+                if let Some(n_dir) = chosen_neural
+                    && let Ok(worker) =
+                        AsyncRerankHandle::spawn_from_dir_with_loras(&n_dir, lora_specs)
+                {
+                    self.decoder
+                        .set_reranker(Some(Box::new(MidpointPrefixAdapter {
+                            worker: worker.clone(),
+                        })));
+                    self.async_reranker = Some(worker);
+                    self.sync_tier2_worker();
+                } else {
+                    self.decoder.set_reranker(None);
+                }
+            }
+            #[cfg(not(feature = "neural-mlx"))]
+            {
                 self.decoder.set_reranker(None);
             }
         }
@@ -501,6 +526,7 @@ impl ChimeEngine {
         }
     }
 
+    #[cfg(feature = "neural-mlx")]
     fn sync_tier2_worker(&self) {
         let Some(worker) = &self.async_reranker else {
             return;
@@ -517,6 +543,10 @@ impl ChimeEngine {
         };
         let _ = worker.configure_tier2(target_dir.as_deref(), t2_cfg);
     }
+
+    #[cfg(not(feature = "neural-mlx"))]
+    #[allow(clippy::unused_self)]
+    const fn sync_tier2_worker(&self) {}
 
     /// Updates the runtime configuration and persists it if `app_support_dir` is configured.
     ///
@@ -550,24 +580,55 @@ impl ChimeEngine {
         let detected_t2 = self
             .resolve_tier2_dir(&self.config)
             .map_or_default(|p| p.display().to_string());
+        #[cfg(feature = "neural-mlx")]
+        let (neural_loaded, tier2_loaded, active_loras) = (
+            self.async_reranker.is_some(),
+            self.async_reranker
+                .as_ref()
+                .is_some_and(AsyncRerankHandle::has_tier2),
+            self.async_reranker
+                .as_ref()
+                .map_or(0, AsyncRerankHandle::lora_count),
+        );
+        #[cfg(not(feature = "neural-mlx"))]
+        let (neural_loaded, tier2_loaded, active_loras) = (false, false, 0);
+
         EngineStatus {
             scheme: self.config.scheme,
             pinyin_keys: self.lexicon.pinyin_key_count(),
             word_entries: self.lexicon.total_word_entries(),
             learned_habits: self.user_store.habit_count(),
-            neural_loaded: self.async_reranker.is_some(),
-            tier2_loaded: self
-                .async_reranker
-                .as_ref()
-                .is_some_and(AsyncRerankHandle::has_tier2),
+            neural_loaded,
+            tier2_loaded,
             tier2_model_dir: detected_t2,
             installed_packs: self.installed_packs_count,
-            active_loras: self
-                .async_reranker
-                .as_ref()
-                .map_or(0, AsyncRerankHandle::lora_count),
+            active_loras,
             pack_details: self.installed_packs_meta.clone(),
         }
+    }
+
+    /// Flushes transient caches, shrinks inactive session buffers, and trims `SQLite` page caches
+    /// in response to OS memory pressure (essential for iOS keyboard extension Jetsam headroom).
+    pub fn handle_memory_warning(&mut self) {
+        while self.sessions.len() > 2 {
+            self.sessions.pop_front();
+        }
+        for sess in &mut self.sessions {
+            sess.decode_cache.clear();
+            if !sess.is_composing() {
+                sess.all_candidates.clear();
+                sess.all_candidates.shrink_to_fit();
+                sess.touch_hints.clear();
+                sess.touch_hints.shrink_to_fit();
+            }
+            sess.en_suppressed_words.clear();
+            sess.en_suppressed_words.shrink_to_fit();
+        }
+        self.recent_entities.clear();
+        self.recent_entities.shrink_to_fit();
+        self.app_rolling_context.clear();
+        self.app_rolling_context.shrink_to_fit();
+        self.user_store.trim_memory();
     }
 
     /// Removes an installed `.imepack` cartridge directory by slug (`packs/<slug>.imepack`) and
@@ -741,6 +802,7 @@ impl ChimeEngine {
 
     /// Resets any active preedit buffer in `session_id`.
     pub fn reset_session(&mut self, session_id: u64) {
+        #[cfg(feature = "neural-mlx")]
         if let Some(worker) = &self.async_reranker {
             worker.cancel_in_flight_route_a();
         }
@@ -884,6 +946,15 @@ impl ChimeEngine {
 
     /// Polls completed asynchronous Stage-2 neural reranks and asynchronous Route A neural beam
     /// decodes, applying the Anti-Jitter Freeze Window before refreshing the candidate bar.
+    #[cfg(not(feature = "neural-mlx"))]
+    #[allow(clippy::unused_self)]
+    pub const fn poll_async_rerank(&mut self, _session_id: u64) -> Option<EngineResponse> {
+        None
+    }
+
+    /// Polls completed asynchronous Stage-2 neural reranks and asynchronous Route A neural beam
+    /// decodes, applying the Anti-Jitter Freeze Window before refreshing the candidate bar.
+    #[cfg(feature = "neural-mlx")]
     #[allow(clippy::too_many_lines)]
     pub fn poll_async_rerank(&mut self, session_id: u64) -> Option<EngineResponse> {
         let (results, route_a_results, ghost_results) = {
@@ -1031,11 +1102,22 @@ impl ChimeEngine {
     }
 
     /// Processes a single key event synchronously on the hot path.
-    #[allow(clippy::too_many_lines)]
     pub fn process_key(
         &mut self,
         session_id: u64,
         event: KeyEvent,
+        now_epoch_secs: u64,
+    ) -> EngineResponse {
+        self.process_key_with_touch_hint(session_id, event, TouchKeyHint::default(), now_epoch_secs)
+    }
+
+    /// Processes a single key event accompanied by a 2D touchscreen neighbor hint (`DES-359 §4.2`).
+    #[allow(clippy::too_many_lines)]
+    pub fn process_key_with_touch_hint(
+        &mut self,
+        session_id: u64,
+        event: KeyEvent,
+        touch_hint: TouchKeyHint,
         now_epoch_secs: u64,
     ) -> EngineResponse {
         // Opportunistically drain any finished Stage-2 rerank before handling the new key!
@@ -1142,6 +1224,7 @@ impl ChimeEngine {
         if starts_composing || continues_composing {
             let c = char::from(ch);
             self.sessions[idx].raw_buffer.push(c);
+            self.sessions[idx].touch_hints.push(touch_hint);
             self.sessions[idx].full_sentence_keys.push(c);
             return self.recompute_session(idx, now_epoch_secs);
         }
@@ -1268,6 +1351,7 @@ impl ChimeEngine {
             uppercase_triggers_english: self.config.uppercase_triggers_english,
             english_auto_correct: self.config.english_auto_correct,
             now_epoch_secs: 0,
+            touch_hints: &[],
         };
         self.decoder
             .decode(raw_input, &self.lexicon, &self.user_store, &ctx)
@@ -1313,6 +1397,7 @@ impl ChimeEngine {
                     self.sessions[idx].partial_prefix.pop();
                 } else {
                     self.sessions[idx].raw_buffer.pop();
+                    self.sessions[idx].touch_hints.pop();
                     self.sessions[idx].full_sentence_keys.pop();
                 }
                 return Some(self.recompute_session(idx, now_epoch_secs));
@@ -1503,6 +1588,30 @@ impl ChimeEngine {
         None
     }
 
+    #[cfg(feature = "neural-mlx")]
+    fn record_recompute_burst(&mut self, idx: usize, raw_len: usize) -> bool {
+        let now_inst = Instant::now();
+        let burst = self.sessions[idx].last_recompute_at.is_some_and(|prev| {
+            now_inst.saturating_duration_since(prev) < Duration::from_millis(180)
+        }) && raw_len >= 3;
+        self.sessions[idx].last_recompute_at = Some(now_inst);
+        burst
+    }
+
+    fn effective_left_context(&self, idx: usize) -> String {
+        let app_id = &self.sessions[idx].app_bundle_id;
+        let mut effective_left = self.sessions[idx].left_context.clone();
+        if effective_left.trim().is_empty()
+            && !app_id.is_empty()
+            && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
+            && Instant::now().saturating_duration_since(*ts) < Duration::from_secs(180)
+        {
+            effective_left.push_str(rolling);
+        }
+        effective_left.push_str(&self.sessions[idx].partial_prefix);
+        effective_left
+    }
+
     fn recompute_session(&mut self, idx: usize, now_epoch_secs: u64) -> EngineResponse {
         self.sessions[idx].generation_id = self.sessions[idx].generation_id.saturating_add(1);
         self.sessions[idx].selected_global_idx = 0;
@@ -1512,6 +1621,7 @@ impl ChimeEngine {
         self.sessions[idx].typo_rollback_prev_idx = None;
 
         if self.sessions[idx].raw_buffer.is_empty() {
+            #[cfg(feature = "neural-mlx")]
             if let Some(worker) = &self.async_reranker {
                 worker.cancel_in_flight_route_a();
             }
@@ -1532,22 +1642,12 @@ impl ChimeEngine {
         }
 
         let raw_clone = self.sessions[idx].raw_buffer.clone();
-        let now_inst = Instant::now();
-        let is_burst_typing = self.sessions[idx].last_recompute_at.is_some_and(|prev| {
-            now_inst.saturating_duration_since(prev) < Duration::from_millis(180)
-        }) && raw_clone.len() >= 3;
-        self.sessions[idx].last_recompute_at = Some(now_inst);
+        #[cfg(feature = "neural-mlx")]
+        let is_burst_typing = self.record_recompute_burst(idx, raw_clone.len());
         let app_clone = self.sessions[idx].app_bundle_id.clone();
-        let mut effective_left = self.sessions[idx].left_context.clone();
-        if effective_left.trim().is_empty()
-            && !app_clone.is_empty()
-            && let Some((rolling, ts)) = self.app_rolling_context.get(&app_clone)
-            && Instant::now().saturating_duration_since(*ts) < Duration::from_secs(180)
-        {
-            effective_left.push_str(rolling);
-        }
-        effective_left.push_str(&self.sessions[idx].partial_prefix);
+        let effective_left = self.effective_left_context(idx);
 
+        let touch_hints_clone = self.sessions[idx].touch_hints.clone();
         let ctx = DecodeContext {
             left_context: &effective_left,
             app_bundle_id: &app_clone,
@@ -1557,7 +1657,9 @@ impl ChimeEngine {
             uppercase_triggers_english: self.config.uppercase_triggers_english,
             english_auto_correct: self.config.english_auto_correct,
             now_epoch_secs,
+            touch_hints: &touch_hints_clone,
         };
+        #[cfg(feature = "neural-mlx")]
         let mut cands = self.decoder.decode_incremental(
             &raw_clone,
             &self.lexicon,
@@ -1565,7 +1667,16 @@ impl ChimeEngine {
             &ctx,
             &mut self.sessions[idx].decode_cache,
         );
+        #[cfg(not(feature = "neural-mlx"))]
+        let cands = self.decoder.decode_incremental(
+            &raw_clone,
+            &self.lexicon,
+            &self.user_store,
+            &ctx,
+            &mut self.sessions[idx].decode_cache,
+        );
 
+        #[cfg(feature = "neural-mlx")]
         if let Some(worker) = &self.async_reranker {
             match self.dispatch_route_a(
                 worker,
@@ -1620,6 +1731,7 @@ impl ChimeEngine {
         );
     }
 
+    #[cfg(feature = "neural-mlx")]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn dispatch_route_a(
         &self,
@@ -1792,6 +1904,7 @@ impl ChimeEngine {
         ))
     }
 
+    #[cfg(feature = "neural-mlx")]
     #[allow(clippy::too_many_arguments)]
     fn is_single_syllable_query(&self, lower_raw: &str) -> bool {
         if lower_raw.contains('\'') {
@@ -1810,6 +1923,7 @@ impl ChimeEngine {
         }
     }
 
+    #[cfg(feature = "neural-mlx")]
     #[allow(clippy::too_many_lines)]
     fn merge_route_a_candidates(
         &self,
@@ -1934,6 +2048,7 @@ impl ChimeEngine {
         merged_full
     }
 
+    #[cfg(feature = "neural-mlx")]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn rerank_candidates_with_budget(
         worker: &AsyncRerankHandle,
@@ -2172,10 +2287,13 @@ impl ChimeEngine {
                 .record_commit(&prefix_keys, &chosen.text, &app_id, now_epoch_secs);
             self.sessions[idx].partial_prefix.push_str(&chosen.text);
             self.sessions[idx].raw_buffer.drain(..consume);
+            let hint_consume = consume.min(self.sessions[idx].touch_hints.len());
+            self.sessions[idx].touch_hints.drain(..hint_consume);
             return self.recompute_session(idx, now_epoch_secs);
         }
 
         // Full completion of the sentence!
+        #[cfg(feature = "neural-mlx")]
         if let Some(worker) = &self.async_reranker {
             worker.cancel_in_flight_route_a();
         }
@@ -2410,6 +2528,7 @@ impl ChimeEngine {
         self.recent_entities.push_back((trimmed.to_string(), now));
     }
 
+    #[cfg(feature = "neural-mlx")]
     fn active_session_entities(&self) -> Vec<String> {
         let now = Instant::now();
         self.recent_entities
@@ -2419,6 +2538,7 @@ impl ChimeEngine {
             .collect()
     }
 
+    #[cfg(feature = "neural-mlx")]
     fn active_dynamic_entities(&self, now_epoch_secs: u64) -> Vec<(String, String, f32)> {
         let mut out = self.user_store.active_personal_entities(now_epoch_secs, 48);
         let overrides: HashMap<&str, &str> = HashMap::new();
@@ -2447,6 +2567,14 @@ impl ChimeEngine {
     /// Fires a non-blocking, lowest-priority post-commit neural ghost suggestion job (`EAGLE-1L`
     /// and `SmartPunctHead`) on the Metal GPU worker whenever no deterministic couplet/bigram ghost
     /// is already queued.
+    #[cfg(not(feature = "neural-mlx"))]
+    #[allow(clippy::unused_self)]
+    const fn maybe_dispatch_neural_ghost(&mut self, _idx: usize) {}
+
+    /// Fires a non-blocking, lowest-priority post-commit neural ghost suggestion job (`EAGLE-1L`
+    /// and `SmartPunctHead`) on the Metal GPU worker whenever no deterministic couplet/bigram ghost
+    /// is already queued.
+    #[cfg(feature = "neural-mlx")]
     fn maybe_dispatch_neural_ghost(&mut self, idx: usize) {
         let enable_eagle = self.config.neural_ghost_tab;
         let enable_smart_punct = self.config.smart_punct_ghost && self.config.chinese_punctuation;
@@ -2767,6 +2895,7 @@ fn is_cjk_hanzi(c: char) -> bool {
 /// Returns `true` when `lower_raw` ends with an incomplete `1..=5` letter Pinyin syllable prefix
 /// (such as `"zho"`, `"zhon"`, `"jintia"`, `"zhongg"`, `"xua"`, `"qion"`, `"nia"`) immediately
 /// following either the start of input or a canonically segmentable prefix.
+#[cfg(any(feature = "neural-mlx", test))]
 fn has_incomplete_syllable_tail(lower_raw: &str) -> bool {
     let n = lower_raw.len();
     if n == 0 || !lower_raw.bytes().all(|b| b.is_ascii_lowercase()) {
@@ -2802,6 +2931,7 @@ fn is_terminal_app(app_bundle_id: &str) -> bool {
     .any(|pat| lower.contains(pat))
 }
 
+#[cfg(feature = "neural-mlx")]
 enum RouteADispatch {
     Sync(Vec<Candidate>),
     PendingAsync,
@@ -2809,11 +2939,13 @@ enum RouteADispatch {
     NotEligible,
 }
 
+#[cfg(feature = "neural-mlx")]
 #[derive(Debug)]
 struct MidpointPrefixAdapter {
     worker: AsyncRerankHandle,
 }
 
+#[cfg(feature = "neural-mlx")]
 impl chime_decoder::NeuralReranker for MidpointPrefixAdapter {
     fn supports_final_rerank(&self) -> bool {
         false
@@ -3126,7 +3258,7 @@ mod tests {
                 name: "Demo Pack",
                 description: "Unit test pack",
                 version: "0.9.0",
-                routing: chime_neural::LoraRouting::Developer,
+                routing: crate::personalize::LoraRouting::Developer,
                 lora_scale: 1.0,
                 lexicon_tsv: None,
                 continuations_tsv: None,
@@ -3216,6 +3348,7 @@ mod tests {
         assert!(!r_term.handled);
     }
 
+    #[cfg(feature = "neural-mlx")]
     #[test]
     fn test_should_decode_with_route_a_constrained_neural_beam_in_engine() {
         let support = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
@@ -3508,6 +3641,40 @@ mod tests {
             !far_future_prompt.contains("你看看") && !far_future_prompt.contains("是不是"),
             "discourse stopwords should not pollute prompt: {far_future_prompt}"
         );
+    }
+
+    #[test]
+    fn test_should_apply_2d_touch_neighbor_hints_and_trim_on_memory_warning() {
+        let mut engine = ChimeEngine::new(ChimeConfig::default());
+        engine
+            .lexicon_mut()
+            .insert_pinyin_word("你好", "ni hao", -2.0, false);
+        let sid = engine.create_session("com.apple.MobileSMS");
+
+        // Tap `n`, then `o` with 2D touch neighbor `i` (cost 0.18), then `h`, `a`, `o`.
+        let _ = engine.process_key_with_touch_hint(sid, key(b'n', 0), TouchKeyHint::default(), 100);
+        let mut o_hint = TouchKeyHint::default();
+        o_hint.neighbors.push(TouchKeyAlt {
+            key: b'i',
+            cost: 0.18,
+        });
+        let _ = engine.process_key_with_touch_hint(sid, key(b'o', 0), o_hint, 100);
+        let _ = engine.process_key_with_touch_hint(sid, key(b'h', 0), TouchKeyHint::default(), 100);
+        let _ = engine.process_key_with_touch_hint(sid, key(b'a', 0), TouchKeyHint::default(), 100);
+        let resp =
+            engine.process_key_with_touch_hint(sid, key(b'o', 0), TouchKeyHint::default(), 100);
+        assert!(
+            resp.candidates.iter().take(3).any(|c| c.text == "你好"),
+            "expected 你好 in top-3 for touch-hinted `nohao`, got {:?}",
+            resp.candidates
+        );
+
+        // Verify memory-warning trims excess inactive sessions without crashing active typing.
+        for _ in 0..5 {
+            let _ = engine.create_session("com.apple.mobilesafari");
+        }
+        engine.handle_memory_warning();
+        assert!(engine.sessions.len() <= 2);
     }
 
     #[test]

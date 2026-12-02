@@ -10,9 +10,25 @@ use std::{
 use chime_lexicon::{
     CompiledDictBuilder, Lexicon, TypingSample, annotate_chinese_word, parse_tsv_dict,
 };
-use chime_neural::LoraRouting;
+#[cfg(feature = "neural-mlx")]
+pub use chime_neural::LoraRouting;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Dynamic context and host-application routing policy for a mounted `LoRA` adapter
+/// (wire-compatible mirror of `chime_neural::LoraRouting` when built without `neural-mlx`).
+#[cfg(not(feature = "neural-mlx"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoraRouting {
+    /// Always active at `base_scale` across every app and context.
+    #[default]
+    Always,
+    /// Full `base_scale` in terminals, IDEs, and bilingual code-switching.
+    Developer,
+    /// Full `base_scale` when classical poetry/prose cues appear.
+    Classical,
+}
 
 use crate::sanitize::{SanitizeReport, sanitize_corpus_text};
 

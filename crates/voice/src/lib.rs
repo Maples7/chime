@@ -40,5 +40,5 @@ pub use crate::{
     session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},
     vad::{CausalMelVad, VadFrame, VadStreamState, VadTrimStats, discover_vad_model_path},
-    worker::{DEFAULT_IDLE_EXIT_SECS, run_stdio_worker},
+    worker::{DEFAULT_IDLE_EXIT_SECS, deliver_single_utterance, run_stdio_worker},
 };

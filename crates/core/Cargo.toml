@@ -9,10 +9,14 @@ description = "Session state machine, smart punctuation, paging, neural async co
 [lints]
 workspace = true
 
+[features]
+default = ["neural-mlx"]
+neural-mlx = ["dep:chime-neural"]
+
 [dependencies]
 chime-decoder = { workspace = true }
 chime-lexicon = { workspace = true }
-chime-neural = { workspace = true }
+chime-neural = { workspace = true, optional = true }
 chime-phonetics = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

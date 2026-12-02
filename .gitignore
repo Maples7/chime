@@ -12,3 +12,7 @@ __pycache__/
 *.scel
 private-*
 personal-*
+/ios/Frameworks
+/ios/Chime.xcodeproj
+/ios/Resources/core.imedict
+/ios/Resources/mlx.metallib

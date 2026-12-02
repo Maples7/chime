@@ -1,0 +1,736 @@
+import UIKit
+
+/// Pure UIKit 26-key QWERTY + Number (`123`) + Symbol (`#+=`) keyboard view with:
+/// - 2D touchscreen `(dx, dy)` Gaussian neighbor calculation (`DES-359 §4.2`)
+/// - Spacebar long-press trackpad cursor sliding
+/// - Long-press Backspace repeat + accelerated word deletion
+/// - Light haptic feedback & automatic light/dark trait adaptation
+@MainActor
+final class QwertyKeyboardView: UIView {
+    enum Page {
+        case letters
+        case numbers
+        case symbols
+    }
+
+    enum ShiftState {
+        case off
+        case shifted
+        case capsLock
+    }
+
+    struct KeySpec {
+        enum Kind: Equatable {
+            case letter(String)
+            case symbol(String)
+            case shift
+            case backspace
+            case switchPage(Page, String)
+            case globe
+            case toggleChineseEnglish
+            case space
+            case returnKey
+        }
+
+        let label: String
+        let kind: Kind
+        let widthWeight: CGFloat
+    }
+
+    var onLetterTap: ((_ ascii: UInt8, _ shifted: Bool, _ neighbors: [ChimeTouchNeighbor]) -> Void)?
+    var onSymbolTap: ((_ text: String) -> Void)?
+    var onSpaceTap: (() -> Void)?
+    var onReturnTap: (() -> Void)?
+    var onBackspaceTap: ((_ deleteWord: Bool) -> Void)?
+    var onGlobeTap: (() -> Void)?
+    var onToggleChineseEnglish: (() -> Void)?
+    var onCursorSlide: ((_ characterOffset: Int) -> Void)?
+
+    var hapticsEnabled: Bool = true
+    var needsGlobeKey: Bool = true {
+        didSet {
+            if oldValue != needsGlobeKey {
+                rebuildKeys()
+            }
+        }
+    }
+    var isEnglishMode: Bool = false {
+        didSet {
+            if oldValue != isEnglishMode {
+                updateDynamicLabels()
+            }
+        }
+    }
+    var isChinesePunctuation: Bool = true {
+        didSet {
+            if oldValue != isChinesePunctuation && currentPage != .letters {
+                rebuildKeys()
+            }
+        }
+    }
+    var returnKeyTitle: String = "换行" {
+        didSet {
+            if oldValue != returnKeyTitle {
+                updateDynamicLabels()
+            }
+        }
+    }
+
+    private var currentPage: Page = .letters
+    private var shiftState: ShiftState = .off
+    private var lastShiftTapTime: TimeInterval = 0
+
+    private final class KeyCapView: UIView {
+        let spec: KeySpec
+        let label = UILabel()
+        let iconView = UIImageView()
+
+        init(spec: KeySpec) {
+            self.spec = spec
+            super.init(frame: .zero)
+            layer.cornerRadius = 6
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOffset = CGSize(width: 0, height: 1)
+            layer.shadowRadius = 0
+            layer.shadowOpacity = 0.28
+            isUserInteractionEnabled = false
+
+            label.textAlignment = .center
+            label.adjustsFontSizeToFitWidth = true
+            label.minimumScaleFactor = 0.72
+            addSubview(label)
+
+            iconView.contentMode = .scaleAspectFit
+            addSubview(iconView)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) is not supported")
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
+            label.frame = bounds.insetBy(dx: 2, dy: 2)
+            let iconSide = min(bounds.width, bounds.height) * 0.48
+            iconView.frame = CGRect(
+                x: (bounds.width - iconSide) * 0.5,
+                y: (bounds.height - iconSide) * 0.5,
+                width: iconSide,
+                height: iconSide
+            )
+        }
+    }
+
+    private var keyCaps: [KeyCapView] = []
+    private var rowSpecs: [[KeySpec]] = []
+    private var normalLetterBg: UIColor = .white
+    private var normalActionBg: UIColor = UIColor(red: 0.68, green: 0.71, blue: 0.76, alpha: 1.0)
+    private var pressedBg: UIColor = UIColor(white: 0.82, alpha: 1.0)
+
+    // Key pop-up preview bubble
+    private let popupBubble = UILabel()
+
+    // Multi-touch rollover tracking (enables native two-thumb overlapping typing)
+    private struct TrackedTouch {
+        var cap: KeyCapView
+        var startPoint: CGPoint
+        var lastPoint: CGPoint
+        var committedEarly: Bool = false
+    }
+    private var trackedTouches: [UITouch: TrackedTouch] = [:]
+    private weak var spaceTrackpadTouch: UITouch?
+    private weak var backspaceTouch: UITouch?
+
+    // Backspace repeat timer
+    private var backspaceTimer: Timer?
+    private var backspaceTickCount: Int = 0
+
+    // Spacebar trackpad cursor slide
+    private var spaceTrackpadTimer: Timer?
+    private var isSpaceTrackpadActive: Bool = false
+    private var spaceTrackpadAnchorX: CGFloat = 0
+
+    // Single reusable haptic generator (zero per-tap allocation)
+    private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        impactGenerator.prepare()
+        setupPopupBubble()
+        rebuildKeys()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            self.applyTheme()
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private func setupPopupBubble() {
+        popupBubble.textAlignment = .center
+        popupBubble.font = .systemFont(ofSize: 28, weight: .regular)
+        popupBubble.layer.cornerRadius = 8
+        popupBubble.layer.masksToBounds = true
+        popupBubble.layer.borderWidth = 0.5
+        popupBubble.isHidden = true
+        popupBubble.isUserInteractionEnabled = false
+        addSubview(popupBubble)
+    }
+
+    private func buildRowSpecs() -> [[KeySpec]] {
+        let bottomRow: [KeySpec] = {
+            var row: [KeySpec] = []
+            switch currentPage {
+            case .letters:
+                row.append(KeySpec(label: "123", kind: .switchPage(.numbers, "123"), widthWeight: 1.35))
+            case .numbers, .symbols:
+                row.append(KeySpec(label: "ABC", kind: .switchPage(.letters, "ABC"), widthWeight: 1.35))
+            }
+            if needsGlobeKey {
+                row.append(KeySpec(label: "", kind: .globe, widthWeight: 1.15))
+            }
+            row.append(KeySpec(label: isEnglishMode ? "中" : "En", kind: .toggleChineseEnglish, widthWeight: 1.15))
+            row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 4.35 : 5.5))
+            row.append(KeySpec(label: returnKeyTitle, kind: .returnKey, widthWeight: 2.0))
+            return row
+        }()
+
+        switch currentPage {
+        case .letters:
+            let r0 = ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"].map {
+                KeySpec(label: $0, kind: .letter($0), widthWeight: 1.0)
+            }
+            let r1 = ["a", "s", "d", "f", "g", "h", "j", "k", "l"].map {
+                KeySpec(label: $0, kind: .letter($0), widthWeight: 1.0)
+            }
+            var r2: [KeySpec] = [KeySpec(label: "", kind: .shift, widthWeight: 1.45)]
+            r2.append(contentsOf: ["z", "x", "c", "v", "b", "n", "m"].map {
+                KeySpec(label: $0, kind: .letter($0), widthWeight: 1.0)
+            })
+            r2.append(KeySpec(label: "", kind: .backspace, widthWeight: 1.45))
+            return [r0, r1, r2, bottomRow]
+
+        case .numbers:
+            let r0 = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"].map {
+                KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0)
+            }
+            let r1Chars = isChinesePunctuation
+                ? ["-", "/", "：", "；", "（", "）", "¥", "@", "“", "”"]
+                : ["-", "/", ":", ";", "(", ")", "$", "&", "@", "\""]
+            let r1 = r1Chars.map { KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0) }
+            let r2Chars = isChinesePunctuation
+                ? ["。", "，", "、", "？", "！", "…"]
+                : [".", ",", "?", "!", "'", "\""]
+            var r2: [KeySpec] = [KeySpec(label: "#+=", kind: .switchPage(.symbols, "#+="), widthWeight: 1.5)]
+            r2.append(contentsOf: r2Chars.map { KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.15) })
+            r2.append(KeySpec(label: "", kind: .backspace, widthWeight: 1.5))
+            return [r0, r1, r2, bottomRow]
+
+        case .symbols:
+            let r0 = ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="].map {
+                KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0)
+            }
+            let r1 = ["_", "\\", "|", "~", "<", ">", "€", "£", "•", "·"].map {
+                KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0)
+            }
+            let r2Chars = ["「", "」", "《", "》", "【", "】"]
+            var r2: [KeySpec] = [KeySpec(label: "123", kind: .switchPage(.numbers, "123"), widthWeight: 1.5)]
+            r2.append(contentsOf: r2Chars.map { KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.15) })
+            r2.append(KeySpec(label: "", kind: .backspace, widthWeight: 1.5))
+            return [r0, r1, r2, bottomRow]
+        }
+    }
+
+    private func rebuildKeys() {
+        stopBackspaceRepeat()
+        cancelSpaceTrackpadTimer()
+        isSpaceTrackpadActive = false
+        trackedTouches.removeAll(keepingCapacity: true)
+        spaceTrackpadTouch = nil
+        backspaceTouch = nil
+        hidePopup()
+        for cap in keyCaps {
+            cap.removeFromSuperview()
+        }
+        keyCaps.removeAll(keepingCapacity: true)
+        rowSpecs = buildRowSpecs()
+
+        for row in rowSpecs {
+            for spec in row {
+                let cap = KeyCapView(spec: spec)
+                addSubview(cap)
+                keyCaps.append(cap)
+            }
+        }
+        bringSubviewToFront(popupBubble)
+        applyTheme()
+        updateDynamicLabels()
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let hPad: CGFloat = 3
+        let vPad: CGFloat = 6
+        let keyGapX: CGFloat = 5
+        let keyGapY: CGFloat = 10
+        let rows = rowSpecs.count
+        guard rows > 0, bounds.width > 0, bounds.height > 0 else { return }
+
+        let usableHeight = bounds.height - vPad * 2 - keyGapY * CGFloat(rows - 1)
+        let rowHeight = max(36, usableHeight / CGFloat(rows))
+
+        var capIndex = 0
+        for (rIdx, row) in rowSpecs.enumerated() {
+            let totalWeight = row.reduce(CGFloat(0)) { $0 + $1.widthWeight }
+            // Row 1 on QWERTY (9 keys: A..L) gets classic centered half-key side inset.
+            let isQwertyHomeRow = currentPage == .letters && rIdx == 1
+            let extraSideInset: CGFloat = isQwertyHomeRow ? (bounds.width * 0.048) : 0
+            let rowLeft = hPad + extraSideInset
+            let rowWidth = bounds.width - (hPad + extraSideInset) * 2
+            let totalGaps = keyGapX * CGFloat(max(0, row.count - 1))
+            let unitWidth = (rowWidth - totalGaps) / max(1, totalWeight)
+            let y = vPad + CGFloat(rIdx) * (rowHeight + keyGapY)
+
+            var x = rowLeft
+            for spec in row {
+                let w = unitWidth * spec.widthWeight
+                if capIndex < keyCaps.count {
+                    keyCaps[capIndex].frame = CGRect(x: x, y: y, width: w, height: rowHeight)
+                }
+                x += w + keyGapX
+                capIndex += 1
+            }
+        }
+    }
+
+    private func baseBackgroundColor(for cap: KeyCapView) -> UIColor {
+        switch cap.spec.kind {
+        case .letter, .symbol, .space:
+            return normalLetterBg
+        case .returnKey:
+            return .systemBlue
+        case .shift:
+            return (shiftState == .off) ? normalActionBg : normalLetterBg
+        default:
+            return normalActionBg
+        }
+    }
+
+    private func applyTheme() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        backgroundColor = .clear
+
+        normalLetterBg = isDark ? UIColor(white: 0.36, alpha: 1.0) : .white
+        normalActionBg = isDark ? UIColor(white: 0.24, alpha: 1.0) : UIColor(red: 0.68, green: 0.71, blue: 0.76, alpha: 1.0)
+        pressedBg = isDark ? UIColor(white: 0.50, alpha: 1.0) : UIColor(white: 0.84, alpha: 1.0)
+        let fg: UIColor = isDark ? .white : .label
+
+        popupBubble.backgroundColor = normalLetterBg
+        popupBubble.textColor = fg
+        popupBubble.layer.borderColor = (isDark ? UIColor.white : UIColor.black).withAlphaComponent(0.18).cgColor
+
+        for cap in keyCaps {
+            cap.backgroundColor = baseBackgroundColor(for: cap)
+            switch cap.spec.kind {
+            case .returnKey:
+                cap.label.textColor = .white
+                cap.iconView.tintColor = .white
+            case .shift:
+                cap.iconView.tintColor = (shiftState == .off) ? fg : (isDark ? .white : .black)
+            default:
+                cap.label.textColor = fg
+                cap.iconView.tintColor = fg
+            }
+        }
+    }
+
+    private func updateDynamicLabels() {
+        let iconCfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        for cap in keyCaps {
+            switch cap.spec.kind {
+            case .letter(let ch):
+                cap.iconView.image = nil
+                cap.label.text = (shiftState == .off) ? ch : ch.uppercased()
+                cap.label.font = .systemFont(ofSize: 22, weight: .regular)
+            case .symbol(let s):
+                cap.iconView.image = nil
+                cap.label.text = s
+                cap.label.font = .systemFont(ofSize: 20, weight: .regular)
+            case .shift:
+                cap.label.text = nil
+                let symbol: String
+                switch shiftState {
+                case .off: symbol = "shift"
+                case .shifted: symbol = "shift.fill"
+                case .capsLock: symbol = "capslock.fill"
+                }
+                cap.iconView.image = UIImage(systemName: symbol, withConfiguration: iconCfg)
+            case .backspace:
+                cap.label.text = nil
+                cap.iconView.image = UIImage(systemName: "delete.left", withConfiguration: iconCfg)
+            case .globe:
+                cap.label.text = nil
+                cap.iconView.image = UIImage(systemName: "globe", withConfiguration: iconCfg)
+            case .toggleChineseEnglish:
+                cap.iconView.image = nil
+                cap.label.text = isEnglishMode ? "中" : "En"
+                cap.label.font = .systemFont(ofSize: 15, weight: .medium)
+            case .space:
+                cap.iconView.image = nil
+                cap.label.text = isSpaceTrackpadActive
+                    ? "◀ 滑动移动光标 ▶"
+                    : (isEnglishMode ? "space" : "Chime 空格")
+                cap.label.font = .systemFont(ofSize: 15, weight: .regular)
+            case .returnKey:
+                cap.iconView.image = nil
+                cap.label.text = returnKeyTitle
+                cap.label.font = .systemFont(ofSize: 15, weight: .semibold)
+            case .switchPage(_, let title):
+                cap.iconView.image = nil
+                cap.label.text = title
+                cap.label.font = .systemFont(ofSize: 15, weight: .medium)
+            }
+        }
+        applyTheme()
+    }
+
+    // MARK: - Touch Handling & 2D Spatial Key-Error Model
+
+    private func hitKey(at point: CGPoint) -> KeyCapView? {
+        if let direct = keyCaps.first(where: { $0.frame.contains(point) }) {
+            return direct
+        }
+        // Fallback to nearest key center (tolerant of 5 pt inter-key gutter taps!).
+        var best: KeyCapView?
+        var bestDistSq = CGFloat.greatestFiniteMagnitude
+        for cap in keyCaps {
+            let dx = point.x - cap.center.x
+            let dy = point.y - cap.center.y
+            let d2 = dx * dx + dy * dy
+            if d2 < bestDistSq {
+                bestDistSq = d2
+                best = cap
+            }
+        }
+        return bestDistSq <= (64 * 64) ? best : nil
+    }
+
+    /// Computes up to 3 nearest neighboring letter keys weighted by 2D Gaussian proximity from the
+    /// actual finger contact point (`DES-359 §4.2`).
+    private func compute2DTouchNeighbors(for primary: KeyCapView, at touchPoint: CGPoint) -> [ChimeTouchNeighbor] {
+        guard case .letter(let primaryChar) = primary.spec.kind else { return [] }
+        let keyPitchX = max(primary.bounds.width, 24)
+        let keyPitchY = max(primary.bounds.height, 36)
+
+        // Normalized offset from primary key center.
+        let pdx = (touchPoint.x - primary.center.x) / keyPitchX
+        let pdy = (touchPoint.y - primary.center.y) / keyPitchY
+        let primaryDistSq = pdx * pdx + pdy * pdy
+
+        // Center taps (< 0.28 key pitch from center) are unambiguous — emit zero neighbor overhead!
+        if primaryDistSq < 0.078 {
+            return []
+        }
+
+        // Gaussian sigma = 0.58 key pitches (`2 * sigma^2 ≈ 0.67`).
+        let twoSigmaSq: CGFloat = 0.67
+        var ranked: [(String, Float)] = []
+
+        for cap in keyCaps {
+            guard case .letter(let ch) = cap.spec.kind, ch != primaryChar else { continue }
+            let dx = (touchPoint.x - cap.center.x) / keyPitchX
+            let dy = (touchPoint.y - cap.center.y) / keyPitchY
+            let distSq = dx * dx + dy * dy
+            // Consider immediate 2D neighborhood within ~1.45 key pitches of touch point.
+            guard distSq <= 2.10 else { continue }
+            let deltaSq = max(0.05, distSq - primaryDistSq)
+            let cost = Float(deltaSq / twoSigmaSq)
+            if cost <= 1.85 {
+                ranked.append((ch, (cost * 100).rounded() / 100))
+            }
+        }
+        ranked.sort { $0.1 < $1.1 }
+        return ranked.prefix(2).map { ChimeTouchNeighbor(key: $0.0, cost: $0.1) }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // Two-thumb rollover: commit any earlier held letter/symbol/space tap immediately when
+        // the next thumb lands so fast overlapping typing never stalls or drops keys.
+        commitPendingRolloverTouches()
+
+        for touch in touches {
+            let pt = touch.location(in: self)
+            guard let cap = hitKey(at: pt) else { continue }
+
+            trackedTouches[touch] = TrackedTouch(cap: cap, startPoint: pt, lastPoint: pt)
+            highlight(cap: cap, pressed: true)
+            fireHaptic()
+
+            switch cap.spec.kind {
+            case .letter, .symbol:
+                showPopup(for: cap)
+            case .backspace:
+                backspaceTouch = touch
+                onBackspaceTap?(false)
+                startBackspaceRepeat()
+            case .space:
+                spaceTrackpadTouch = touch
+                startSpaceTrackpadTimer(anchorX: pt.x)
+            default:
+                break
+            }
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            let pt = touch.location(in: self)
+
+            if touch === spaceTrackpadTouch && isSpaceTrackpadActive {
+                let deltaX = pt.x - spaceTrackpadAnchorX
+                let stepWidth: CGFloat = 10
+                let steps = Int(deltaX / stepWidth)
+                if steps != 0 {
+                    spaceTrackpadAnchorX += CGFloat(steps) * stepWidth
+                    onCursorSlide?(steps)
+                }
+                continue
+            }
+
+            guard var entry = trackedTouches[touch], !entry.committedEarly else { continue }
+            entry.lastPoint = pt
+
+            if case .space = entry.cap.spec.kind {
+                if abs(pt.x - entry.startPoint.x) > 12 {
+                    cancelSpaceTrackpadTimer()
+                }
+                trackedTouches[touch] = entry
+                continue
+            }
+
+            if case .backspace = entry.cap.spec.kind {
+                trackedTouches[touch] = entry
+                continue
+            }
+
+            if let hovered = hitKey(at: pt), hovered !== entry.cap {
+                highlight(cap: entry.cap, pressed: false)
+                entry.cap = hovered
+                highlight(cap: hovered, pressed: true)
+                switch hovered.spec.kind {
+                case .letter, .symbol:
+                    showPopup(for: hovered)
+                default:
+                    hidePopup()
+                }
+            }
+            trackedTouches[touch] = entry
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            let pt = touch.location(in: self)
+            let wasSpaceTrackpad = (touch === spaceTrackpadTouch && isSpaceTrackpadActive)
+
+            if touch === backspaceTouch {
+                stopBackspaceRepeat()
+                backspaceTouch = nil
+            }
+            if touch === spaceTrackpadTouch {
+                cancelSpaceTrackpadTimer()
+                if isSpaceTrackpadActive {
+                    isSpaceTrackpadActive = false
+                    updateDynamicLabels()
+                }
+                spaceTrackpadTouch = nil
+            }
+
+            guard let entry = trackedTouches.removeValue(forKey: touch) else { continue }
+            if !entry.committedEarly {
+                unhighlightIfUnused(cap: entry.cap)
+                if !wasSpaceTrackpad {
+                    commitKey(cap: entry.cap, at: pt)
+                }
+            }
+        }
+        if trackedTouches.isEmpty {
+            hidePopup()
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            if touch === backspaceTouch {
+                stopBackspaceRepeat()
+                backspaceTouch = nil
+            }
+            if touch === spaceTrackpadTouch {
+                cancelSpaceTrackpadTimer()
+                if isSpaceTrackpadActive {
+                    isSpaceTrackpadActive = false
+                    updateDynamicLabels()
+                }
+                spaceTrackpadTouch = nil
+            }
+            if let entry = trackedTouches.removeValue(forKey: touch) {
+                unhighlightIfUnused(cap: entry.cap)
+            }
+        }
+        if trackedTouches.isEmpty {
+            hidePopup()
+        }
+    }
+
+    private func commitPendingRolloverTouches() {
+        guard !trackedTouches.isEmpty else { return }
+        let keys = Array(trackedTouches.keys)
+        for touch in keys {
+            guard var entry = trackedTouches[touch], !entry.committedEarly else { continue }
+            switch entry.cap.spec.kind {
+            case .letter, .symbol:
+                entry.committedEarly = true
+                trackedTouches[touch] = entry
+                unhighlightIfUnused(cap: entry.cap)
+                commitKey(cap: entry.cap, at: entry.lastPoint)
+            case .space:
+                if !isSpaceTrackpadActive {
+                    cancelSpaceTrackpadTimer()
+                    spaceTrackpadTouch = nil
+                    entry.committedEarly = true
+                    trackedTouches[touch] = entry
+                    unhighlightIfUnused(cap: entry.cap)
+                    commitKey(cap: entry.cap, at: entry.lastPoint)
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func commitKey(cap: KeyCapView, at pt: CGPoint) {
+        switch cap.spec.kind {
+        case .letter(let ch):
+            let shifted = shiftState != .off
+            let emitChar = shifted ? ch.uppercased() : ch
+            if let ascii = emitChar.utf8.first {
+                let neighbors = shifted ? [] : compute2DTouchNeighbors(for: cap, at: pt)
+                onLetterTap?(ascii, shifted, neighbors)
+            }
+            if shiftState == .shifted {
+                shiftState = .off
+                updateDynamicLabels()
+            }
+        case .symbol(let s):
+            onSymbolTap?(s)
+        case .shift:
+            let now = Date().timeIntervalSinceReferenceDate
+            if shiftState == .shifted && (now - lastShiftTapTime) < 0.35 {
+                shiftState = .capsLock
+            } else if shiftState == .off {
+                shiftState = .shifted
+            } else {
+                shiftState = .off
+            }
+            lastShiftTapTime = now
+            updateDynamicLabels()
+        case .backspace:
+            // Initial delete already fired on touchesBegan.
+            break
+        case .switchPage(let page, _):
+            currentPage = page
+            rebuildKeys()
+        case .globe:
+            onGlobeTap?()
+        case .toggleChineseEnglish:
+            onToggleChineseEnglish?()
+        case .space:
+            onSpaceTap?()
+        case .returnKey:
+            onReturnTap?()
+        }
+    }
+
+    private func unhighlightIfUnused(cap: KeyCapView) {
+        let stillHeld = trackedTouches.values.contains { !$0.committedEarly && $0.cap === cap }
+        if !stillHeld {
+            highlight(cap: cap, pressed: false)
+        }
+    }
+
+    private func highlight(cap: KeyCapView, pressed: Bool) {
+        if case .returnKey = cap.spec.kind {
+            cap.backgroundColor = pressed ? UIColor.systemBlue.withAlphaComponent(0.72) : .systemBlue
+        } else {
+            cap.backgroundColor = pressed ? pressedBg : baseBackgroundColor(for: cap)
+        }
+    }
+
+    private func showPopup(for cap: KeyCapView) {
+        popupBubble.text = cap.label.text
+        let w = max(cap.bounds.width * 1.45, 44)
+        let h = cap.bounds.height * 1.25
+        let x = min(max(2, cap.center.x - w * 0.5), bounds.width - w - 2)
+        let y = cap.frame.minY - h - 4
+        popupBubble.frame = CGRect(x: x, y: y, width: w, height: h)
+        popupBubble.isHidden = false
+    }
+
+    private func hidePopup() {
+        popupBubble.isHidden = true
+    }
+
+    private func fireHaptic() {
+        guard hapticsEnabled else { return }
+        impactGenerator.impactOccurred(intensity: 0.55)
+        impactGenerator.prepare()
+    }
+
+    private func startBackspaceRepeat() {
+        stopBackspaceRepeat()
+        backspaceTickCount = 0
+        backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.36, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.backspaceTickCount += 1
+                        let wordDelete = self.backspaceTickCount > 10
+                        self.onBackspaceTap?(wordDelete)
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopBackspaceRepeat() {
+        backspaceTimer?.invalidate()
+        backspaceTimer = nil
+        backspaceTickCount = 0
+    }
+
+    private func startSpaceTrackpadTimer(anchorX: CGFloat) {
+        cancelSpaceTrackpadTimer()
+        spaceTrackpadAnchorX = anchorX
+        spaceTrackpadTimer = Timer.scheduledTimer(withTimeInterval: 0.30, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSpaceTrackpadActive = true
+                self.fireHaptic()
+                self.updateDynamicLabels()
+            }
+        }
+    }
+
+    private func cancelSpaceTrackpadTimer() {
+        spaceTrackpadTimer?.invalidate()
+        spaceTrackpadTimer = nil
+    }
+}
