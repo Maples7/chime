@@ -1961,43 +1961,78 @@ trait SpeculativeDrafter {
     ) -> Result<(), VoiceError>;
 }
 
-/// Verifies the latest streaming preview continuation in parallel on final flush.
+/// Verifies the latest streaming preview continuation in parallel warp-aligned (`L = 8`) Metal
+/// batches on final flush, resyncing forward across local 1-token insertions/substitutions so a
+/// single mid-sentence diff in a 100-char utterance never falls back to cold token-by-token decode.
 struct PreviewVerifyDrafter<'a> {
     verify_draft: &'a [i32],
     vpos: usize,
+    miss_streak: usize,
 }
 
 impl<'a> PreviewVerifyDrafter<'a> {
+    const MAX_RESYNC_LOOKAHEAD: usize = 12;
+    const MAX_MISS_STREAK: usize = 6;
+
     const fn new(verify_draft: &'a [i32]) -> Self {
         Self {
             verify_draft,
             vpos: 0,
+            miss_streak: 0,
         }
+    }
+
+    /// Finds the earliest forward position `p >= vpos` (within `MAX_RESYNC_LOOKAHEAD`) matching
+    /// `next_tok`, preferring a 2-token `(prev_tok, next_tok)` alignment when available.
+    fn find_resync_pos(&self, out_ids: &[i32], next_tok: i32) -> Option<usize> {
+        let len = self.verify_draft.len();
+        if self.vpos >= len {
+            return None;
+        }
+        if self.verify_draft[self.vpos] == next_tok {
+            return Some(self.vpos);
+        }
+        let end = (self.vpos + Self::MAX_RESYNC_LOOKAHEAD).min(len);
+        if let Some(&prev_tok) = out_ids.last() {
+            for p in self.vpos.max(1)..end {
+                if self.verify_draft[p] == next_tok && self.verify_draft[p - 1] == prev_tok {
+                    return Some(p);
+                }
+            }
+        }
+        (self.vpos..end).find(|&p| self.verify_draft[p] == next_tok)
     }
 }
 
 impl SpeculativeDrafter for PreviewVerifyDrafter<'_> {
-    fn can_accept_anchor(&self, next_tok: i32) -> bool {
-        self.vpos < self.verify_draft.len() && self.verify_draft[self.vpos] == next_tok
+    fn can_accept_anchor(&self, _next_tok: i32) -> bool {
+        self.vpos < self.verify_draft.len() && self.miss_streak < Self::MAX_MISS_STREAK
     }
 
     fn stop_when_empty(&self) -> bool {
-        true
+        self.vpos >= self.verify_draft.len() || self.miss_streak >= Self::MAX_MISS_STREAK
     }
 
     fn stop_on_mismatch(&self) -> bool {
-        true
+        false
     }
 
     fn propose(
         &mut self,
-        _out_ids: &[i32],
-        _next_tok: i32,
+        out_ids: &[i32],
+        next_tok: i32,
         max_draft: usize,
     ) -> Result<Vec<i32>, VoiceError> {
+        let Some(anchor_pos) = self.find_resync_pos(out_ids, next_tok) else {
+            self.miss_streak += 1;
+            return Ok(Vec::new());
+        };
+        self.vpos = anchor_pos;
+        self.miss_streak = 0;
         let rem_after = self.verify_draft.len().saturating_sub(self.vpos + 1);
         let k = rem_after.min(max_draft);
         if k == 0 {
+            self.vpos = self.verify_draft.len();
             return Ok(Vec::new());
         }
         Ok(self.verify_draft[(self.vpos + 1)..(self.vpos + 1 + k)].to_vec())
@@ -2007,13 +2042,21 @@ impl SpeculativeDrafter for PreviewVerifyDrafter<'_> {
         &mut self,
         _out_ids: &[i32],
         spec_draft: &[i32],
-        _accepted: usize,
+        accepted: usize,
         matched_all: bool,
         _next_tok: i32,
         _verified_hidden: Option<&Array>,
     ) -> Result<(), VoiceError> {
+        if spec_draft.is_empty() {
+            return Ok(());
+        }
         if matched_all {
-            self.vpos += 1 + spec_draft.len();
+            self.vpos = (self.vpos + 1 + spec_draft.len()).min(self.verify_draft.len());
+        } else {
+            // Advance past the anchor plus all accepted tokens so the very next `propose` resyncs
+            // immediately from the exact mismatch boundary instead of abandoning the rest of the
+            // long-utterance preview.
+            self.vpos = (self.vpos + 1 + accepted).min(self.verify_draft.len());
         }
         Ok(())
     }
@@ -2590,5 +2633,29 @@ mod tests {
             pack_spec_verify_ids(1, &[2, 3, 4, 5, 6, 7, 8]),
             vec![1, 2, 3, 4, 5, 6, 7, 8]
         );
+    }
+
+    #[test]
+    fn test_preview_verify_drafter_resyncs_past_mid_sentence_diff() {
+        let preview: Vec<i32> = (100..130).collect();
+        let mut drafter = PreviewVerifyDrafter::new(&preview);
+        // Step 1: exact match on anchor 100 -> proposes 101..=107
+        let p1 = drafter.propose(&[], 100, 7).unwrap_or_default();
+        assert_eq!(p1, vec![101, 102, 103, 104, 105, 106, 107]);
+        // Suppose token 103 mismatched (only 2 draft tokens 101, 102 accepted) -> next_tok = 999
+        let _ = drafter.on_verify_result(&[100, 101, 102], &p1, 2, false, 999, None);
+        assert!(!drafter.stop_on_mismatch());
+        // Token 999 is a 1-token substitution: propose returns empty without aborting
+        assert!(drafter.can_accept_anchor(999));
+        let p_miss = drafter
+            .propose(&[100, 101, 102], 999, 7)
+            .unwrap_or_default();
+        assert_eq!(p_miss, Vec::<i32>::new());
+        assert!(!drafter.stop_when_empty());
+        // Next token 104 resyncs cleanly into preview and proposes 105..=111!
+        let p2 = drafter
+            .propose(&[100, 101, 102, 999], 104, 7)
+            .unwrap_or_default();
+        assert_eq!(p2, vec![105, 106, 107, 108, 109, 110, 111]);
     }
 }

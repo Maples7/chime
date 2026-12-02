@@ -342,7 +342,19 @@ def main() -> int:
                 p1_commas = p1_draft.count("，") + p1_draft.count(",")
                 fin_commas = final_text.count("，") + final_text.count(",")
                 short_comma_spam = (len(p1_draft) <= 6) and (p1_commas == 0) and (fin_commas > 0)
-                ok = (not echo_bad) and (not swallow_bad) and (not terminal_downgrade) and (not short_comma_spam)
+                # Universal invariant: zero consecutive sentence/clause punctuation (`？，`, `。，`, `，，`, `，。`, `？。`)
+                punct_set = set("，。？！、；：,?!;:")
+                consecutive_punct = any(
+                    a in punct_set and b in punct_set
+                    for a, b in zip(final_text, final_text[1:])
+                )
+                ok = (
+                    (not echo_bad)
+                    and (not swallow_bad)
+                    and (not terminal_downgrade)
+                    and (not short_comma_spam)
+                    and (not consecutive_punct)
+                )
                 tag = "PASS" if ok else "FAIL"
                 prompt_tag = "+distractor" if sys_prompt else "clean      "
                 print(
@@ -371,6 +383,8 @@ def main() -> int:
                     failures.append(f"terminal punct downgraded on {wp.name}: {p1_draft!r} -> {final_text!r}")
                 if short_comma_spam:
                     failures.append(f"short utterance comma spam on {wp.name}: {p1_draft!r} -> {final_text!r}")
+                if consecutive_punct:
+                    failures.append(f"consecutive punctuation on {wp.name}: {p1_draft!r} -> {final_text!r}")
 
             if p2_latencies:
                 p2_sorted = sorted(p2_latencies)

@@ -523,6 +523,11 @@ impl BidirEditTagger {
         }
 
         let act_logits = act_lg.as_slice::<f32>();
+        let pncs: Vec<i32> = pnc_pred
+            .as_slice::<u32>()
+            .iter()
+            .map(|&v| v.cast_signed())
+            .collect();
         let mut acts: Vec<i32> = act_pred
             .as_slice::<u32>()
             .iter()
@@ -551,11 +556,47 @@ impl BidirEditTagger {
             })
             .collect();
         guard_non_filler_content_deletions(draft, &atoms, &mut acts);
-        let pncs: Vec<i32> = pnc_pred
-            .as_slice::<u32>()
-            .iter()
-            .map(|&v| v.cast_signed())
-            .collect();
+        // Multi-modal prosody boundary invariant: Pass-1 ASR hears rising intonation & pauses,
+        // whereas text-only `BidirEditTagger` does not. Deleting an acoustic sentence boundary
+        // (`？`/`！`/`。`) into ZERO punctuation (when the preceding kept content atom has
+        // `pncs[prev] == 0`) destroys prosodic structure (`是吗？就只有这两个。` ->
+        // `是吗就只有这两个。`). Preserve `?`/`!` whenever the preceding clause survives, and
+        // require `CONTENT_DEL_MIN_MARGIN` before deleting `。`/`.` to nothing.
+        for i in 0..acts.len() {
+            if acts[i] != ACT_DEL {
+                continue;
+            }
+            let atom_str = atoms.get(i).map_or("", String::as_str);
+            let mut ch_iter = atom_str.chars();
+            let Some(ch) = ch_iter.next() else {
+                continue;
+            };
+            if ch_iter.next().is_some() || crate::postprocess::punct_precedence(ch) < 3 {
+                continue;
+            }
+            let prev_kept = (0..i).rev().find(|&j| acts[j] != ACT_DEL);
+            let Some(prev_idx) = prev_kept else {
+                continue;
+            };
+            let prev_re_puncts = pncs.get(prev_idx).copied().unwrap_or(0) > 0;
+            if prev_re_puncts {
+                continue;
+            }
+            let prev_is_content = atoms.get(prev_idx).is_some_and(|a| {
+                !(a.chars().count() == 1 && a.chars().next().is_some_and(is_punct_char))
+            });
+            if !prev_is_content {
+                continue;
+            }
+            if matches!(ch, '？' | '！' | '?' | '!') {
+                acts[i] = ACT_KEEP;
+            } else if let (Some(&k_lg), Some(&d_lg)) =
+                (act_logits.get(i * 4), act_logits.get(i * 4 + 1))
+                && d_lg - k_lg < CONTENT_DEL_MIN_MARGIN
+            {
+                acts[i] = ACT_KEEP;
+            }
+        }
         let ptrs: Vec<i32> = match ptr_pred {
             Some(pp) => pp
                 .as_slice::<u32>()
@@ -791,8 +832,45 @@ fn is_sub_span_grounded(span_atoms: &[String], entity: &str) -> bool {
         .is_empty()
 }
 
+fn single_punct_char(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    let ch = it.next()?;
+    if it.next().is_none() && is_punct_char(ch) {
+        Some(ch)
+    } else {
+        None
+    }
+}
+
+/// Emits a punctuation token under the universal [`crate::postprocess::punct_precedence`] lattice:
+/// - Drops leading punctuation (when filler deletion removed everything before it).
+/// - Collapses ANY adjacent punctuation collision (`？` + `，` -> `？`, `，` + `。` -> `。`, `，` +
+///   `，` -> `，`, `？` + `。` -> `？`), making consecutive punctuation impossible.
+fn push_punct_with_precedence<'a>(out: &mut Vec<&'a str>, punct: &'a str) {
+    let Some(new_ch) = single_punct_char(punct) else {
+        out.push(punct);
+        return;
+    };
+    if out.is_empty() {
+        return;
+    }
+    if let Some(&prev) = out.last()
+        && let Some(prev_ch) = single_punct_char(prev)
+    {
+        if crate::postprocess::punct_precedence(new_ch)
+            > crate::postprocess::punct_precedence(prev_ch)
+        {
+            out.pop();
+            out.push(punct);
+        }
+        return;
+    }
+    out.push(punct);
+}
+
 /// Deterministic reconstruction matching
-/// `tools/train_v29_bidir_edit_tagger.py::reconstruct_from_tags` bit-for-bit.
+/// `tools/train_v29_bidir_edit_tagger.py::reconstruct_from_tags` bit-for-bit, upgraded with the
+/// universal punctuation precedence lattice so filler deletion can never create adjacent marks.
 #[must_use]
 pub fn reconstruct_from_tags(
     atoms: &[String],
@@ -861,12 +939,8 @@ pub fn reconstruct_from_tags(
         } else {
             in_active_sub = false;
             let piece = atoms[i].as_str();
-            // Deduplicate consecutive identical punctuation left behind when a filler is deleted
-            // (e.g. `building block，对，呃，这样` -> `building block，这样`).
-            let dup_punct = piece.chars().count() == 1
-                && piece.chars().next().is_some_and(is_punct_char)
-                && out.last().copied() == Some(piece);
-            if dup_punct {
+            if single_punct_char(piece).is_some() {
+                push_punct_with_precedence(&mut out, piece);
                 continue;
             }
             if let Some(&prev) = out.last()
@@ -881,24 +955,18 @@ pub fn reconstruct_from_tags(
             || (matches!(act, ACT_SUB_B | ACT_SUB_I)
                 && (i + 1 >= n || actions.get(i + 1).copied().unwrap_or(ACT_KEEP) != ACT_SUB_I));
         if is_span_end && (1..7).contains(&p_id) {
-            let cur_is_p = out
-                .last()
-                .and_then(|s| s.chars().last())
-                .is_some_and(is_punct_char);
             let mut nxt_is_kept_p = false;
             for (j, nxt_atom) in atoms.iter().enumerate().skip(i + 1) {
                 if actions.get(j).copied().unwrap_or(ACT_KEEP) != ACT_DEL {
-                    nxt_is_kept_p = nxt_atom.chars().next().is_some_and(is_punct_char)
-                        && nxt_atom.chars().count() == 1;
+                    nxt_is_kept_p = single_punct_char(nxt_atom).is_some();
                     break;
                 }
             }
-            if !cur_is_p
-                && !nxt_is_kept_p
+            if !nxt_is_kept_p
                 && let Ok(idx) = usize::try_from(p_id)
                 && let Some(&p_str) = PUNCT_CHARS.get(idx)
             {
-                out.push(p_str);
+                push_punct_with_precedence(&mut out, p_str);
             }
         }
     }
@@ -1064,5 +1132,50 @@ mod tests {
         assert_eq!(acts4[0], ACT_KEEP);
         assert_eq!(acts4[4], ACT_KEEP);
         assert_eq!(acts4[7], ACT_DEL);
+    }
+
+    #[test]
+    fn punct_precedence_lattice_prevents_any_consecutive_or_leading_punct() {
+        // Live regression: `怎么办？呃，我觉得` with `DEL(呃)` must collapse `？,` -> `？`
+        let atoms1 = split_edit_atoms("未来怎么办？呃，我觉得应该存下来。");
+        let mut acts1 = vec![ACT_KEEP; atoms1.len()];
+        let del_idx = atoms1.iter().position(|a| a == "呃").unwrap_or(0);
+        assert_eq!(atoms1[del_idx], "呃");
+        acts1[del_idx] = ACT_DEL;
+        let out1 = reconstruct_from_tags(
+            &atoms1,
+            &acts1,
+            &vec![0; atoms1.len()],
+            &vec![0; atoms1.len()],
+            &[],
+        );
+        assert_eq!(out1, "未来怎么办？我觉得应该存下来。");
+
+        // Stronger sentence terminator replaces weaker clause comma (`好的，呃。` -> `好的。`)
+        let atoms2 = split_edit_atoms("好的，呃。");
+        let mut acts2 = vec![ACT_KEEP; atoms2.len()];
+        acts2[3] = ACT_DEL; // 呃
+        let out2 = reconstruct_from_tags(
+            &atoms2,
+            &acts2,
+            &vec![0; atoms2.len()],
+            &vec![0; atoms2.len()],
+            &[],
+        );
+        assert_eq!(out2, "好的。");
+
+        // Leading punctuation left behind after deleting initial filler (`呃，注意看。` ->
+        // `注意看。`)
+        let atoms3 = split_edit_atoms("呃，注意看。");
+        let mut acts3 = vec![ACT_KEEP; atoms3.len()];
+        acts3[0] = ACT_DEL; // 呃
+        let out3 = reconstruct_from_tags(
+            &atoms3,
+            &acts3,
+            &vec![0; atoms3.len()],
+            &vec![0; atoms3.len()],
+            &[],
+        );
+        assert_eq!(out3, "注意看。");
     }
 }

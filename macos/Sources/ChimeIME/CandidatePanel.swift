@@ -195,6 +195,21 @@ public final class CandidatePanel: NSPanel {
     private var sessionPlacedAbove: Bool?
     private var lastAnchorScreenFrame: NSRect?
 
+    private struct RenderedSnapshot: Equatable {
+        let candidateKeys: [String]
+        let highlightedIndex: Int
+        let pageIndex: Int
+        let totalPages: Int
+        let gridExpanded: Bool
+        let ghostText: String
+        let inlineEnglishMode: Bool
+        let chinesePunctuation: Bool
+        let candidateLayout: String
+        let candidateFontSize: Int
+        let theme: CandidateThemePalette
+    }
+    private var lastRenderedSnapshot: RenderedSnapshot?
+
     /// Returns the currently locked composition caret anchor if the panel is visible.
     public var activeAnchorCaret: NSRect? {
         isVisible ? sessionAnchorCaret : nil
@@ -203,6 +218,7 @@ public final class CandidatePanel: NSPanel {
     /// Updates the floating candidate panel's color theme immediately.
     public func applyTheme(id: String) {
         self.theme = CandidateThemePalette.resolve(id)
+        self.lastRenderedSnapshot = nil
         refreshChromeColors()
     }
 
@@ -275,6 +291,23 @@ public final class CandidatePanel: NSPanel {
 
         let wasVisible = self.isVisible
         let previousFrame = self.frame
+        let snapshot = RenderedSnapshot(
+            candidateKeys: candidates.map { "\($0.text)\u{001F}\($0.kind)" },
+            highlightedIndex: response.highlighted_index,
+            pageIndex: response.page_index,
+            totalPages: response.total_pages,
+            gridExpanded: response.grid_expanded,
+            ghostText: response.ghost_text,
+            inlineEnglishMode: response.inline_english_mode,
+            chinesePunctuation: response.chinese_punctuation,
+            candidateLayout: response.candidate_layout,
+            candidateFontSize: response.candidate_font_size,
+            theme: self.theme
+        )
+        if wasVisible && preservePosition && snapshot == lastRenderedSnapshot {
+            return
+        }
+        lastRenderedSnapshot = snapshot
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -351,6 +384,7 @@ public final class CandidatePanel: NSPanel {
         sessionAnchorCaret = nil
         sessionPlacedAbove = nil
         lastAnchorScreenFrame = nil
+        lastRenderedSnapshot = nil
         if self.isVisible {
             self.orderOut(nil)
         }

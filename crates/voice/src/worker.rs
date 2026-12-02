@@ -42,14 +42,14 @@ const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 18) / 100;
 /// Minimum captured audio (`0.28 s`) before firing the very first preview (guarded by
 /// `has_speech_energy` and Wave 5+ `0/10` silence-echo training).
 const FIRST_PREVIEW_MIN_SAMPLES: usize = (SAMPLE_RATE * 28) / 100;
-/// Maximum active audio window (`36 s`) before committing a low-energy prefix chunk, keeping
-/// virtually all natural 15–35 s multi-clause dictations inside one cohesive Pass 2 global
-/// delivery pass without mid-sentence chunk-boundary period breaks.
-const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 36;
-/// Minimum prefix chunk length when rolling a long utterance (`24 s`).
-const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 24;
-/// Maximum split search point (`32 s`).
-const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 32;
+/// Maximum active audio window (`22 s`) before committing a low-energy prefix chunk, keeping
+/// long continuous dictations responsive during both live streaming preview and key-up flush
+/// without letting KV prefill grow unboundedly across 30+ s monologues.
+const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 22;
+/// Minimum prefix chunk length when rolling a long utterance (`12 s`).
+const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 12;
+/// Maximum split search point (`18 s`).
+const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 18;
 
 /// Exact ASCII prefixes for Chime Deliver Protocol v1 (MECE 3-action algebra) and Wave 4
 /// single-pass `[REPLACE]` backwards compatibility.

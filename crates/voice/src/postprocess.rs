@@ -106,6 +106,23 @@ pub fn clean_transcript_with_style(raw: &str, style: VoiceOutputStyle) -> String
     }
 }
 
+/// Structural precedence tier for sentence & clause punctuation (shared single source of truth
+/// across [`tidy_punctuation`] and `edit_tagger::reconstruct_from_tags`).
+///
+/// Adjacent non-ellipsis punctuation marks are algebraically invalid in Chinese/English prose:
+/// when filler deletion brings two marks together, the strictly stronger tier wins
+/// (`，` + `。` -> `。`), while equal or weaker trailing marks are absorbed
+/// (`？` + `，` -> `？`, `？` + `。` -> `？`, `，` + `，` -> `，`).
+#[inline]
+pub(crate) const fn punct_precedence(c: char) -> u8 {
+    match c {
+        '。' | '？' | '！' | '.' | '?' | '!' => 3,
+        '；' | ';' => 2,
+        '，' | ',' | '、' | '：' | ':' => 1,
+        _ => 0,
+    }
+}
+
 fn is_sentence_boundary(c: char) -> bool {
     matches!(c, '。' | '！' | '？' | '.' | '!' | '?' | '；' | ';' | '\n')
 }
@@ -355,28 +372,46 @@ fn try_match_en_filler(chars: &[char], i: usize, out: &[char]) -> Option<(usize,
 
 fn tidy_punctuation(chars: &[char]) -> String {
     let mut res: Vec<char> = Vec::with_capacity(chars.len());
-    for &ch in chars {
-        // Drop leading whitespace or dangling clause punctuation at start of string.
-        if res.is_empty() && (ch.is_whitespace() || is_clause_punct(ch)) {
+    for (idx, &ch) in chars.iter().enumerate() {
+        let prec = punct_precedence(ch);
+        // Drop leading whitespace or dangling punctuation at start of string.
+        if res.is_empty() && (ch.is_whitespace() || is_clause_punct(ch) || prec > 0) {
             continue;
         }
         // Collapse repeated ASCII spaces.
         if ch.is_whitespace() && res.last().is_some_and(|c| c.is_whitespace()) {
             continue;
         }
-        // When a sentence-ending mark directly follows a dangling clause comma (`好的，。` ->
-        // `好的。`), replace the clause comma.
-        if is_sentence_boundary(ch) {
-            while res
-                .last()
-                .is_some_and(|&c| c.is_whitespace() || is_clause_punct(c))
-            {
+        // Preserve intentional ASCII ellipsis (`...`) while still unifying all other adjacent
+        // punctuation marks under the strict `punct_precedence` lattice.
+        let is_ascii_ellipsis_dot =
+            ch == '.' && (chars.get(idx + 1) == Some(&'.') || (idx >= 1 && chars[idx - 1] == '.'));
+        if prec > 0 && !is_ascii_ellipsis_dot {
+            while res.last().is_some_and(|c| c.is_whitespace()) {
                 res.pop();
+            }
+            if res.is_empty() {
+                continue;
+            }
+            if let Some(&prev) = res.last() {
+                let prev_prec = punct_precedence(prev);
+                if prev_prec > 0 {
+                    if prec > prev_prec {
+                        res.pop();
+                        res.push(ch);
+                    }
+                    continue;
+                }
+                if is_clause_punct(prev) && prec >= 2 {
+                    res.pop();
+                    res.push(ch);
+                    continue;
+                }
             }
             res.push(ch);
             continue;
         }
-        // Collapse duplicate clause punctuation (`，，` -> `，`, `,,` -> `,`) and spaces before it.
+        // Collapse duplicate non-lattice clause punctuation (`……`, `——` stay; spaces stripped).
         if is_clause_punct(ch) {
             while res.last().is_some_and(|c| c.is_whitespace()) {
                 res.pop();
@@ -1204,5 +1239,17 @@ mod tests {
             clean_transcript("一开始是说：“如果”，然后又改口说：“比如说。”你好，你好吗？"),
             "一开始是说：“如果”，然后又改口说：“比如说。”你好，你好吗？"
         );
+    }
+
+    #[test]
+    fn tidy_punctuation_enforces_precedence_lattice() {
+        assert_eq!(
+            clean_transcript("未来怎么办？呃，我觉得应该存下来。"),
+            "未来怎么办？我觉得应该存下来。"
+        );
+        assert_eq!(clean_transcript("好的，呃。"), "好的。");
+        assert_eq!(clean_transcript("是吗？。"), "是吗？");
+        assert_eq!(clean_transcript("真的吗！？"), "真的吗！");
+        assert_eq!(clean_transcript("等等...好吧。"), "等等...好吧。");
     }
 }

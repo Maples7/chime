@@ -202,6 +202,10 @@ struct InputSession {
     en_suppressed_words: Vec<String>,
     decode_cache: IncrementalDecodeCache,
     generation_id: u64,
+    /// Timestamp of the previous keystroke recompute in the current composition (for burst-typing
+    /// CPU throttling).
+    #[cfg(feature = "neural-mlx")]
+    last_recompute_at: Option<Instant>,
     /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
     /// retype correction learning and unified rolling context.
     last_voice_commit: Option<(String, u64)>,
@@ -236,6 +240,8 @@ impl InputSession {
             en_suppressed_words: Vec::new(),
             decode_cache: IncrementalDecodeCache::default(),
             generation_id: 0,
+            #[cfg(feature = "neural-mlx")]
+            last_recompute_at: None,
             last_voice_commit: None,
             last_voice_log_id: 0,
         }
@@ -268,6 +274,10 @@ impl InputSession {
         self.grid_expanded = false;
         self.typo_rollback_prev_idx = None;
         self.decode_cache.clear();
+        #[cfg(feature = "neural-mlx")]
+        {
+            self.last_recompute_at = None;
+        }
     }
 
     fn record_emitted_text(&mut self, emitted: &str) {
@@ -792,6 +802,10 @@ impl ChimeEngine {
 
     /// Resets any active preedit buffer in `session_id`.
     pub fn reset_session(&mut self, session_id: u64) {
+        #[cfg(feature = "neural-mlx")]
+        if let Some(worker) = &self.async_reranker {
+            worker.cancel_in_flight_route_a();
+        }
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
             sess.clear_composing();
             sess.clear_en_tracking();
@@ -1574,6 +1588,30 @@ impl ChimeEngine {
         None
     }
 
+    #[cfg(feature = "neural-mlx")]
+    fn record_recompute_burst(&mut self, idx: usize, raw_len: usize) -> bool {
+        let now_inst = Instant::now();
+        let burst = self.sessions[idx].last_recompute_at.is_some_and(|prev| {
+            now_inst.saturating_duration_since(prev) < Duration::from_millis(180)
+        }) && raw_len >= 3;
+        self.sessions[idx].last_recompute_at = Some(now_inst);
+        burst
+    }
+
+    fn effective_left_context(&self, idx: usize) -> String {
+        let app_id = &self.sessions[idx].app_bundle_id;
+        let mut effective_left = self.sessions[idx].left_context.clone();
+        if effective_left.trim().is_empty()
+            && !app_id.is_empty()
+            && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
+            && Instant::now().saturating_duration_since(*ts) < Duration::from_secs(180)
+        {
+            effective_left.push_str(rolling);
+        }
+        effective_left.push_str(&self.sessions[idx].partial_prefix);
+        effective_left
+    }
+
     fn recompute_session(&mut self, idx: usize, now_epoch_secs: u64) -> EngineResponse {
         self.sessions[idx].generation_id = self.sessions[idx].generation_id.saturating_add(1);
         self.sessions[idx].selected_global_idx = 0;
@@ -1583,6 +1621,10 @@ impl ChimeEngine {
         self.sessions[idx].typo_rollback_prev_idx = None;
 
         if self.sessions[idx].raw_buffer.is_empty() {
+            #[cfg(feature = "neural-mlx")]
+            if let Some(worker) = &self.async_reranker {
+                worker.cancel_in_flight_route_a();
+            }
             if !self.sessions[idx].partial_prefix.is_empty() {
                 let raw_committed = std::mem::take(&mut self.sessions[idx].partial_prefix);
                 self.sessions[idx].clear_composing();
@@ -1600,16 +1642,10 @@ impl ChimeEngine {
         }
 
         let raw_clone = self.sessions[idx].raw_buffer.clone();
+        #[cfg(feature = "neural-mlx")]
+        let is_burst_typing = self.record_recompute_burst(idx, raw_clone.len());
         let app_clone = self.sessions[idx].app_bundle_id.clone();
-        let mut effective_left = self.sessions[idx].left_context.clone();
-        if effective_left.trim().is_empty()
-            && !app_clone.is_empty()
-            && let Some((rolling, ts)) = self.app_rolling_context.get(&app_clone)
-            && Instant::now().saturating_duration_since(*ts) < Duration::from_secs(180)
-        {
-            effective_left.push_str(rolling);
-        }
-        effective_left.push_str(&self.sessions[idx].partial_prefix);
+        let effective_left = self.effective_left_context(idx);
 
         let touch_hints_clone = self.sessions[idx].touch_hints.clone();
         let ctx = DecodeContext {
@@ -1650,6 +1686,7 @@ impl ChimeEngine {
                 &effective_left,
                 &raw_clone,
                 now_epoch_secs,
+                is_burst_typing,
                 &cands,
             ) {
                 RouteADispatch::Sync(route_a_cands) => {
@@ -1705,6 +1742,7 @@ impl ChimeEngine {
         effective_left: &str,
         raw_clone: &str,
         now_epoch_secs: u64,
+        is_burst_typing: bool,
         stage1_cands: &[Candidate],
     ) -> RouteADispatch {
         if !worker.has_constrained_decoder() || raw_clone.is_empty() {
@@ -1725,6 +1763,13 @@ impl ChimeEngine {
             && !raw_clone.contains('\'')
             && chime_phonetics::is_valid_syllable(&lower_raw);
         let is_single_syl_ctx = has_left_ctx && is_single_syl;
+
+        // A lone consonant letter (`w`, `n`, `j`, `s`, ...) cannot form a valid Chinese syllable;
+        // Stage-1 serves instant 1-letter candidates in <0.3ms with zero MLX CPU/GPU work.
+        if raw_clone.len() == 1 && !is_single_syl {
+            worker.cancel_in_flight_route_a();
+            return RouteADispatch::SkipMidSyllable;
+        }
 
         let mut extra_stage1_candidates: Vec<(String, f32, bool)> = Vec::new();
         let mut has_stage1_exact = false;
@@ -1760,38 +1805,57 @@ impl ChimeEngine {
             }
         }
 
-        // While the user is mid-syllable (`zhejiged`, `shangyib`, `wozijix`), the trailing lone
-        // consonant after a valid canonical prefix cannot finish a syllable and will be superseded
-        // in ~40ms by the next vowel. Skipping doomed GPU dispatch keeps Stage-1 at < 0.3ms,
-        // prevents wasting Metal GPU cycles on bogus typo rescues, and preserves `RouteABeamCache`
-        // hot for the very next vowel keystroke!
+        // While the user is mid-syllable (`zhejiged`, `zhongg`, `shangyib`, `wozijix`), the
+        // trailing lone consonant (including `n`/`g`/`r` when it cannot extend the preceding
+        // syllable) cannot finish a syllable and will be superseded in ~40ms by the next vowel.
+        // Skipping doomed GPU dispatch keeps Stage-1 at < 0.3ms, prevents wasting Metal GPU/CPU
+        // cycles on bogus multi-pass typo rescues, and preserves `RouteABeamCache` hot!
         let last_b = lower_raw.as_bytes().last().copied().unwrap_or(0);
+        let is_exact_canonical = chime_phonetics::can_segment_exact(&lower_raw);
+        let is_known_en = self.lexicon.is_known_valid_english(&lower_raw);
         let is_mid_syllable_partial = self.config.scheme == ShuangpinScheme::Full
             && raw_clone.len() >= 4
             && !has_stage1_exact
-            && !matches!(
-                last_b,
-                b'a' | b'e' | b'i' | b'o' | b'u' | b'v' | b'n' | b'g' | b'r'
-            )
-            && !chime_phonetics::can_segment_exact(&lower_raw);
+            && !is_exact_canonical
+            && !is_known_en
+            && !matches!(last_b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v');
         let prev_is_canonical = is_mid_syllable_partial
             && (chime_phonetics::can_segment_exact(&lower_raw[..lower_raw.len() - 1])
                 || (lower_raw.len() >= 5
                     && matches!(&lower_raw[lower_raw.len() - 2..], "zh" | "ch" | "sh")
                     && chime_phonetics::can_segment_exact(&lower_raw[..lower_raw.len() - 2])));
         if prev_is_canonical {
+            worker.cancel_in_flight_route_a();
             return RouteADispatch::SkipMidSyllable;
         }
 
-        // Never block the main thread waiting on an already-busy Metal GPU worker during fast
-        // typing bursts; use a tight 5 ms frame-0 sync budget on longer strings so Stage-1 renders
-        // instantaneously and Route A swaps in asynchronously ~10 ms later.
-        let sync_budget = if is_mid_syllable_partial || worker.is_busy() {
-            Duration::ZERO
+        // Incomplete multi-letter syllable prefix (`zho`, `zhon`, `jintia`, `xua`, `qion`, `nia`)
+        // that is NOT a pure consonant abbreviation (`wsm`, `srf`) and NOT a known English word:
+        // defer with a 110 ms coalesce window instead of launching immediate multi-pass swap/typo
+        // rescues! During continuous typing the next key supersedes it with ZERO CPU/GPU work,
+        // while pausing on a genuine typo or half-jianpin still receives full Route A rescue.
+        let is_pure_consonant_skel = (2..=6).contains(&lower_raw.len())
+            && lower_raw
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
+        let is_incomplete_tail = self.config.scheme == ShuangpinScheme::Full
+            && !has_stage1_exact
+            && !is_exact_canonical
+            && !is_known_en
+            && !is_pure_consonant_skel
+            && has_incomplete_syllable_tail(&lower_raw);
+
+        // Never block the main thread waiting on an already-busy Metal GPU worker or during rapid
+        // typing bursts; use a short coalesce window on burst keystrokes so rolled strokes collapse
+        // before MLX graph construction, while deliberate/cold strokes stay 0 ms coalesce!
+        let (sync_budget, coalesce) = if is_incomplete_tail {
+            (Duration::ZERO, Duration::from_millis(110))
+        } else if is_mid_syllable_partial || is_burst_typing || worker.is_busy() {
+            (Duration::ZERO, Duration::from_millis(35))
         } else if raw_clone.len() >= 6 {
-            Duration::from_millis(5)
+            (Duration::from_millis(5), Duration::ZERO)
         } else {
-            Duration::from_millis(10)
+            (Duration::from_millis(10), Duration::ZERO)
         };
 
         let req = RouteADecodeRequest {
@@ -1818,9 +1882,13 @@ impl ChimeEngine {
             session_entities: self.active_session_entities(),
             dynamic_entities: self.active_dynamic_entities(now_epoch_secs),
         };
-        let Some(ncands) =
-            worker.decode_route_a_timed_or_async(session_id, generation_id, req, sync_budget)
-        else {
+        let Some(ncands) = worker.decode_route_a_timed_or_async_with_coalesce(
+            session_id,
+            generation_id,
+            req,
+            sync_budget,
+            coalesce,
+        ) else {
             return RouteADispatch::PendingAsync;
         };
         if ncands.is_empty() {
@@ -2225,6 +2293,10 @@ impl ChimeEngine {
         }
 
         // Full completion of the sentence!
+        #[cfg(feature = "neural-mlx")]
+        if let Some(worker) = &self.async_reranker {
+            worker.cancel_in_flight_route_a();
+        }
         let tail_reading = std::mem::take(&mut self.sessions[idx].raw_buffer);
         let full_keys = std::mem::take(&mut self.sessions[idx].full_sentence_keys);
         let partial_prefix = std::mem::take(&mut self.sessions[idx].partial_prefix);
@@ -2818,6 +2890,29 @@ impl ChimeEngine {
 
 fn is_cjk_hanzi(c: char) -> bool {
     ('\u{4E00}'..='\u{9FA5}').contains(&c)
+}
+
+/// Returns `true` when `lower_raw` ends with an incomplete `1..=5` letter Pinyin syllable prefix
+/// (such as `"zho"`, `"zhon"`, `"jintia"`, `"zhongg"`, `"xua"`, `"qion"`, `"nia"`) immediately
+/// following either the start of input or a canonically segmentable prefix.
+#[cfg(any(feature = "neural-mlx", test))]
+fn has_incomplete_syllable_tail(lower_raw: &str) -> bool {
+    let n = lower_raw.len();
+    if n == 0 || !lower_raw.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let max_tail = n.min(5);
+    for tail_len in 1..=max_tail {
+        let split = n - tail_len;
+        let tail = &lower_raw[split..];
+        if !chime_phonetics::is_proper_syllable_prefix(tail) {
+            continue;
+        }
+        if split == 0 || chime_phonetics::can_segment_exact(&lower_raw[..split]) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_terminal_app(app_bundle_id: &str) -> bool {
@@ -3580,5 +3675,23 @@ mod tests {
         }
         engine.handle_memory_warning();
         assert!(engine.sessions.len() <= 2);
+    }
+
+    #[test]
+    fn incomplete_syllable_tail_detects_mid_syllable_without_blocking_typos() {
+        // Common mid-syllable states while typing `zhongguo`, `jintian`, `xuanze`, `qiong`
+        assert!(has_incomplete_syllable_tail("zho"));
+        assert!(has_incomplete_syllable_tail("zhon"));
+        assert!(has_incomplete_syllable_tail("zhongg"));
+        assert!(has_incomplete_syllable_tail("jintia"));
+        assert!(has_incomplete_syllable_tail("jintianzhon"));
+        assert!(has_incomplete_syllable_tail("xua"));
+        assert!(has_incomplete_syllable_tail("qion"));
+        assert!(has_incomplete_syllable_tail("nia"));
+
+        // Real typos / non-prefixes must NOT be treated as incomplete tails
+        assert!(!has_incomplete_syllable_tail("zhog"));
+        assert!(!has_incomplete_syllable_tail("hucihou"));
+        assert!(!has_incomplete_syllable_tail("xyz"));
     }
 }
