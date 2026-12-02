@@ -189,6 +189,62 @@ struct PrefixResume<'a> {
     root_kv: &'a MlxBeamKv,
 }
 
+/// Mutually exclusive prefix reuse strategy for a single Route A beam decode pass.
+enum PrefixReuse<'a> {
+    /// Fresh decode from byte position `0`.
+    Fresh,
+    /// Reuse incremental keystroke KV states from persistent [`RouteABeamCache`].
+    IncrementalCache(&'a mut RouteABeamCache),
+    /// Replay clean prefix transitions `0..resume_pos` from an in-flight primary decode snapshot.
+    SnapshotResume(PrefixResume<'a>),
+}
+
+/// Immutable per-request decode environment shared across primary and rescue Route A beam passes.
+#[allow(clippy::struct_excessive_bools)]
+struct BeamDecodeEnv<'a> {
+    mlx_model: &'a MlxTransformer,
+    pinyin_index: &'a TokenPinyinIndex,
+    left_context: &'a str,
+    app_bundle_id: &'a str,
+    prefix_ids: &'a [u32],
+    lora_scales: &'a [f32],
+    closure_token_ids: &'a [u32],
+    closure_weight: f32,
+    scheme: ShuangpinScheme,
+    fuzzy: FuzzyConfig,
+    pangu_spacing: bool,
+    mode: ScoringMode,
+    allow_traditional: bool,
+    is_pinyin_conditioned: bool,
+    bcfg: BeamSearchConfig,
+    dynamic_entities: &'a [DynamicEntity],
+}
+
+/// Per-pass options varying between primary decode and on-demand rescue passes.
+struct PassOptions<'a> {
+    raw_input: &'a str,
+    lower_input: &'a str,
+    beam_width: usize,
+    channel_cfg: ChannelConfig,
+    wide_beam_window: Option<(usize, usize)>,
+    capture_snapshot: bool,
+    reuse: PrefixReuse<'a>,
+}
+
+impl<'a> PassOptions<'a> {
+    fn rescue(raw_input: &'a str, lower_input: &'a str, beam_width: usize) -> Self {
+        Self {
+            raw_input,
+            lower_input,
+            beam_width,
+            channel_cfg: ChannelConfig::default(),
+            wide_beam_window: None,
+            capture_snapshot: false,
+            reuse: PrefixReuse::Fresh,
+        }
+    }
+}
+
 #[inline]
 fn logaddexp(a: f32, b: f32) -> f32 {
     if a == f32::NEG_INFINITY {
@@ -552,10 +608,194 @@ impl RouteABeamCache {
     }
 }
 
+fn is_ppl_catastrophic(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
+    out.cands.first().is_none_or(|c| {
+        #[allow(clippy::cast_precision_loss)]
+        let extra_chars = c.text.chars().count().saturating_sub(1) as f32;
+        let threshold =
+            -(bcfg.rescue_cold_start_nats + bcfg.rescue_per_extra_char_nats * extra_chars);
+        c.lm_log_prob < threshold
+    })
+}
+
+fn is_distressed(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
+    is_ppl_catastrophic(out, bcfg) || out.top_spike1.surprisal >= bcfg.spike_rescue_threshold
+}
+
+fn merge_into_primary(
+    left_context: &str,
+    beam_width: usize,
+    primary: &mut Vec<NeuralBeamCandidate>,
+    incoming: Vec<NeuralBeamCandidate>,
+) -> bool {
+    let mut changed = false;
+    for rc in incoming {
+        if let Some(existing) = primary.iter_mut().find(|c| c.text == rc.text) {
+            if rc.score > existing.score {
+                *existing = rc;
+                changed = true;
+            }
+        } else {
+            primary.push(rc);
+            changed = true;
+        }
+    }
+    if changed {
+        primary.sort_by(|a, b| b.score.total_cmp(&a.score));
+        primary.truncate(beam_width);
+        apply_pronoun_symmetry(left_context, primary);
+    }
+    changed
+}
+
+fn merge_rescue_out(
+    env: &BeamDecodeEnv<'_>,
+    beam_width: usize,
+    primary_out: &mut SingleDecodeOut,
+    rescue_out: SingleDecodeOut,
+) {
+    let prev_top_score = primary_out
+        .cands
+        .first()
+        .map_or(f32::NEG_INFINITY, |c| c.score);
+    let res_top_score = rescue_out
+        .cands
+        .first()
+        .map_or(f32::NEG_INFINITY, |c| c.score);
+    if res_top_score > prev_top_score {
+        primary_out.top_spike1 = rescue_out.top_spike1;
+    }
+    merge_into_primary(
+        env.left_context,
+        beam_width,
+        &mut primary_out.cands,
+        rescue_out.cands,
+    );
+}
+
+fn make_resume_snapshot(
+    primary_out: &SingleDecodeOut,
+    resume_pos: usize,
+    max_dst: usize,
+) -> PrefixReuse<'_> {
+    if resume_pos >= 2
+        && let Some(ref snap) = primary_out.saved_outgoing
+        && let Some(ref rkv) = primary_out.saved_root_kv
+        && snap.len() >= resume_pos
+    {
+        PrefixReuse::SnapshotResume(PrefixResume {
+            resume_pos,
+            max_dst,
+            saved_outgoing: snap.as_slice(),
+            root_kv: rkv,
+        })
+    } else {
+        PrefixReuse::Fresh
+    }
+}
+
+fn has_ascii_code_switch_cand(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
+    !is_ppl_catastrophic(out, bcfg)
+        && out
+            .cands
+            .first()
+            .is_some_and(|c| c.text.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
+#[derive(Clone, Copy)]
+struct SwapRescueSpec {
+    raw_len: usize,
+    out_beam: usize,
+    pass_beam: usize,
+    swap_cost: f32,
+}
+
+fn run_swap_repairs(
+    env: &BeamDecodeEnv<'_>,
+    kv_cache: &mut MlxPrefixCache,
+    primary_out: &mut SingleDecodeOut,
+    repairs: &[(usize, String)],
+    spec: SwapRescueSpec,
+) {
+    for (swap_i, rep) in repairs {
+        let mut opts = PassOptions::rescue(rep, rep, spec.pass_beam);
+        opts.reuse = make_resume_snapshot(primary_out, swap_i.saturating_sub(6), *swap_i);
+        let rep_out = decode_constrained_beam_single(env, kv_cache, opts);
+        let adjusted: Vec<NeuralBeamCandidate> = rep_out
+            .cands
+            .into_iter()
+            .map(|mut rc| {
+                rc.channel_cost += spec.swap_cost;
+                rc.score += spec.swap_cost;
+                rc.is_exact = false;
+                rc.consumed_bytes = spec.raw_len;
+                rc
+            })
+            .collect();
+        merge_into_primary(
+            env.left_context,
+            spec.out_beam,
+            &mut primary_out.cands,
+            adjusted,
+        );
+    }
+}
+
+fn run_escalation_and_garden_path(
+    env: &BeamDecodeEnv<'_>,
+    kv_cache: &mut MlxPrefixCache,
+    primary_out: &mut SingleDecodeOut,
+    raw_input: &str,
+    lower_input: &str,
+    beam_width: usize,
+    is_strict_canonical: bool,
+) {
+    let n = raw_input.len();
+    let bcfg = env.bcfg;
+
+    // 1. Adaptive Beam Escalation (all schemes: Full + Xiaohe/Ziranma/Microsoft).
+    let close_race = primary_out.cands.len() < 2
+        || (primary_out.cands[0].score - primary_out.cands[1].score) < 3.0;
+    let needs_escalation = is_ppl_catastrophic(primary_out, bcfg)
+        || (primary_out.top_spike1.surprisal >= bcfg.spike_rescue_threshold && close_race);
+    if !env.is_pinyin_conditioned
+        && n >= 4
+        && beam_width < bcfg.rescue_beam_width
+        && needs_escalation
+    {
+        let opts = PassOptions::rescue(raw_input, lower_input, bcfg.rescue_beam_width);
+        let escalated = decode_constrained_beam_single(env, kv_cache, opts);
+        merge_rescue_out(env, beam_width, primary_out, escalated);
+    }
+
+    // 1b. Localized Spike-Window Garden-Path Re-Expansion.
+    if !env.is_pinyin_conditioned
+        && (8..=36).contains(&n)
+        && beam_width >= bcfg.rescue_beam_width
+        && !has_ascii_code_switch_cand(primary_out, bcfg)
+        && (is_strict_canonical || env.scheme != ShuangpinScheme::Full)
+        && (is_ppl_catastrophic(primary_out, bcfg) || primary_out.top_spike1.surprisal >= 10.6)
+    {
+        let (lo, hi) = if primary_out.top_spike1.end > primary_out.top_spike1.start {
+            (
+                primary_out.top_spike1.start.saturating_sub(9),
+                (primary_out.top_spike1.end + 3).min(n),
+            )
+        } else {
+            (0, (n / 2).clamp(8, 14))
+        };
+        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
+        opts.wide_beam_window = Some((lo, hi));
+        opts.reuse = make_resume_snapshot(primary_out, lo, n);
+        let escalated = decode_constrained_beam_single(env, kv_cache, opts);
+        merge_rescue_out(env, beam_width, primary_out, escalated);
+    }
+}
+
 /// Runs Route A syllable-synchronous Pinyin-constrained autoregressive neural beam search with
-/// optional incremental keystroke KV-Cache reuse (`cache`) and dynamically injected personal
+/// optional incremental keystroke KV-Cache reuse (`beam_cache`) and dynamically injected personal
 /// entities (`dynamic_entities`).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn decode_constrained_beam(
     mlx_model: &MlxTransformer,
     kv_cache: &mut MlxPrefixCache,
@@ -585,12 +825,10 @@ pub fn decode_constrained_beam(
     let allow_traditional = left_context
         .chars()
         .any(|c| ('\u{4E00}'..='\u{9FA5}').contains(&c) && is_obvious_traditional_char(c));
-
     let bcfg = BeamSearchConfig::default();
 
-    let mut primary_out = decode_constrained_beam_single(
+    let env = BeamDecodeEnv {
         mlx_model,
-        kv_cache,
         pinyin_index,
         left_context,
         app_bundle_id,
@@ -598,522 +836,272 @@ pub fn decode_constrained_beam(
         lora_scales,
         closure_token_ids,
         closure_weight,
-        raw_input,
-        &lower_input,
         scheme,
         fuzzy,
         pangu_spacing,
         mode,
-        beam_width,
         allow_traditional,
         is_pinyin_conditioned,
         bcfg,
-        ChannelConfig::default(),
-        None,
-        // A new key can change Shuangpin syllable boundaries before the cached prefix; skip cache
-        // reuse when dynamic personal entities are active so newly learned entities appear at
-        // once.
-        beam_cache.filter(|_| scheme == ShuangpinScheme::Full && dynamic_entities.is_empty()),
-        true,
-        None,
         dynamic_entities,
-    );
-
-    let make_resume = |resume_pos: usize, max_dst: usize| -> Option<PrefixResume<'_>> {
-        if resume_pos >= 2
-            && let Some(ref snap) = primary_out.saved_outgoing
-            && let Some(ref rkv) = primary_out.saved_root_kv
-            && snap.len() >= resume_pos
-        {
-            Some(PrefixResume {
-                resume_pos,
-                max_dst,
-                saved_outgoing: snap.as_slice(),
-                root_kv: rkv,
-            })
-        } else {
-            None
-        }
     };
 
-    let is_ppl_catastrophic = |out: &SingleDecodeOut| -> bool {
-        out.cands.first().is_none_or(|c| {
-            #[allow(clippy::cast_precision_loss)]
-            let extra_chars = c.text.chars().count().saturating_sub(1) as f32;
-            let threshold =
-                -(bcfg.rescue_cold_start_nats + bcfg.rescue_per_extra_char_nats * extra_chars);
-            c.lm_log_prob < threshold
-        })
+    let primary_reuse = match beam_cache
+        .filter(|_| scheme == ShuangpinScheme::Full && dynamic_entities.is_empty())
+    {
+        Some(cache) => PrefixReuse::IncrementalCache(cache),
+        None => PrefixReuse::Fresh,
     };
-
-    let is_distressed = |out: &SingleDecodeOut| -> bool {
-        is_ppl_catastrophic(out) || out.top_spike1.surprisal >= bcfg.spike_rescue_threshold
-    };
-
-    let merge_into_primary =
-        |primary: &mut Vec<NeuralBeamCandidate>, incoming: Vec<NeuralBeamCandidate>| -> bool {
-            let mut changed = false;
-            for rc in incoming {
-                if let Some(existing) = primary.iter_mut().find(|c| c.text == rc.text) {
-                    if rc.score > existing.score {
-                        *existing = rc;
-                        changed = true;
-                    }
-                } else {
-                    primary.push(rc);
-                    changed = true;
-                }
-            }
-            if changed {
-                primary.sort_by(|a, b| b.score.total_cmp(&a.score));
-                primary.truncate(beam_width);
-                apply_pronoun_symmetry(left_context, primary);
-            }
-            changed
-        };
-
-    // 1. Adaptive Beam Escalation (all schemes: Full + Xiaohe/Ziranma/Microsoft):
-    // Clean sentences finish at fast `beam_width`; only genuinely distressed sentences at low
-    // live beam widths escalate on demand to `rescue_beam_width`.
-    let needs_escalation = {
-        let close_race = primary_out.cands.len() < 2
-            || (primary_out.cands[0].score - primary_out.cands[1].score) < 3.0;
-        is_ppl_catastrophic(&primary_out)
-            || (primary_out.top_spike1.surprisal >= bcfg.spike_rescue_threshold && close_race)
-    };
-    if !is_pinyin_conditioned && n >= 4 && beam_width < bcfg.rescue_beam_width && needs_escalation {
-        let escalated = decode_constrained_beam_single(
-            mlx_model,
-            kv_cache,
-            pinyin_index,
-            left_context,
-            app_bundle_id,
-            prefix_ids,
-            lora_scales,
-            closure_token_ids,
-            closure_weight,
+    let mut primary_out = decode_constrained_beam_single(
+        &env,
+        kv_cache,
+        PassOptions {
             raw_input,
-            &lower_input,
-            scheme,
-            fuzzy,
-            pangu_spacing,
-            mode,
-            bcfg.rescue_beam_width,
-            allow_traditional,
-            is_pinyin_conditioned,
-            bcfg,
-            ChannelConfig::default(),
-            None,
-            None,
-            false,
-            None,
-            dynamic_entities,
-        );
-        let prev_top_score = primary_out
-            .cands
-            .first()
-            .map_or(f32::NEG_INFINITY, |c| c.score);
-        let esc_top_score = escalated
-            .cands
-            .first()
-            .map_or(f32::NEG_INFINITY, |c| c.score);
-        if esc_top_score > prev_top_score {
-            primary_out.top_spike1 = escalated.top_spike1;
-        }
-        merge_into_primary(&mut primary_out.cands, escalated.cands);
-    }
+            lower_input: &lower_input,
+            beam_width,
+            channel_cfg: ChannelConfig::default(),
+            wide_beam_window: None,
+            capture_snapshot: true,
+            reuse: primary_reuse,
+        },
+    );
 
     let is_strict_canonical = scheme == ShuangpinScheme::Full
         && n >= 4
         && lower_input.bytes().all(|b| b.is_ascii_lowercase())
         && chime_phonetics::can_segment_strict_orthography(&lower_input);
 
-    let top_ppl_catastrophic = is_ppl_catastrophic(&primary_out);
-    let has_ascii_code_switch = !top_ppl_catastrophic
-        && primary_out
-            .cands
-            .first()
-            .is_some_and(|c| c.text.bytes().any(|b| b.is_ascii_alphabetic()));
+    run_escalation_and_garden_path(
+        &env,
+        kv_cache,
+        &mut primary_out,
+        raw_input,
+        &lower_input,
+        beam_width,
+        is_strict_canonical,
+    );
+    run_canonical_typo_rescue(
+        &env,
+        kv_cache,
+        &mut primary_out,
+        raw_input,
+        &lower_input,
+        beam_width,
+        is_strict_canonical,
+    );
 
-    // 1b. Localized Spike-Window Garden-Path Re-Expansion:
-    // When a canonical non-code-switching sentence still exhibits an acute semantic surprisal
-    // spike (`>= 10.6 nats`) or global perplexity distress (`n <= 36`), widen ONLY the localized
-    // byte window around the spike (up to 18 beams inside the spike window, fast 6 beams outside)
-    // so mid-sentence garden-path traps (`飞快地抛向操场 -> 跑向`, `只能靠死跟畜畜 -> 四根触须`,
-    // `称为居里温度`, `这张画儿挂这儿可以吗`) recover with zero overhead on clean, code-switching,
-    // and non-canonical typo sentences!
-    if !is_pinyin_conditioned
-        && (8..=36).contains(&n)
-        && beam_width >= bcfg.rescue_beam_width
-        && !has_ascii_code_switch
-        && (is_strict_canonical || scheme != ShuangpinScheme::Full)
-        && (top_ppl_catastrophic || primary_out.top_spike1.surprisal >= 10.6)
-    {
-        let wide_win = if primary_out.top_spike1.end > primary_out.top_spike1.start {
-            let lo = primary_out.top_spike1.start.saturating_sub(9);
-            let hi = (primary_out.top_spike1.end + 3).min(n);
-            Some((lo, hi))
-        } else {
-            Some((0, (n / 2).clamp(8, 14)))
-        };
-        let wide_resume = wide_win.and_then(|(lo, _)| make_resume(lo, n));
-        let escalated = decode_constrained_beam_single(
-            mlx_model,
-            kv_cache,
-            pinyin_index,
-            left_context,
-            app_bundle_id,
-            prefix_ids,
-            lora_scales,
-            closure_token_ids,
-            closure_weight,
-            raw_input,
-            &lower_input,
-            scheme,
-            fuzzy,
-            pangu_spacing,
-            mode,
-            beam_width.min(6),
-            allow_traditional,
-            is_pinyin_conditioned,
-            bcfg,
-            ChannelConfig::default(),
-            wide_win,
-            None,
-            false,
-            wide_resume,
-            dynamic_entities,
-        );
-        let prev_top_score = primary_out
-            .cands
-            .first()
-            .map_or(f32::NEG_INFINITY, |c| c.score);
-        let esc_top_score = escalated
-            .cands
-            .first()
-            .map_or(f32::NEG_INFINITY, |c| c.score);
-        if esc_top_score > prev_top_score {
-            primary_out.top_spike1 = escalated.top_spike1;
-        }
-        merge_into_primary(&mut primary_out.cands, escalated.cands);
-    }
+    run_non_canonical_rescues(
+        &env,
+        kv_cache,
+        &mut primary_out,
+        raw_input,
+        &lower_input,
+        beam_width,
+        is_strict_canonical,
+    );
 
-    // 2. Localized Surprisal-Spike Canonical Typo Rescue (NeighborKey + AdjacentSwap):
-    // Fires when the sentence STILL exhibits strong semantic distress after garden-path
-    // re-expansion. Code-switching sentences (`iPhone`, `Xcode`) are also allowed to rescue
-    // localized Chinese spikes (`zaiiphoneshangceshixinjieko`, `yongxcodepenxieswiftuiyemian`)
-    // because `in_non_pinyin_en` already protects the English spans!
-    let top_ppl_catastrophic = is_ppl_catastrophic(&primary_out);
-    let has_ascii_code_switch = !top_ppl_catastrophic
-        && primary_out
-            .cands
-            .first()
-            .is_some_and(|c| c.text.bytes().any(|b| b.is_ascii_alphabetic()));
-    let code_switch_has_chinese_spike =
-        has_ascii_code_switch && primary_out.top_spike1.surprisal >= bcfg.spike_rescue_threshold;
-    if scheme == ShuangpinScheme::Full
+    primary_out.cands
+}
+
+fn run_non_canonical_rescues(
+    env: &BeamDecodeEnv<'_>,
+    kv_cache: &mut MlxPrefixCache,
+    primary_out: &mut SingleDecodeOut,
+    raw_input: &str,
+    lower_input: &str,
+    beam_width: usize,
+    is_strict_canonical: bool,
+) {
+    let n = raw_input.len();
+    let bcfg = env.bcfg;
+
+    // 3. Cross-syllable adjacent transposition recovery when strict orthography fails.
+    if env.scheme == ShuangpinScheme::Full
         && n >= 4
-        && (!has_ascii_code_switch || code_switch_has_chinese_spike)
-        && lower_input.bytes().all(|b| b.is_ascii_lowercase())
-        && is_distressed(&primary_out)
-    {
-        let neighbor_window = if primary_out.top_spike1.surprisal >= bcfg.spike_rescue_threshold
-            && primary_out.top_spike1.end > primary_out.top_spike1.start
-        {
-            let lo = primary_out.top_spike1.start.saturating_sub(6);
-            let hi = (primary_out.top_spike1.end + 2).min(n);
-            Some((lo, hi))
-        } else {
-            None
-        };
-
-        let rescue_cfg = ChannelConfig {
-            enable_canonical_neighbor_typos: true,
-            canonical_neighbor_window: neighbor_window,
-            ..ChannelConfig::default()
-        };
-        let neighbor_resume =
-            neighbor_window.and_then(|(lo, _)| make_resume(lo.saturating_sub(6), n));
-        let rescue_out = decode_constrained_beam_single(
-            mlx_model,
-            kv_cache,
-            pinyin_index,
-            left_context,
-            app_bundle_id,
-            prefix_ids,
-            lora_scales,
-            closure_token_ids,
-            closure_weight,
-            raw_input,
-            &lower_input,
-            scheme,
-            fuzzy,
-            pangu_spacing,
-            mode,
-            beam_width.min(6),
-            allow_traditional,
-            is_pinyin_conditioned,
-            bcfg,
-            rescue_cfg,
-            None,
-            None,
-            false,
-            neighbor_resume,
-            dynamic_entities,
-        );
-        let prev_top_score = primary_out
-            .cands
-            .first()
-            .map_or(f32::NEG_INFINITY, |c| c.score);
-        let res_top_score = rescue_out
-            .cands
-            .first()
-            .map_or(f32::NEG_INFINITY, |c| c.score);
-        if res_top_score > prev_top_score {
-            primary_out.top_spike1 = rescue_out.top_spike1;
-        }
-        merge_into_primary(&mut primary_out.cands, rescue_out.cands);
-
-        // Localized adjacent-swap recovery ONLY if neighbor rescue did not already resolve the
-        // surprisal spike! Prioritize swaps inside the exact spike span first.
-        if is_strict_canonical && is_distressed(&primary_out) {
-            let (win_lo, win_hi) = neighbor_window.unwrap_or((0, n));
-            let spike_lo = primary_out.top_spike1.start.max(win_lo);
-            let spike_hi = primary_out.top_spike1.end.min(win_hi);
-            let raw_b = lower_input.as_bytes();
-            let mut local_swaps: Vec<(usize, String)> = Vec::new();
-            let mut try_swap_at = |i: usize| {
-                if i + 1 >= n || raw_b[i] == raw_b[i + 1] || local_swaps.len() >= 2 {
-                    return;
-                }
-                let mut swapped = raw_b.to_vec();
-                swapped.swap(i, i + 1);
-                if let Ok(s) = String::from_utf8(swapped)
-                    && chime_phonetics::can_segment_strict_orthography(&s)
-                    && !local_swaps.iter().any(|(_, prev)| prev == &s)
-                {
-                    local_swaps.push((i, s));
-                }
-            };
-            for i in spike_lo..spike_hi.min(n - 1) {
-                try_swap_at(i);
-            }
-            for i in win_lo..win_hi.min(n - 1) {
-                if i < spike_lo || i >= spike_hi {
-                    try_swap_at(i);
-                }
-            }
-            for (swap_i, rep) in local_swaps {
-                let swap_resume = make_resume(swap_i.saturating_sub(6), swap_i);
-                let rep_out = decode_constrained_beam_single(
-                    mlx_model,
-                    kv_cache,
-                    pinyin_index,
-                    left_context,
-                    app_bundle_id,
-                    prefix_ids,
-                    lora_scales,
-                    closure_token_ids,
-                    closure_weight,
-                    &rep,
-                    &rep,
-                    scheme,
-                    fuzzy,
-                    pangu_spacing,
-                    mode,
-                    beam_width.min(6),
-                    allow_traditional,
-                    is_pinyin_conditioned,
-                    bcfg,
-                    ChannelConfig::default(),
-                    None,
-                    None,
-                    false,
-                    swap_resume,
-                    dynamic_entities,
-                );
-                let adjusted: Vec<NeuralBeamCandidate> = rep_out
-                    .cands
-                    .into_iter()
-                    .map(|mut rc| {
-                        rc.channel_cost += bcfg.canonical_swap_channel_cost;
-                        rc.score += bcfg.canonical_swap_channel_cost;
-                        rc.is_exact = false;
-                        rc.consumed_bytes = n;
-                        rc
-                    })
-                    .collect();
-                merge_into_primary(&mut primary_out.cands, adjusted);
-            }
-        }
-    }
-
-    // 3. Cross-syllable adjacent transposition recovery (`dgeuo -> deguo`, `qudnao -> qundao`,
-    // `yagouo -> yaoguo`, `qiyjeia -> qiyejia`, `fayni -> fanyi`): triggered for ANY sentence
-    // length whenever strict GB/T 16159 Pinyin orthography fails and the sentence did NOT already
-    // decode cleanly as Chinese-English code-switching (`zaiobsidianlixiewenzhang -> 在 Obsidian
-    // 里写文章`, avoiding bogus `ob -> bo` -> `在博士点里写文章`)!
-    if scheme == ShuangpinScheme::Full
-        && n >= 4
-        && !has_ascii_code_switch
+        && !has_ascii_code_switch_cand(primary_out, bcfg)
         && lower_input.bytes().all(|b| b.is_ascii_lowercase())
         && !is_strict_canonical
     {
-        let mut repairs: Vec<(usize, String)> = Vec::new();
-        let raw_b = lower_input.as_bytes();
-        for i in 0..(n - 1) {
-            if raw_b[i] == raw_b[i + 1] {
-                continue;
-            }
-            let mut swapped = raw_b.to_vec();
-            swapped.swap(i, i + 1);
-            if let Ok(s) = String::from_utf8(swapped)
-                && chime_phonetics::can_segment_strict_orthography(&s)
-                && !repairs.iter().any(|(_, prev)| prev == &s)
-            {
-                repairs.push((i, s));
-                if repairs.len() >= bcfg.max_swap_repairs {
-                    break;
-                }
-            }
-        }
+        let repairs = collect_valid_adjacent_swaps(lower_input, 0..n - 1, bcfg.max_swap_repairs);
         if !repairs.is_empty() {
-            for (swap_i, rep) in repairs {
-                let swap_resume = make_resume(swap_i.saturating_sub(6), swap_i);
-                let rep_out = decode_constrained_beam_single(
-                    mlx_model,
-                    kv_cache,
-                    pinyin_index,
-                    left_context,
-                    app_bundle_id,
-                    prefix_ids,
-                    lora_scales,
-                    closure_token_ids,
-                    closure_weight,
-                    &rep,
-                    &rep,
-                    scheme,
-                    fuzzy,
-                    pangu_spacing,
-                    mode,
-                    beam_width,
-                    allow_traditional,
-                    is_pinyin_conditioned,
-                    bcfg,
-                    ChannelConfig::default(),
-                    None,
-                    None,
-                    false,
-                    swap_resume,
-                    dynamic_entities,
-                );
-                let adjusted: Vec<NeuralBeamCandidate> = rep_out
-                    .cands
-                    .into_iter()
-                    .map(|mut rc| {
-                        rc.channel_cost += bcfg.swap_channel_cost;
-                        rc.score += bcfg.swap_channel_cost;
-                        rc.is_exact = false;
-                        rc.consumed_bytes = n;
-                        rc
-                    })
-                    .collect();
-                merge_into_primary(&mut primary_out.cands, adjusted);
-            }
+            run_swap_repairs(
+                env,
+                kv_cache,
+                primary_out,
+                &repairs,
+                SwapRescueSpec {
+                    raw_len: n,
+                    out_beam: beam_width,
+                    pass_beam: beam_width,
+                    swap_cost: bcfg.swap_channel_cost,
+                },
+            );
         }
     }
 
-    // 4. Mixed Full-Pinyin + Jianpin (半简拼) Recovery (`wobzd -> 我不知道`, `wjintianqu ->
-    // 我今天去`, `nzaigm -> 你在干嘛`, `jintianwsm -> 今天为什么`, `w'jintian'qu`,
-    // `tongguohomebrewanzhuangxbanben -> 通过 Homebrew 安装新版本`):
-    // Triggered ONLY when full-Pinyin could not segment canonically AND either failed to reach
-    // the end, had catastrophic perplexity / severe spike, or contains an explicit apostrophe
-    // isolating a 1-letter initial — guaranteeing ZERO overhead and ZERO regression on standard
-    // full-Pinyin sentences!
+    // 4. Mixed Full-Pinyin + Jianpin (半简拼) Recovery.
     let has_apostrophe_initial = raw_input.contains('\'')
         && lower_input
             .split('\'')
             .any(|seg| seg.len() == 1 && seg.bytes().all(|b| b.is_ascii_lowercase()));
     let no_exact_primary = !primary_out.cands.iter().any(|c| c.is_exact);
-    let needs_mixed_jianpin = scheme == ShuangpinScheme::Full
-        && !is_pinyin_conditioned
+    if env.scheme == ShuangpinScheme::Full
+        && !env.is_pinyin_conditioned
         && n >= 3
         && !is_strict_canonical
         && (primary_out.cands.is_empty()
             || no_exact_primary
             || has_apostrophe_initial
-            || is_ppl_catastrophic(&primary_out)
-            || primary_out.top_spike1.surprisal >= 9.5);
-    if needs_mixed_jianpin {
-        let jianpin_cfg = ChannelConfig {
+            || is_ppl_catastrophic(primary_out, bcfg)
+            || primary_out.top_spike1.surprisal >= 9.5)
+    {
+        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
+        opts.channel_cfg = ChannelConfig {
             allow_mixed_jianpin: true,
             ..ChannelConfig::default()
         };
-        let jp_out = decode_constrained_beam_single(
-            mlx_model,
-            kv_cache,
-            pinyin_index,
-            left_context,
-            app_bundle_id,
-            prefix_ids,
-            lora_scales,
-            closure_token_ids,
-            closure_weight,
-            raw_input,
-            &lower_input,
-            scheme,
-            fuzzy,
-            pangu_spacing,
-            mode,
-            beam_width.min(6),
-            allow_traditional,
-            is_pinyin_conditioned,
-            bcfg,
-            jianpin_cfg,
-            None,
-            None,
-            false,
-            None,
-            dynamic_entities,
+        let jp_out = decode_constrained_beam_single(env, kv_cache, opts);
+        merge_into_primary(
+            env.left_context,
+            beam_width,
+            &mut primary_out.cands,
+            jp_out.cands,
         );
-        merge_into_primary(&mut primary_out.cands, jp_out.cands);
     }
-
-    primary_out.cands
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::fn_params_excessive_bools
-)]
-fn decode_constrained_beam_single(
-    mlx_model: &MlxTransformer,
+fn collect_valid_adjacent_swaps(
+    lower_input: &str,
+    positions: impl IntoIterator<Item = usize>,
+    limit: usize,
+) -> Vec<(usize, String)> {
+    let raw_b = lower_input.as_bytes();
+    let n = raw_b.len();
+    let mut repairs: Vec<(usize, String)> = Vec::new();
+    for i in positions {
+        if i + 1 >= n || raw_b[i] == raw_b[i + 1] || repairs.len() >= limit {
+            continue;
+        }
+        let mut swapped = raw_b.to_vec();
+        swapped.swap(i, i + 1);
+        if let Ok(s) = String::from_utf8(swapped)
+            && chime_phonetics::can_segment_strict_orthography(&s)
+            && !repairs.iter().any(|(_, prev)| prev == &s)
+        {
+            repairs.push((i, s));
+            if repairs.len() >= limit {
+                break;
+            }
+        }
+    }
+    repairs
+}
+
+fn run_canonical_typo_rescue(
+    env: &BeamDecodeEnv<'_>,
     kv_cache: &mut MlxPrefixCache,
-    pinyin_index: &TokenPinyinIndex,
-    left_context: &str,
-    app_bundle_id: &str,
-    prefix_ids: &[u32],
-    lora_scales: &[f32],
-    closure_token_ids: &[u32],
-    closure_weight: f32,
+    primary_out: &mut SingleDecodeOut,
     raw_input: &str,
     lower_input: &str,
-    scheme: ShuangpinScheme,
-    fuzzy: FuzzyConfig,
-    pangu_spacing: bool,
-    mode: ScoringMode,
     beam_width: usize,
-    allow_traditional: bool,
-    is_pinyin_conditioned: bool,
-    bcfg: BeamSearchConfig,
-    channel_cfg: ChannelConfig,
-    wide_beam_window: Option<(usize, usize)>,
-    beam_cache: Option<&mut RouteABeamCache>,
-    capture_snapshot: bool,
-    prefix_resume: Option<PrefixResume<'_>>,
-    dynamic_entities: &[DynamicEntity],
+    is_strict_canonical: bool,
+) {
+    let n = raw_input.len();
+    let bcfg = env.bcfg;
+    let has_ascii_cs = has_ascii_code_switch_cand(primary_out, bcfg);
+    let cs_has_chinese_spike =
+        has_ascii_cs && primary_out.top_spike1.surprisal >= bcfg.spike_rescue_threshold;
+    if env.scheme != ShuangpinScheme::Full
+        || n < 4
+        || (has_ascii_cs && !cs_has_chinese_spike)
+        || !lower_input.bytes().all(|b| b.is_ascii_lowercase())
+        || !is_distressed(primary_out, bcfg)
+    {
+        return;
+    }
+
+    let neighbor_window = if primary_out.top_spike1.surprisal >= bcfg.spike_rescue_threshold
+        && primary_out.top_spike1.end > primary_out.top_spike1.start
+    {
+        let lo = primary_out.top_spike1.start.saturating_sub(6);
+        let hi = (primary_out.top_spike1.end + 2).min(n);
+        Some((lo, hi))
+    } else {
+        None
+    };
+
+    let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
+    opts.channel_cfg = ChannelConfig {
+        enable_canonical_neighbor_typos: true,
+        canonical_neighbor_window: neighbor_window,
+        ..ChannelConfig::default()
+    };
+    opts.reuse = neighbor_window.map_or(PrefixReuse::Fresh, |(lo, _)| {
+        make_resume_snapshot(primary_out, lo.saturating_sub(6), n)
+    });
+    let rescue_out = decode_constrained_beam_single(env, kv_cache, opts);
+    merge_rescue_out(env, beam_width, primary_out, rescue_out);
+
+    if is_strict_canonical && is_distressed(primary_out, bcfg) {
+        let (win_lo, win_hi) = neighbor_window.unwrap_or((0, n));
+        let spike_lo = primary_out.top_spike1.start.max(win_lo);
+        let spike_hi = primary_out.top_spike1.end.min(win_hi);
+        let prioritized = (spike_lo..spike_hi.min(n - 1))
+            .chain((win_lo..win_hi.min(n - 1)).filter(|&i| i < spike_lo || i >= spike_hi));
+        let local_swaps = collect_valid_adjacent_swaps(lower_input, prioritized, 2);
+        run_swap_repairs(
+            env,
+            kv_cache,
+            primary_out,
+            &local_swaps,
+            SwapRescueSpec {
+                raw_len: n,
+                out_beam: beam_width,
+                pass_beam: beam_width.min(6),
+                swap_cost: bcfg.canonical_swap_channel_cost,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_constrained_beam_single(
+    env: &BeamDecodeEnv<'_>,
+    kv_cache: &mut MlxPrefixCache,
+    pass: PassOptions<'_>,
 ) -> SingleDecodeOut {
+    let &BeamDecodeEnv {
+        mlx_model,
+        pinyin_index,
+        left_context,
+        app_bundle_id,
+        prefix_ids,
+        lora_scales,
+        closure_token_ids,
+        closure_weight,
+        scheme,
+        fuzzy,
+        pangu_spacing,
+        mode,
+        allow_traditional,
+        is_pinyin_conditioned,
+        bcfg,
+        dynamic_entities,
+    } = env;
+    let PassOptions {
+        raw_input,
+        lower_input,
+        beam_width,
+        channel_cfg,
+        wide_beam_window,
+        capture_snapshot,
+        reuse,
+    } = pass;
+    let (beam_cache, prefix_resume) = match reuse {
+        PrefixReuse::Fresh => (None, None),
+        PrefixReuse::IncrementalCache(cache) => (Some(cache), None),
+        PrefixReuse::SnapshotResume(pr) => (None, Some(pr)),
+    };
     let empty_out = || SingleDecodeOut {
         cands: Vec::new(),
         top_spike1: SurprisalSpike::default(),

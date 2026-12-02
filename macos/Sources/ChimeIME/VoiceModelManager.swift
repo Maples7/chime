@@ -175,13 +175,21 @@ public struct VoiceModelPack: Sendable {
         "vocab.json",
         "merges.txt"
     ]
+    public static let editTaggerRequiredFiles = [
+        "model.safetensors",
+        "config.json",
+        "vocab.json",
+        "merges.txt"
+    ]
 
     public let rootDirectory: URL
     public let packDirectory: URL
+    public let editTaggerDirectory: URL
 
     public init(rootDirectory: URL, packId: String = VoiceModelPack.defaultPackId) {
         self.rootDirectory = rootDirectory
         self.packDirectory = rootDirectory.appendingPathComponent(packId, isDirectory: true)
+        self.editTaggerDirectory = rootDirectory.appendingPathComponent("edit_tagger", isDirectory: true)
     }
 
     private struct VersionMeta: Codable {
@@ -245,6 +253,36 @@ public struct VoiceModelPack: Sendable {
             let url = dir.appendingPathComponent(name)
             let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             return vals?.isRegularFile == true && (vals?.fileSize ?? 0) > 0
+        }
+    }
+
+    public static func isValidEditTaggerDirectory(_ dir: URL) -> Bool {
+        editTaggerRequiredFiles.allSatisfy { name in
+            let url = dir.appendingPathComponent(name)
+            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            return vals?.isRegularFile == true && (vals?.fileSize ?? 0) > 0
+        }
+    }
+
+    public var isEditTaggerInstalled: Bool {
+        Self.isValidEditTaggerDirectory(editTaggerDirectory)
+    }
+
+    public var editTaggerInstalledVersion: String? {
+        guard isEditTaggerInstalled else { return nil }
+        let metaURL = editTaggerDirectory.appendingPathComponent("version.json")
+        if let data = try? Data(contentsOf: metaURL),
+           let meta = try? JSONDecoder().decode(VersionMeta.self, from: data),
+           !meta.version.isEmpty
+        {
+            return meta.version
+        }
+        return "0.25.0"
+    }
+
+    public func writeEditTaggerVersion(_ version: String) {
+        if let data = try? JSONEncoder().encode(VersionMeta(version: version, tier: "edit_tagger")) {
+            try? data.write(to: editTaggerDirectory.appendingPathComponent("version.json"), options: .atomic)
         }
     }
 
@@ -445,6 +483,108 @@ public struct VoiceModelPack: Sendable {
         try fm.moveItem(at: candidateDir, to: packDirectory)
     }
 
+    /// Downloads and atomically installs the compact non-autoregressive Bidirectional Edit-Tagging
+    /// Pass 2 pack into `voice-models/edit_tagger/` without touching the acoustic ASR backbone.
+    public func downloadEditTaggerArchive(
+        from archiveURL: URL,
+        expectedSha256: String?,
+        expectedBytes: UInt64? = nil,
+        progress: @escaping @Sendable (String, Double?) async -> Void
+    ) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+
+        let tmpZip = rootDirectory.appendingPathComponent(".download-edittagger-\(UUID().uuidString).zip")
+        defer { try? fm.removeItem(at: tmpZip) }
+
+        await progress("正在下载双向润色引擎（Edit-Tagger）…", 0.0)
+        let response = try await ChimeProgressDownloader.download(
+            from: archiveURL,
+            to: tmpZip,
+            fallbackTotalBytes: expectedBytes,
+            timeoutSeconds: 900
+        ) { written, total in
+            let writtenMB = Double(written) / 1_000_000.0
+            let msg: String
+            let frac: Double?
+            if total > 0 {
+                let totalMB = Double(total) / 1_000_000.0
+                let f = min(1.0, max(0.0, Double(written) / Double(total)))
+                let pct = Int((f * 100.0).rounded())
+                msg = String(format: "正在下载双向润色引擎：%.1f / %.1f MB (%d%%)", writtenMB, totalMB, pct)
+                frac = f
+            } else {
+                msg = String(format: "正在下载双向润色引擎：%.1f MB…", writtenMB)
+                frac = nil
+            }
+            Task { await progress(msg, frac) }
+        }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw NSError(
+                domain: "ChimeVoice",
+                code: 21,
+                userInfo: [NSLocalizedDescriptionKey: "双向润色引擎下载失败（HTTP \(status)）。"]
+            )
+        }
+        try Task.checkCancellation()
+
+        if let expected = expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !expected.isEmpty
+        {
+            await progress("正在校验双向润色引擎 SHA-256…", nil)
+            let actual = try Self.sha256Hex(of: tmpZip)
+            guard actual == expected else {
+                throw NSError(
+                    domain: "ChimeVoice",
+                    code: 22,
+                    userInfo: [NSLocalizedDescriptionKey: "安全拦截：双向润色引擎 SHA-256 校验失败。"]
+                )
+            }
+        }
+        try Task.checkCancellation()
+
+        let staging = rootDirectory.appendingPathComponent(".partial-edittagger-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+
+        await progress("正在解压双向润色引擎…", nil)
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-x", "-k", tmpZip.path, staging.path]
+        try ditto.run()
+        ditto.waitUntilExit()
+        guard ditto.terminationStatus == 0 else {
+            throw NSError(
+                domain: "ChimeVoice",
+                code: 23,
+                userInfo: [NSLocalizedDescriptionKey: "解压双向润色引擎失败。"]
+            )
+        }
+
+        let candidateDir: URL
+        if Self.isValidEditTaggerDirectory(staging) {
+            candidateDir = staging
+        } else if let nested = (try? fm.contentsOfDirectory(
+            at: staging,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ))?.first(where: { Self.isValidEditTaggerDirectory($0) }) {
+            candidateDir = nested
+        } else {
+            throw NSError(
+                domain: "ChimeVoice",
+                code: 24,
+                userInfo: [NSLocalizedDescriptionKey: "双向润色引擎压缩包缺少必要文件。"]
+            )
+        }
+
+        if fm.fileExists(atPath: editTaggerDirectory.path) {
+            try fm.removeItem(at: editTaggerDirectory)
+        }
+        try fm.moveItem(at: candidateDir, to: editTaggerDirectory)
+    }
+
     private static func sha256Hex(of fileURL: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
@@ -466,6 +606,8 @@ public final class VoiceModelManager: ObservableObject {
     @Published public private(set) var installed: Bool
     @Published public private(set) var installedVersion: String?
     @Published public private(set) var installedTier: VoiceModelTier
+    @Published public private(set) var editTaggerInstalled: Bool
+    @Published public private(set) var editTaggerVersion: String?
     @Published public private(set) var diskUsageBytes: UInt64
     @Published public private(set) var progressMessage: String?
     @Published public private(set) var downloadFraction: Double?
@@ -485,6 +627,8 @@ public final class VoiceModelManager: ObservableObject {
         self.installed = pack.isInstalled
         self.installedVersion = pack.installedVersion
         self.installedTier = pack.installedTier
+        self.editTaggerInstalled = pack.isEditTaggerInstalled
+        self.editTaggerVersion = pack.editTaggerInstalledVersion
         self.diskUsageBytes = pack.totalDiskUsageBytes
     }
 
@@ -500,11 +644,74 @@ public final class VoiceModelManager: ObservableObject {
         return ChimeUpdateManager.isVersionNewer(remoteVer, than: localVer) ? remoteVer : nil
     }
 
+    public func availableEditTaggerUpdate(manifest: ChimeReleaseManifest?) -> String? {
+        guard installed,
+              let remoteVer = manifest?.voice_edit_tagger_version,
+              !remoteVer.isEmpty,
+              let urlStr = manifest?.voice_edit_tagger_url,
+              !urlStr.isEmpty
+        else {
+            return nil
+        }
+        if !editTaggerInstalled {
+            return remoteVer
+        }
+        let localVer = editTaggerVersion ?? "0.24.0"
+        return ChimeUpdateManager.isVersionNewer(remoteVer, than: localVer) ? remoteVer : nil
+    }
+
     public func refresh() {
         installed = pack.isInstalled
         installedVersion = pack.installedVersion
         installedTier = pack.installedTier
+        editTaggerInstalled = pack.isEditTaggerInstalled
+        editTaggerVersion = pack.editTaggerInstalledVersion
         diskUsageBytes = pack.totalDiskUsageBytes
+    }
+
+    public func downloadOfficialEditTagger() {
+        guard downloadTask == nil else { return }
+        errorMessage = nil
+        downloadFraction = nil
+        progressMessage = "正在获取双向润色引擎清单…"
+
+        let targetPack = pack
+        downloadTask = Task {
+            if ChimeUpdateManager.shared.latestManifest == nil {
+                await ChimeUpdateManager.shared.refreshManifest(userInitiated: false)
+            }
+            let manifest = ChimeUpdateManager.shared.latestManifest
+            guard let urlStr = manifest?.voice_edit_tagger_url, let url = URL(string: urlStr) else {
+                self.progressMessage = nil
+                self.downloadFraction = nil
+                self.errorMessage = "当前发版清单尚未包含双向润色引擎下载地址。"
+                self.downloadTask = nil
+                return
+            }
+            let targetVer = manifest?.voice_edit_tagger_version ?? "0.25.0"
+            do {
+                ChimeVoiceController.shared.shutdownWorker()
+                try await targetPack.downloadEditTaggerArchive(
+                    from: url,
+                    expectedSha256: manifest?.voice_edit_tagger_sha256,
+                    expectedBytes: manifest?.voice_edit_tagger_bytes
+                ) { msg, frac in
+                    await MainActor.run {
+                        self.progressMessage = msg
+                        self.downloadFraction = frac
+                    }
+                }
+                targetPack.writeEditTaggerVersion(targetVer)
+            } catch {
+                if !Task.isCancelled {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+            self.refresh()
+            self.progressMessage = nil
+            self.downloadFraction = nil
+            self.downloadTask = nil
+        }
     }
 
     public func downloadOfficialPack(tier: VoiceModelTier = .standard) {
@@ -557,6 +764,22 @@ public final class VoiceModelManager: ObservableObject {
                     }
                 }
                 targetPack.writeInstalledVersion(targetVersion, tier: tier)
+                if let taggerURLStr = manifest?.voice_edit_tagger_url,
+                   let taggerURL = URL(string: taggerURLStr),
+                   !targetPack.isEditTaggerInstalled
+                {
+                    try await targetPack.downloadEditTaggerArchive(
+                        from: taggerURL,
+                        expectedSha256: manifest?.voice_edit_tagger_sha256,
+                        expectedBytes: manifest?.voice_edit_tagger_bytes
+                    ) { msg, frac in
+                        await MainActor.run {
+                            self.progressMessage = msg
+                            self.downloadFraction = frac
+                        }
+                    }
+                    targetPack.writeEditTaggerVersion(manifest?.voice_edit_tagger_version ?? "0.25.0")
+                }
             } catch {
                 if !Task.isCancelled {
                     self.errorMessage = error.localizedDescription

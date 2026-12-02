@@ -4,7 +4,7 @@
 //! `@MainActor`; [`ChimeVoiceHandle`] is internally synchronized and thread-safe.
 
 use std::{
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, c_char},
     path::PathBuf,
     time::Duration,
 };
@@ -14,14 +14,12 @@ use chime_voice::{
     run_stdio_worker,
 };
 
+use crate::{encode_json, ffi_guard, to_c_string};
+
 /// Opaque thread-safe handle owned by Swift's `ChimeVoiceController`.
 #[derive(Debug, Default)]
 pub struct ChimeVoiceHandle {
     coordinator: VoiceCoordinator,
-}
-
-fn to_c_string(s: &str) -> *mut c_char {
-    CString::new(s.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 unsafe fn opt_str(ptr: *const c_char) -> Option<String> {
@@ -33,6 +31,21 @@ unsafe fn opt_str(ptr: *const c_char) -> Option<String> {
         .to_string_lossy()
         .into_owned();
     if s.is_empty() { None } else { Some(s) }
+}
+
+unsafe fn with_voice_ref<T>(
+    voice: *mut ChimeVoiceHandle,
+    fallback: T,
+    f: impl FnOnce(&VoiceCoordinator) -> T,
+) -> T {
+    if voice.is_null() {
+        return fallback;
+    }
+    ffi_guard(fallback, || {
+        // SAFETY: Caller guarantees `voice` is valid and internally synchronized.
+        let handle = unsafe { &*voice };
+        f(&handle.coordinator)
+    })
 }
 
 /// Entry point invoked by `Chime.app/Contents/MacOS/Chime --voice-worker` BEFORE `IMKServer` or
@@ -55,7 +68,9 @@ pub extern "C" fn chime_voice_worker_main(idle_timeout_secs: u64) -> i32 {
 /// starts).
 #[unsafe(no_mangle)]
 pub extern "C" fn chime_voice_new() -> *mut ChimeVoiceHandle {
-    Box::into_raw(Box::new(ChimeVoiceHandle::default()))
+    ffi_guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(ChimeVoiceHandle::default()))
+    })
 }
 
 /// Frees a [`ChimeVoiceHandle`] and terminates any warm worker subprocess.
@@ -66,8 +81,10 @@ pub extern "C" fn chime_voice_new() -> *mut ChimeVoiceHandle {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_free(voice: *mut ChimeVoiceHandle) {
     if !voice.is_null() {
-        // SAFETY: Allocated via `Box::into_raw`.
-        unsafe { drop(Box::from_raw(voice)) };
+        ffi_guard((), || {
+            // SAFETY: Allocated via `Box::into_raw`.
+            unsafe { drop(Box::from_raw(voice)) };
+        });
     }
 }
 
@@ -92,32 +109,29 @@ pub unsafe extern "C" fn chime_voice_start(
         return to_c_string("voice handle is null");
     }
     // SAFETY: Caller contract.
-    let (Some(exe), Some(dir)) = (unsafe { opt_str(executable_path) }, unsafe {
-        opt_str(model_dir)
-    }) else {
-        return to_c_string("缺少语音模型目录或可执行文件路径");
-    };
-    // SAFETY: Caller contract.
-    let prompt = unsafe { opt_str(system_prompt) }.unwrap_or_default();
-    // SAFETY: Caller contract.
-    let prev = unsafe { opt_str(prev_commit) }.unwrap_or_default();
-    // SAFETY: Caller contract.
-    let style = unsafe { opt_str(output_style) }.map_or(VoiceOutputStyle::LightClean, |s| {
-        VoiceOutputStyle::from_config_str(&s)
-    });
-    // SAFETY: `voice` is valid and internally synchronized.
-    let handle = unsafe { &*voice };
-    match handle.coordinator.start_session(StartSessionRequest {
-        executable_path: PathBuf::from(exe),
-        model_dir: PathBuf::from(dir),
-        system_prompt: prompt,
-        prev_commit: prev,
-        live_preview,
-        max_record_secs,
-        output_style: style,
-    }) {
-        Ok(()) => std::ptr::null_mut(),
-        Err(e) => to_c_string(&e.to_string()),
+    unsafe {
+        with_voice_ref(voice, to_c_string("语音引擎内部异常"), |coord| {
+            let (Some(exe), Some(dir)) = (opt_str(executable_path), opt_str(model_dir)) else {
+                return to_c_string("缺少语音模型目录或可执行文件路径");
+            };
+            let prompt = opt_str(system_prompt).unwrap_or_default();
+            let prev = opt_str(prev_commit).unwrap_or_default();
+            let style = opt_str(output_style).map_or(VoiceOutputStyle::LightClean, |s| {
+                VoiceOutputStyle::from_config_str(&s)
+            });
+            match coord.start_session(StartSessionRequest {
+                executable_path: PathBuf::from(exe),
+                model_dir: PathBuf::from(dir),
+                system_prompt: prompt,
+                prev_commit: prev,
+                live_preview,
+                max_record_secs,
+                output_style: style,
+            }) {
+                Ok(()) => std::ptr::null_mut(),
+                Err(e) => to_c_string(&e.to_string()),
+            }
+        })
     }
 }
 
@@ -132,14 +146,16 @@ pub unsafe extern "C" fn chime_voice_push_pcm(
     samples: *const f32,
     len: usize,
 ) {
-    if voice.is_null() || samples.is_null() || len == 0 {
+    if samples.is_null() || len == 0 {
         return;
     }
-    // SAFETY: Caller guarantees `len` readable samples.
-    let pcm = unsafe { std::slice::from_raw_parts(samples, len) };
-    // SAFETY: `voice` is valid and internally synchronized.
-    let handle = unsafe { &*voice };
-    handle.coordinator.push_pcm(pcm);
+    // SAFETY: Caller contract.
+    unsafe {
+        with_voice_ref(voice, (), |coord| {
+            let pcm = std::slice::from_raw_parts(samples, len);
+            coord.push_pcm(pcm);
+        });
+    }
 }
 
 /// Signals hotkey release; the worker completes final decoding and transitions to `done`.
@@ -149,11 +165,10 @@ pub unsafe extern "C" fn chime_voice_push_pcm(
 /// `voice` must be null or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_stop(voice: *mut ChimeVoiceHandle) {
-    if voice.is_null() {
-        return;
+    // SAFETY: Caller contract.
+    unsafe {
+        with_voice_ref(voice, (), VoiceCoordinator::stop);
     }
-    // SAFETY: `voice` is valid.
-    unsafe { &*voice }.coordinator.stop();
 }
 
 /// Cancels the active dictation session and discards uncommitted text.
@@ -163,11 +178,10 @@ pub unsafe extern "C" fn chime_voice_stop(voice: *mut ChimeVoiceHandle) {
 /// `voice` must be null or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_cancel(voice: *mut ChimeVoiceHandle) {
-    if voice.is_null() {
-        return;
+    // SAFETY: Caller contract.
+    unsafe {
+        with_voice_ref(voice, (), VoiceCoordinator::cancel);
     }
-    // SAFETY: `voice` is valid.
-    unsafe { &*voice }.coordinator.cancel();
 }
 
 /// Marks the finished session idle after text has been committed (keeps worker warm for 120s).
@@ -177,11 +191,10 @@ pub unsafe extern "C" fn chime_voice_cancel(voice: *mut ChimeVoiceHandle) {
 /// `voice` must be null or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_end(voice: *mut ChimeVoiceHandle) {
-    if voice.is_null() {
-        return;
+    // SAFETY: Caller contract.
+    unsafe {
+        with_voice_ref(voice, (), VoiceCoordinator::end);
     }
-    // SAFETY: `voice` is valid.
-    unsafe { &*voice }.coordinator.end();
 }
 
 /// Immediately shuts down the warm `--voice-worker` subprocess to reclaim 100% of unified memory.
@@ -191,11 +204,10 @@ pub unsafe extern "C" fn chime_voice_end(voice: *mut ChimeVoiceHandle) {
 /// `voice` must be null or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_shutdown_worker(voice: *mut ChimeVoiceHandle) {
-    if voice.is_null() {
-        return;
+    // SAFETY: Caller contract.
+    unsafe {
+        with_voice_ref(voice, (), VoiceCoordinator::shutdown_worker);
     }
-    // SAFETY: `voice` is valid.
-    unsafe { &*voice }.coordinator.shutdown_worker();
 }
 
 /// Returns the current [`chime_voice::VoiceSnapshot`] encoded as JSON. Free with
@@ -206,10 +218,10 @@ pub unsafe extern "C" fn chime_voice_shutdown_worker(voice: *mut ChimeVoiceHandl
 /// `voice` must be null or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_snapshot(voice: *mut ChimeVoiceHandle) -> *mut c_char {
-    if voice.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_voice_ref(voice, std::ptr::null_mut(), |coord| {
+            encode_json(&coord.take_snapshot())
+        })
     }
-    // SAFETY: `voice` is valid.
-    let snap = unsafe { &*voice }.coordinator.take_snapshot();
-    to_c_string(&serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()))
 }

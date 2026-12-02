@@ -449,15 +449,132 @@ struct DraftBilingualContext {
     lower: String,
     compact: String,
     ascii_words: Vec<(String, String)>,
-    /// Linearized sequence of `(fuzzy_mandarin_syl, folded_consonant)` across CJK chars & digits
-    /// in `draft`, enabling general cross-lingual alignment (`四比特` <-> `4-bit`, `八比特` <->
-    /// `8-bit`) without any word-specific rules.
-    spoken_syls: Vec<(String, Option<char>)>,
+    /// Linearized sequence of `(fuzzy_mandarin_syl, folded_consonant, original_char)` across CJK
+    /// chars & digits in `draft`, enabling general cross-lingual alignment (`四比特` <-> `4-bit`,
+    /// `八比特` <-> `8-bit`) without any word-specific rules.
+    spoken_syls: Vec<(String, Option<char>, Option<char>)>,
+}
+
+/// Converts a contiguous Mandarin numeral slice (`一百`, `八百`, `二十四`, `一零零`, `五`, `两百`)
+/// into its Arabic decimal string (`100`, `800`, `24`, `100`, `5`, `200`).
+fn parse_mandarin_numeral_run(run: &[char]) -> Option<String> {
+    if run.is_empty() {
+        return None;
+    }
+    let digit_val = |c: char| -> Option<u64> {
+        match c {
+            '零' | '〇' => Some(0),
+            '一' | '幺' => Some(1),
+            '二' | '两' | '俩' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        }
+    };
+    let unit_val = |c: char| -> Option<u64> {
+        match c {
+            '十' => Some(10),
+            '百' => Some(100),
+            '千' => Some(1000),
+            _ => None,
+        }
+    };
+
+    let has_unit = run.iter().any(|&c| unit_val(c).is_some());
+    if !has_unit {
+        let mut out = String::with_capacity(run.len());
+        for &c in run {
+            let d = digit_val(c)?;
+            out.push(char::from(b'0' + u8::try_from(d).ok()?));
+        }
+        return Some(out);
+    }
+
+    let mut total = 0u64;
+    let mut current: Option<u64> = None;
+    for &c in run {
+        if let Some(d) = digit_val(c) {
+            current = Some(d);
+        } else {
+            let u = unit_val(c)?;
+            let mult = current.unwrap_or(1);
+            total = total.saturating_add(mult.saturating_mul(u));
+            current = None;
+        }
+    }
+    if let Some(rem) = current {
+        total = total.saturating_add(rem);
+    }
+    Some(total.to_string())
+}
+
+fn is_mandarin_numeral_char(c: char) -> bool {
+    matches!(
+        c,
+        '零' | '〇'
+            | '一'
+            | '幺'
+            | '二'
+            | '两'
+            | '俩'
+            | '三'
+            | '四'
+            | '五'
+            | '六'
+            | '七'
+            | '八'
+            | '九'
+            | '十'
+            | '百'
+            | '千'
+    )
+}
+
+/// Normalizes spoken Mandarin numerals immediately following ASCII letters (`a一百 -> a100`,
+/// `h八百 -> h800`, `g五 -> g5`, `gpt四 -> gpt4`, `qwen三 -> qwen3`) so pure-acoustic Pass 1
+/// drafts match alphanumeric entities in Pass 2 Phonetic RAG with zero bias-prompt coupling.
+fn normalize_alphanumeric_cn_numerals(lower: &str) -> String {
+    let chars: Vec<char> = lower.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(lower.len());
+    let mut i = 0usize;
+    let mut prev_was_ascii_alpha = false;
+    while i < n {
+        let c = chars[i];
+        if prev_was_ascii_alpha && is_mandarin_numeral_char(c) {
+            let start = i;
+            while i < n && is_mandarin_numeral_char(chars[i]) {
+                i += 1;
+            }
+            if let Some(digits) = parse_mandarin_numeral_run(&chars[start..i]) {
+                out.push_str(&digits);
+            } else {
+                for &ch in &chars[start..i] {
+                    out.push(ch);
+                }
+            }
+            prev_was_ascii_alpha = false;
+            continue;
+        }
+        out.push(c);
+        if c.is_ascii_alphabetic() {
+            prev_was_ascii_alpha = true;
+        } else if !c.is_whitespace() && c != '-' {
+            prev_was_ascii_alpha = false;
+        }
+        i += 1;
+    }
+    out
 }
 
 impl DraftBilingualContext {
     fn new(draft: &str, chars: &[char], char_opts: &[Vec<String>]) -> Self {
-        let lower = draft.to_ascii_lowercase();
+        let lower = normalize_alphanumeric_cn_numerals(&draft.to_ascii_lowercase());
         let compact: String = lower
             .chars()
             .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '.'))
@@ -474,13 +591,13 @@ impl DraftBilingualContext {
         let mut spoken_syls = Vec::with_capacity(chars.len());
         for (i, &c) in chars.iter().enumerate() {
             if let Some(syl) = char_opts[i].first() {
-                spoken_syls.push((syl.clone(), cjk_syllable_consonant(syl)));
+                spoken_syls.push((syl.clone(), cjk_syllable_consonant(syl), Some(c)));
             } else if let Some(dsyl) = digit_to_mandarin_fuzzy(c) {
-                spoken_syls.push((dsyl.to_string(), cjk_syllable_consonant(dsyl)));
-            } else if !spoken_syls.last().is_some_and(|(s, _)| s.is_empty()) {
+                spoken_syls.push((dsyl.to_string(), cjk_syllable_consonant(dsyl), Some(c)));
+            } else if !spoken_syls.last().is_some_and(|(s, _, _)| s.is_empty()) {
                 // Insert a clause/token boundary marker so cross-lingual CJK windows never bridge
                 // across punctuation, spaces, or interleaved ASCII tokens.
-                spoken_syls.push((String::new(), None));
+                spoken_syls.push((String::new(), None, None));
             }
         }
         Self {
@@ -590,16 +707,24 @@ impl DraftBilingualContext {
             return None;
         }
 
-        // 4. Short 1-2 letter key/code token (`Fn`, `A100`, `L4`, `G4`, `M5`): matches exact prefix
-        //    or short `<= 3` char alphanumeric code sharing the leading letter (`F1 -> Fn`, `A10 ->
-        //    A100`), never matching ordinary English prose (`Flash`).
+        // 4. Short 1-2 letter key/code token (`Fn`, `A100`, `L4`, `G4`, `M5`): when the entity
+        //    carries digits (`A100`, `G5`, `M4`), require the matched draft token to also carry
+        //    digits so bare English articles (`a`, `g`) never falsely trigger GPU/chip names;
+        //    pure-alpha 2-letter keys (`Fn`) still match `F1 -> Fn`.
         if !entry.alpha_raw.is_empty() && entry.alpha_raw.len() <= 2 {
             let lead = entry.alpha_raw.as_bytes()[0] as char;
+            let has_digits = !entry.digit_syls.is_empty();
             for (w, _) in &self.ascii_words {
-                if w.starts_with(&entry.alpha_raw)
-                    || (w.len() <= 3
-                        && w.starts_with(lead)
-                        && (w.bytes().any(|b| b.is_ascii_digit()) || w.len() <= 2))
+                let w_has_digit = w.bytes().any(|b| b.is_ascii_digit());
+                if has_digits {
+                    if w_has_digit
+                        && w.starts_with(&entry.alpha_raw)
+                        && w.len() <= entry.compact_lower.len() + 1
+                    {
+                        return Some(1);
+                    }
+                } else if w.starts_with(&entry.alpha_raw)
+                    || (w.len() <= 3 && w.starts_with(lead) && (w_has_digit || w.len() <= 2))
                 {
                     return Some(1);
                 }
@@ -609,16 +734,29 @@ impl DraftBilingualContext {
     }
 
     fn matches_cjk_consonant_skeleton(&self, target_folded: &str) -> bool {
+        const CJK_STOP_CHARS: &[char] = &[
+            '把', '的', '了', '是', '在', '我', '你', '他', '不', '要', '这', '那', '可', '能',
+            '会', '也', '都', '就', '说', '给', '和', '与', '很', '被', '让',
+        ];
         let tlen = target_folded.len();
         if tlen < 3 || self.spoken_syls.len() < tlen {
             return false;
         }
         for start in 0..=(self.spoken_syls.len() - tlen) {
             let window = &self.spoken_syls[start..start + tlen];
-            if window.iter().any(|(s, c)| s.is_empty() || c.is_none()) {
+            if window.iter().any(|(s, c, _)| s.is_empty() || c.is_none()) {
                 continue;
             }
-            let cjk_skel: String = window.iter().filter_map(|(_, c)| *c).collect();
+            // Reject ordinary Chinese grammar spans containing high-frequency function words
+            // (flight-recorder #424: `可能把` `klb` must never falsely trigger `Colab` `klb`).
+            if window
+                .iter()
+                .filter_map(|(_, _, ch)| *ch)
+                .any(|ch| CJK_STOP_CHARS.contains(&ch))
+            {
+                continue;
+            }
+            let cjk_skel: String = window.iter().filter_map(|(_, c, _)| *c).collect();
             if cjk_skel == target_folded {
                 return true;
             }
@@ -895,6 +1033,20 @@ impl std::fmt::Debug for PackDictRag {
     }
 }
 
+struct PackContinuationMatch {
+    cmp_len: usize,
+    cont_cjk_len: usize,
+    joiner: Option<char>,
+    clean: String,
+}
+
+struct PackSpanMatch {
+    start: usize,
+    span_len: usize,
+    verse: String,
+    continuation: Option<PackContinuationMatch>,
+}
+
 impl PackDictRag {
     /// Opens all readable `.imedict` pack files via zero-copy `mmap`.
     #[must_use]
@@ -914,6 +1066,122 @@ impl PackDictRag {
         self.dicts.is_empty()
     }
 
+    fn find_pack_span_matches(
+        &self,
+        cjk_chars: &[char],
+        require_strong_gate: bool,
+    ) -> Vec<PackSpanMatch> {
+        let n = cjk_chars.len();
+        if n < 4 || self.dicts.is_empty() {
+            return Vec::new();
+        }
+        let char_syls: Vec<Vec<SyllableId>> = cjk_chars
+            .iter()
+            .map(|&c| char_exact_syllable_ids(c))
+            .collect();
+        let mut covered = vec![false; n];
+        let mut matches = Vec::new();
+        let mut scratch = Vec::with_capacity(4);
+        let mut combo_cur = Vec::with_capacity(12);
+        let mut combos: Vec<Vec<SyllableId>> = Vec::with_capacity(4);
+
+        let max_span = n.min(12);
+        for span_len in (4..=max_span).rev() {
+            let mut start = 0usize;
+            while start + span_len <= n {
+                if covered[start..start + span_len].iter().any(|&c| c)
+                    || char_syls[start..start + span_len].iter().any(Vec::is_empty)
+                {
+                    start += 1;
+                    continue;
+                }
+                combos.clear();
+                combo_cur.clear();
+                expand_syllable_ids(
+                    &char_syls[start..start + span_len],
+                    0,
+                    &mut combo_cur,
+                    &mut combos,
+                    4,
+                );
+                let mut matched_entry: Option<(String, usize)> = None;
+                'dict_loop: for (dict_idx, dict) in self.dicts.iter().enumerate() {
+                    for combo in &combos {
+                        scratch.clear();
+                        dict.lookup_exact_into(combo, 2, &mut scratch);
+                        if let Some(best) = scratch.iter().find(|e| {
+                            e.surface.chars().count() == span_len
+                                && e.surface.chars().all(is_cjk_han)
+                        }) {
+                            matched_entry = Some((best.surface.clone(), dict_idx));
+                            break 'dict_loop;
+                        }
+                    }
+                }
+
+                if let Some((verse, dict_idx)) = matched_entry {
+                    let rem_start = start + span_len;
+                    let continuation =
+                        self.match_continuation(cjk_chars, rem_start, &verse, dict_idx);
+                    if !require_strong_gate || span_len >= 5 || continuation.is_some() {
+                        for c in &mut covered[start..start + span_len] {
+                            *c = true;
+                        }
+                        if let Some(cont) = &continuation {
+                            for c in &mut covered[rem_start..rem_start + cont.cmp_len] {
+                                *c = true;
+                            }
+                        }
+                        matches.push(PackSpanMatch {
+                            start,
+                            span_len,
+                            verse,
+                            continuation,
+                        });
+                        start += span_len;
+                        continue;
+                    }
+                }
+                start += 1;
+            }
+        }
+        matches
+    }
+
+    fn match_continuation(
+        &self,
+        cjk_chars: &[char],
+        rem_start: usize,
+        verse: &str,
+        dict_idx: usize,
+    ) -> Option<PackContinuationMatch> {
+        let n = cjk_chars.len();
+        if rem_start + 3 > n {
+            return None;
+        }
+        let cont_raw = self.dicts[dict_idx].lookup_continuation(verse)?;
+        let (joiner, clean) = strip_pack_continuation_joiner(cont_raw);
+        let cont_cjk: Vec<char> = clean.chars().filter(|&c| is_cjk_han(c)).collect();
+        if cont_cjk.len() < 3 {
+            return None;
+        }
+        let cmp_len = (n - rem_start).min(cont_cjk.len());
+        if cmp_len < 3
+            || !phonetic_prefix_corroborates(
+                &cjk_chars[rem_start..rem_start + cmp_len],
+                &cont_cjk[..cmp_len],
+            )
+        {
+            return None;
+        }
+        Some(PackContinuationMatch {
+            cmp_len,
+            cont_cjk_len: cont_cjk.len(),
+            joiner,
+            clean,
+        })
+    }
+
     /// Retrieves high-precision (`>= 4` CJK chars) phonetic matches + phonetically corroborated
     /// `Tab` continuations from mounted `.imepack` dictionaries in `< 0.5 ms`.
     #[must_use]
@@ -923,107 +1191,32 @@ impl PackDictRag {
         }
         let mut results: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let mut scratch = Vec::with_capacity(4);
 
         // Split on strong sentence boundaries while bridging internal commas/pauses so a poem line
         // broken by commas (`我是焦杨，军是柳，杨柳青杨，直上重霄`) forms one continuous syllable
         // stream.
         for sentence in draft.split(['。', '！', '？', '!', '?', ';', '；', '\n']) {
             let chars: Vec<char> = sentence.chars().filter(|&c| is_cjk_han(c)).collect();
-            let n = chars.len();
-            if n < 4 {
-                continue;
-            }
-            let char_syls: Vec<Vec<SyllableId>> =
-                chars.iter().map(|&c| char_exact_syllable_ids(c)).collect();
-            let mut covered = vec![false; n];
-
-            let max_span = n.min(12);
-            for span_len in (4..=max_span).rev() {
-                let mut start = 0usize;
-                while start + span_len <= n {
-                    if covered[start..start + span_len].iter().any(|&c| c)
-                        || char_syls[start..start + span_len].iter().any(Vec::is_empty)
+            for m in self.find_pack_span_matches(&chars, false) {
+                let span_str: String = chars[m.start..m.start + m.span_len].iter().collect();
+                // Only inject into Pass 2 `terms:` when the pack verse actually corrects
+                // homophones in Pass 1 (`我是焦杨军是柳` -> `我失骄杨君失柳`).
+                if m.verse != span_str && seen.insert(m.verse.clone()) {
+                    results.push(m.verse);
+                }
+                if let Some(cont) = m.continuation {
+                    let rem_start = m.start + m.span_len;
+                    let rem_str: String =
+                        chars[rem_start..rem_start + cont.cmp_len].iter().collect();
+                    if (cont.clean != rem_str || cont.cont_cjk_len > cont.cmp_len)
+                        && seen.insert(cont.clean.clone())
                     {
-                        start += 1;
-                        continue;
+                        results.push(cont.clean);
                     }
-                    let span_str: String = chars[start..start + span_len].iter().collect();
-                    let mut combos: Vec<Vec<SyllableId>> = Vec::with_capacity(4);
-                    expand_syllable_ids(
-                        &char_syls[start..start + span_len],
-                        0,
-                        &mut Vec::with_capacity(span_len),
-                        &mut combos,
-                        4,
-                    );
-
-                    let mut matched_entry: Option<(String, usize)> = None;
-                    'dict_loop: for (dict_idx, dict) in self.dicts.iter().enumerate() {
-                        for combo in &combos {
-                            scratch.clear();
-                            dict.lookup_exact_into(combo, 2, &mut scratch);
-                            if let Some(best) = scratch.iter().find(|e| {
-                                e.surface.chars().count() == span_len
-                                    && e.surface.chars().all(is_cjk_han)
-                            }) {
-                                matched_entry = Some((best.surface.clone(), dict_idx));
-                                break 'dict_loop;
-                            }
-                        }
-                    }
-
-                    if let Some((verse, dict_idx)) = matched_entry {
-                        // Only inject into Pass 2 `terms:` when the pack verse actually corrects
-                        // homophones in Pass 1 (`我是焦杨军是柳` -> `我失骄杨君失柳`).
-                        if verse != span_str && seen.insert(verse.clone()) {
-                            results.push(verse.clone());
-                        }
-                        for c in &mut covered[start..start + span_len] {
-                            *c = true;
-                        }
-
-                        // Follow the O(log C) continuation chain (`我失骄杨君失柳` ->
-                        // `杨柳轻飏直上重霄九`, `和尚打伞` -> `——无法无天`, `问君能有几多愁` ->
-                        // `？恰似一江春水向东流`) whenever the remaining syllables in `draft`
-                        // phonetically corroborate the continuation (handles clipped final chars
-                        // too!).
-                        let rem_start = start + span_len;
-                        if rem_start + 3 <= n
-                            && let Some(cont_raw) = self.dicts[dict_idx].lookup_continuation(&verse)
-                        {
-                            let (_joiner, cont_clean) = strip_pack_continuation_joiner(cont_raw);
-                            let cont_cjk: Vec<char> =
-                                cont_clean.chars().filter(|&c| is_cjk_han(c)).collect();
-                            if cont_cjk.len() >= 3 {
-                                let cmp_len = (n - rem_start).min(cont_cjk.len());
-                                if cmp_len >= 3
-                                    && phonetic_prefix_corroborates(
-                                        &chars[rem_start..rem_start + cmp_len],
-                                        &cont_cjk[..cmp_len],
-                                    )
-                                {
-                                    let rem_str: String =
-                                        chars[rem_start..rem_start + cmp_len].iter().collect();
-                                    if (cont_clean != rem_str || cont_cjk.len() > cmp_len)
-                                        && seen.insert(cont_clean.clone())
-                                    {
-                                        results.push(cont_clean);
-                                    }
-                                    for c in &mut covered[rem_start..rem_start + cmp_len] {
-                                        *c = true;
-                                    }
-                                }
-                            }
-                        }
-
-                        if results.len() >= max_hits {
-                            return results;
-                        }
-                        start += span_len;
-                    } else {
-                        start += 1;
-                    }
+                }
+                if results.len() >= max_hits {
+                    results.truncate(max_hits);
+                    return results;
                 }
             }
         }
@@ -1057,7 +1250,6 @@ impl PackDictRag {
         out
     }
 
-    #[allow(clippy::too_many_lines)]
     fn repair_sentence(&self, sentence: &str) -> String {
         // Track every CJK char along with its byte range `(start_byte, end_byte)` in `sentence` so
         // we can cleanly replace comma-bridged spans (`我是焦杨，军是柳` -> `我失骄杨君失柳`)
@@ -1070,121 +1262,36 @@ impl PackDictRag {
                 cjk_bytes.push((b_idx, b_idx + ch.len_utf8()));
             }
         }
-        let n = cjk_chars.len();
-        if n < 4 {
+        let matches = self.find_pack_span_matches(&cjk_chars, true);
+        if matches.is_empty() {
             return sentence.to_string();
         }
-        let char_syls: Vec<Vec<SyllableId>> = cjk_chars
-            .iter()
-            .map(|&c| char_exact_syllable_ids(c))
-            .collect();
-        let mut covered = vec![false; n];
+
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-        let mut scratch = Vec::with_capacity(4);
-
-        let max_span = n.min(12);
-        for span_len in (4..=max_span).rev() {
-            let mut start = 0usize;
-            while start + span_len <= n {
-                if covered[start..start + span_len].iter().any(|&c| c)
-                    || char_syls[start..start + span_len].iter().any(Vec::is_empty)
+        for m in matches {
+            let span_str: String = cjk_chars[m.start..m.start + m.span_len].iter().collect();
+            let verse_byte_end = cjk_bytes[m.start + m.span_len - 1].1;
+            if m.verse != span_str {
+                replacements.push((cjk_bytes[m.start].0, verse_byte_end, m.verse));
+            }
+            if let Some(cont) = m.continuation {
+                let rem_start = m.start + m.span_len;
+                let rem_byte_from = cjk_bytes[rem_start].0;
+                // Upgrade a weak comma between two halves when the keyboard Tab continuation
+                // carries an authentic strong joiner (`？` / `！`, #96).
+                if let Some(strong_punct) = cont.joiner
+                    && verse_byte_end < rem_byte_from
+                    && matches!(sentence[verse_byte_end..rem_byte_from].trim(), "，" | ",")
                 {
-                    start += 1;
-                    continue;
+                    replacements.push((verse_byte_end, rem_byte_from, strong_punct.to_string()));
                 }
-                let span_str: String = cjk_chars[start..start + span_len].iter().collect();
-                let mut combos: Vec<Vec<SyllableId>> = Vec::with_capacity(4);
-                expand_syllable_ids(
-                    &char_syls[start..start + span_len],
-                    0,
-                    &mut Vec::with_capacity(span_len),
-                    &mut combos,
-                    4,
-                );
-                let mut matched_entry: Option<(String, usize)> = None;
-                'dict_loop: for (dict_idx, dict) in self.dicts.iter().enumerate() {
-                    for combo in &combos {
-                        scratch.clear();
-                        dict.lookup_exact_into(combo, 2, &mut scratch);
-                        if let Some(best) = scratch.iter().find(|e| {
-                            e.surface.chars().count() == span_len
-                                && e.surface.chars().all(is_cjk_han)
-                        }) {
-                            matched_entry = Some((best.surface.clone(), dict_idx));
-                            break 'dict_loop;
-                        }
-                    }
+                let rem_str: String = cjk_chars[rem_start..rem_start + cont.cmp_len]
+                    .iter()
+                    .collect();
+                if cont.clean != rem_str {
+                    let byte_to = cjk_bytes[rem_start + cont.cmp_len - 1].1;
+                    replacements.push((rem_byte_from, byte_to, cont.clean));
                 }
-
-                if let Some((verse, dict_idx)) = matched_entry {
-                    // Check if a corroborated continuation follows right after this span!
-                    let rem_start = start + span_len;
-                    let mut cont_match: Option<(usize, Option<char>, String)> = None;
-                    if rem_start + 3 <= n
-                        && let Some(cont_raw) = self.dicts[dict_idx].lookup_continuation(&verse)
-                    {
-                        let (joiner, cont_clean) = strip_pack_continuation_joiner(cont_raw);
-                        let cont_cjk: Vec<char> =
-                            cont_clean.chars().filter(|&c| is_cjk_han(c)).collect();
-                        if cont_cjk.len() >= 3 {
-                            let cmp_len = (n - rem_start).min(cont_cjk.len());
-                            if cmp_len >= 3
-                                && phonetic_prefix_corroborates(
-                                    &cjk_chars[rem_start..rem_start + cmp_len],
-                                    &cont_cjk[..cmp_len],
-                                )
-                            {
-                                cont_match = Some((cmp_len, joiner, cont_clean));
-                            }
-                        }
-                    }
-
-                    // Safety gate: require `span_len >= 5` OR a corroborated continuation (so
-                    // ordinary 4-char prose phrases are never accidentally swapped!).
-                    if span_len >= 5 || cont_match.is_some() {
-                        let verse_byte_end = cjk_bytes[start + span_len - 1].1;
-                        if verse != span_str {
-                            let byte_from = cjk_bytes[start].0;
-                            replacements.push((byte_from, verse_byte_end, verse));
-                        }
-                        for c in &mut covered[start..start + span_len] {
-                            *c = true;
-                        }
-                        if let Some((cmp_len, joiner, cont_clean)) = cont_match {
-                            let rem_byte_from = cjk_bytes[rem_start].0;
-                            // If the keyboard Tab continuation carries an authentic strong joiner
-                            // (`？` / `！`, e.g. `问君能有几多愁` -> `？恰似一江春水向东流`) and
-                            // the speaker's text only has a comma between the two halves, upgrade
-                            // that single comma cleanly (`，` -> `？`) instead of emitting `，？`
-                            // (#96).
-                            if let Some(strong_punct) = joiner
-                                && verse_byte_end < rem_byte_from
-                                && matches!(
-                                    sentence[verse_byte_end..rem_byte_from].trim(),
-                                    "，" | ","
-                                )
-                            {
-                                replacements.push((
-                                    verse_byte_end,
-                                    rem_byte_from,
-                                    strong_punct.to_string(),
-                                ));
-                            }
-                            let rem_str: String =
-                                cjk_chars[rem_start..rem_start + cmp_len].iter().collect();
-                            if cont_clean != rem_str {
-                                let byte_to = cjk_bytes[rem_start + cmp_len - 1].1;
-                                replacements.push((rem_byte_from, byte_to, cont_clean));
-                            }
-                            for c in &mut covered[rem_start..rem_start + cmp_len] {
-                                *c = true;
-                            }
-                        }
-                        start += span_len;
-                        continue;
-                    }
-                }
-                start += 1;
             }
         }
 
@@ -1348,6 +1455,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::expect_used)]
     fn pack_dict_rag_recovers_mao_poem_and_xiehouyu_via_zero_copy_mmap() {
         use chime_lexicon::{CompiledDictBuilder, Lexicon};
 
@@ -1424,6 +1532,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unified_bilingual_phonetic_rag_matches_cross_lingual_and_rejects_distractors() {
         let idx = PhoneticMemoryIndex::from_terms([
             "4-bit",
@@ -1475,10 +1584,9 @@ mod tests {
             pm_idx.retrieve_for_draft("而写一个 postmodern。", 4),
             vec!["postmortem".to_string()]
         );
-        assert!(
-            pm_idx
-                .retrieve_for_draft("Hardware problem today.", 4)
-                .is_empty()
+        assert_eq!(
+            pm_idx.retrieve_for_draft("Hardware problem today.", 4),
+            Vec::<String>::new()
         );
 
         // Flight-recorder #142: 2-char Mandarin medial-glide near-phonetic retrieval recovers
@@ -1527,6 +1635,41 @@ mod tests {
                 .retrieve_for_draft("等一下，吧，个头很大。", 4)
                 .is_empty(),
             "cross-lingual window must never bridge across punctuation (`等，吧，个` !-> `debug`)"
+        );
+
+        // Flight-recorder #404 / #405: pure-acoustic Pass 1 emits `a一百` instead of `A100`;
+        // Pass 2 Phonetic RAG must recall ONLY `A100` (zero leak from unrelated screen terms
+        // `G5, GPU, agents, agents.md, clade, session`) and never fire on English article `a`.
+        let gpu_idx = PhoneticMemoryIndex::from_terms([
+            "A100",
+            "G5",
+            "GPU",
+            "agents",
+            "agents.md",
+            "clade",
+            "session",
+            "M4",
+        ]);
+        assert_eq!(
+            gpu_idx.retrieve_for_draft("a一百如果开始训练，那还用得着这个吗？", 6),
+            vec!["A100".to_string()]
+        );
+        assert_eq!(
+            gpu_idx.retrieve_for_draft("g五和m四芯片性能对比", 6),
+            vec!["G5".to_string(), "M4".to_string()]
+        );
+        assert!(
+            gpu_idx
+                .retrieve_for_draft("this is a test sentence", 6)
+                .is_empty(),
+            "bare English article `a` must never falsely trigger `A100`"
+        );
+        // Flight-recorder #424: common Chinese function-word span `可能把` (`klb`) must never
+        // falsely recall `Colab` (`klb`).
+        let colab_idx = PhoneticMemoryIndex::from_terms(["Colab", "Collab", "ML"]);
+        assert_eq!(
+            colab_idx.retrieve_for_draft("第二句我可能把ML说成L M。", 6),
+            vec!["ML".to_string()]
         );
     }
 }

@@ -23,3 +23,14 @@ pub enum VoiceError {
     #[error("voice worker protocol error: {0}")]
     Protocol(String),
 }
+
+impl From<chime_mlx::MlxError> for VoiceError {
+    fn from(err: chime_mlx::MlxError) -> Self {
+        match err {
+            chime_mlx::MlxError::MissingTensor(k) => {
+                Self::InvalidPack(format!("missing tensor `{k}` in model.safetensors"))
+            }
+            other => Self::Mlx(other.to_string()),
+        }
+    }
+}

@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+mod deliver_hygiene;
+mod edit_tagger;
 mod error;
 mod mel;
 mod model;
@@ -21,6 +23,7 @@ mod tokenizer;
 mod worker;
 
 pub use crate::{
+    edit_tagger::{BidirEditTagger, EditTagDecision, reconstruct_from_tags, split_edit_atoms},
     error::VoiceError,
     mel::{
         HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, WhisperMelExtractor, compute_level,

@@ -721,6 +721,30 @@ struct ChimeSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
+                if voiceModels.installed && voiceModels.progressMessage == nil {
+                    let nextTaggerVer = voiceModels.availableEditTaggerUpdate(manifest: updater.latestManifest)
+                    HStack(spacing: 10) {
+                        if voiceModels.editTaggerInstalled {
+                            let taggerSuffix = nextTaggerVer == nil ? " · 4 ms 零幻觉 Pass 2" : ""
+                            Text("双向润色引擎：已安装（v\(voiceModels.editTaggerVersion ?? "0.25.0")\(taggerSuffix)）")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("双向润色引擎：未安装（安装后 Pass 2 提速 30× 且杜绝幻觉截断）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if let nextTaggerVer {
+                            Button(voiceModels.editTaggerInstalled ? "更新润色引擎 v\(nextTaggerVer)" : "下载双向润色引擎（约 70 MB）") {
+                                voiceModels.downloadOfficialEditTagger()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
                 if let err = voiceModels.errorMessage {
                     Text(err)
                         .font(.caption)

@@ -93,19 +93,21 @@ pub fn keyboard_substitution_cost(typed: u8, intended: u8) -> Option<f32> {
 pub fn generate_typo_variants(token: &str) -> SmallVec<[(SyllableId, TypoEdit); 6]> {
     let mut out = SmallVec::new();
     let bytes = token.as_bytes();
-    if bytes.len() < 2 || bytes.len() > 7 || !bytes.iter().all(u8::is_ascii_lowercase) {
+    let len = bytes.len();
+    if !(2..=7).contains(&len) || !bytes.iter().all(u8::is_ascii_lowercase) {
         return out;
     }
+    let is_canonical = lookup_syllable(token).is_some();
 
     // 0. Accidental double-letter keystroke (`quu` -> `qu`, `niian` -> `nian`) when `token` itself
-    //    is not already a canonical syllable.
-    if bytes.len() >= 3 && lookup_syllable(token).is_none() {
-        for i in 0..(bytes.len() - 1) {
+    //    is not already a canonical syllable (stack-allocated, zero heap allocations).
+    if len >= 3 && !is_canonical {
+        let mut shrunk = [0u8; 7];
+        for i in 0..(len - 1) {
             if bytes[i] == bytes[i + 1] {
-                let mut shrunk = Vec::with_capacity(bytes.len() - 1);
-                shrunk.extend_from_slice(&bytes[..i]);
-                shrunk.extend_from_slice(&bytes[i + 1..]);
-                if let Ok(candidate) = std::str::from_utf8(&shrunk)
+                shrunk[..i].copy_from_slice(&bytes[..i]);
+                shrunk[i..(len - 1)].copy_from_slice(&bytes[i + 1..]);
+                if let Ok(candidate) = std::str::from_utf8(&shrunk[..len - 1])
                     && let Some(id) = lookup_syllable(candidate)
                     && !out.iter().any(|(existing, _)| *existing == id)
                 {
@@ -115,18 +117,19 @@ pub fn generate_typo_variants(token: &str) -> SmallVec<[(SyllableId, TypoEdit); 
         }
     }
 
-    if bytes.len() > 6 {
+    if len > 6 {
         return out;
     }
 
     // 1. Adjacent character transposition (`shaung` -> `shuang`, `uq` -> `qu`).
-    let mut buf = bytes.to_vec();
-    for i in 0..(bytes.len() - 1) {
+    let mut buf = [0u8; 7];
+    buf[..len].copy_from_slice(bytes);
+    for i in 0..(len - 1) {
         if buf[i] == buf[i + 1] {
             continue;
         }
         buf.swap(i, i + 1);
-        if let Ok(candidate) = std::str::from_utf8(&buf)
+        if let Ok(candidate) = std::str::from_utf8(&buf[..len])
             && let Some(id) = lookup_syllable(candidate)
             && !out.iter().any(|(existing, _)| *existing == id)
         {
@@ -136,7 +139,7 @@ pub fn generate_typo_variants(token: &str) -> SmallVec<[(SyllableId, TypoEdit); 
     }
 
     // 2. Single-key physical QWERTY neighbor substitution (`no` -> `ni`, `shuruga` -> `shurufa`).
-    for i in 0..bytes.len() {
+    for i in 0..len {
         let orig = buf[i];
         for cand_key in b'a'..=b'z' {
             if cand_key == orig {
@@ -144,7 +147,7 @@ pub fn generate_typo_variants(token: &str) -> SmallVec<[(SyllableId, TypoEdit); 
             }
             if let Some(cost) = keyboard_substitution_cost(orig, cand_key) {
                 buf[i] = cand_key;
-                if let Ok(candidate) = std::str::from_utf8(&buf)
+                if let Ok(candidate) = std::str::from_utf8(&buf[..len])
                     && let Some(id) = lookup_syllable(candidate)
                     && !out.iter().any(|(existing, _)| *existing == id)
                 {
@@ -157,34 +160,25 @@ pub fn generate_typo_variants(token: &str) -> SmallVec<[(SyllableId, TypoEdit); 
 
     // 3. Common initial phonetic slip (`l` <-> `r`, e.g. `shulufa` -> `shurufa`) for multi-syllable
     //    rescue.
-    if let Some(rest) = token.strip_prefix('l') {
-        let alt = format!("r{rest}");
-        if let Some(id) = lookup_syllable(&alt)
+    if buf[0] == b'l' || buf[0] == b'r' {
+        let orig0 = buf[0];
+        buf[0] = if orig0 == b'l' { b'r' } else { b'l' };
+        if let Ok(candidate) = std::str::from_utf8(&buf[..len])
+            && let Some(id) = lookup_syllable(candidate)
             && !out.iter().any(|(existing, _)| *existing == id)
         {
             out.push((id, TypoEdit::NeighborKey { cost: 1.25 }));
         }
-    } else if let Some(rest) = token.strip_prefix('r') {
-        let alt = format!("l{rest}");
-        if let Some(id) = lookup_syllable(&alt)
-            && !out.iter().any(|(existing, _)| *existing == id)
-        {
-            out.push((id, TypoEdit::NeighborKey { cost: 1.25 }));
-        }
+        buf[0] = orig0;
     }
 
     // 4. Dropped trailing vowel/nasal on non-canonical spans (`ko -> kou` in `jieko -> 接口`, `pe
     //    -> pei`, `me -> mei`, `fe -> fei`, `ho -> hou`). Strictly skipped for canonical syllables
     //    so valid inputs pay zero ambiguity.
-    if bytes.len() >= 2 && bytes.len() <= 5 && lookup_syllable(token).is_none() {
-        let mut ext = Vec::with_capacity(bytes.len() + 1);
-        ext.extend_from_slice(bytes);
-        ext.push(0);
+    if (2..=5).contains(&len) && !is_canonical {
         for &tail in b"uiaoeng" {
-            if let Some(slot) = ext.last_mut() {
-                *slot = tail;
-            }
-            if let Ok(candidate) = std::str::from_utf8(&ext)
+            buf[len] = tail;
+            if let Ok(candidate) = std::str::from_utf8(&buf[..=len])
                 && let Some(id) = lookup_syllable(candidate)
                 && !out.iter().any(|(existing, _)| *existing == id)
             {

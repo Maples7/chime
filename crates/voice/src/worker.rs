@@ -19,6 +19,8 @@ use std::{
 
 use crate::{
     VoiceError, VoiceOutputStyle,
+    deliver_hygiene::{clean_deliver_residual_artifacts, strip_rolling_chunk_mid_phrase_period},
+    edit_tagger::{BidirEditTagger, EditTagDecision},
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
     model::{PreviewCancel, Qwen3AsrEngine, StreamCache},
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex},
@@ -853,480 +855,16 @@ fn repair_doubled_char_hallucination(draft: &str, body: &str) -> String {
     out.into_iter().collect()
 }
 
-/// Permanent systems stitch invariant: when a >36 s continuous dictation rolls an intermediate
-/// audio chunk mid-sentence, Qwen3-ASR often appends a synthetic period (`。`) because the cut
-/// audio ends abruptly. Strip that synthetic period when the chunk ends on an incomplete phrase
-/// modifier (`我其实并不。`, `然后再根据一款。`, `中文表达的。`) or downgrade trailing
-/// conjunctions (`但是。` -> `但是，`) so the next chunk stitches seamlessly.
-fn strip_rolling_chunk_mid_phrase_period(text: &str) -> String {
-    const TRAILING_CONJUNCTIONS: &[&str] = &[
-        "但是",
-        "而且",
-        "不过",
-        "因为",
-        "所以",
-        "如果",
-        "虽然",
-        "或者",
-        "包括",
-        "并且",
-        "以及",
-        "然后",
-        "同时",
-        "就是",
-        "尤其是",
-        "比如",
-        "例如",
-    ];
-    const INCOMPLETE_MODIFIERS: &[char] = &[
-        '的', '地', '得', '不', '很', '更', '最', '款', '个', '种', '把', '被', '将', '和', '与',
-        '跟', '从', '在', '对', '让', '给', '向', '用', '按', '为', '于', '这', '那',
-    ];
-    let trimmed = text.trim();
-    let Some(stem) = trimmed.strip_suffix('。') else {
-        return trimmed.to_string();
-    };
-    if TRAILING_CONJUNCTIONS.iter().any(|c| stem.ends_with(c)) {
-        return format!("{stem}，");
-    }
-    if stem
-        .chars()
-        .last()
-        .is_some_and(|c| INCOMPLETE_MODIFIERS.contains(&c))
-    {
-        return stem.to_string();
-    }
-    trimmed.to_string()
+/// Parsed `HostMsg::Init::system_prompt` fields prior to index construction/caching.
+struct ParsedPromptPayload {
+    pass1_prompt: String,
+    unified_terms_key: String,
+    unified_terms: Vec<String>,
+    debug_dir: Option<PathBuf>,
+    pack_dict_paths: Vec<PathBuf>,
 }
 
-/// Parses a short Chinese cardinal numeral (`零`..`九千九百九十九`, e.g. `四`, `五`, `十`,
-/// `一百`, `两百`, `三点五`? integers only here) into its ASCII decimal string.
-fn parse_zh_cardinal_int(s: &str) -> Option<u32> {
-    if s.is_empty() {
-        return None;
-    }
-    let digit_val = |c: char| -> Option<u32> {
-        match c {
-            '零' | '〇' => Some(0),
-            '一' => Some(1),
-            '二' | '两' => Some(2),
-            '三' => Some(3),
-            '四' => Some(4),
-            '五' => Some(5),
-            '六' => Some(6),
-            '七' => Some(7),
-            '八' => Some(8),
-            '九' => Some(9),
-            _ => None,
-        }
-    };
-    // Spoken digit-by-digit sequence (`四零九零` -> `4090`, `二零二六` -> `2026`).
-    if s.chars().all(|c| digit_val(c).is_some()) {
-        let mut acc = 0u32;
-        for c in s.chars() {
-            acc = acc.checked_mul(10)?.checked_add(digit_val(c)?)?;
-        }
-        return Some(acc);
-    }
-    // Standard Chinese positional cardinal (`十`, `十五`, `一百`, `两百`, `三百五十`).
-    let mut total = 0u32;
-    let mut cur = 0u32;
-    let mut saw_unit = false;
-    for c in s.chars() {
-        if let Some(d) = digit_val(c) {
-            cur = d;
-        } else {
-            let mult = match c {
-                '十' => 10,
-                '百' => 100,
-                '千' => 1000,
-                _ => return None,
-            };
-            let factor = if cur == 0 && mult == 10 && !saw_unit {
-                1
-            } else {
-                cur
-            };
-            total = total.checked_add(factor.checked_mul(mult)?)?;
-            cur = 0;
-            saw_unit = true;
-        }
-    }
-    total.checked_add(cur)
-}
-
-/// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode M2]`
-/// Deterministically normalizes context-free alphanumeric hardware/model/version codes
-/// (`G四 -> G4`, `H一百 -> H100`, `A一百 -> A100`, `L四 -> L4`, `T四 -> T4`, `M五 -> M5`,
-/// `V十 -> V10`, `B两百 -> B200`, `Wave九 -> Wave 9`, `Lasso三 -> Lasso 3`, `Qwen三 -> Qwen3`)
-/// when Pass 2 leaves Chinese numerals attached to ASCII prefixes.
-///
-/// Retirement criterion: once Wave 10+ hits >=99% native accuracy on alphanumeric codes and
-/// `voice_debug_score.py` reports ~0% scaffold trigger rate across live utterances, delete this
-/// scaffold so the neural model owns ITN end-to-end.
-fn normalize_context_free_alphanumeric_codes(text: &str) -> String {
-    const ZH_NUM_CHARS: &str = "零〇一二两三四五六七八九十百千";
-    const CLASSIFIERS_AFTER_ONE: &[char] = &[
-        '个', '下', '次', '点', '些', '种', '条', '句', '遍', '样', '直', '起', '定', '般', '切',
-        '共', '致', '步', '套', '份', '张', '台', '把', '层',
-    ];
-    // 1. Named multi-letter product/model prefixes (`Wave九 -> Wave 9`, `Qwen三 -> Qwen3`).
-    const NAMED_PREFIXES: &[(&str, &str)] = &[
-        ("Wave", " "),
-        ("Lasso", " "),
-        ("Pass", " "),
-        ("Llama", " "),
-        ("Claude", " "),
-        ("Gemini", " "),
-        ("Qwen", ""),
-        ("GPT", "-"),
-    ];
-    let mut work = text.to_string();
-    for &(prefix, sep) in NAMED_PREFIXES {
-        let prefix_len = prefix.len();
-        let mut rebuilt = String::with_capacity(work.len());
-        let mut cursor = 0usize;
-        let bytes = work.as_bytes();
-        while cursor + prefix_len <= bytes.len() {
-            let mut found = None;
-            for pos in cursor..=bytes.len() - prefix_len {
-                if bytes[pos..pos + prefix_len].eq_ignore_ascii_case(prefix.as_bytes()) {
-                    let prev_alnum = pos > 0 && bytes[pos - 1].is_ascii_alphanumeric();
-                    if !prev_alnum {
-                        found = Some(pos);
-                        break;
-                    }
-                }
-            }
-            let Some(start) = found else {
-                break;
-            };
-            let after_idx = start + prefix_len;
-            let rest_raw = &work[after_idx..];
-            let space_len = usize::from(rest_raw.starts_with(' '));
-            let rest = &rest_raw[space_len..];
-            let num_len: usize = rest
-                .chars()
-                .take_while(|&c| ZH_NUM_CHARS.contains(c))
-                .map(char::len_utf8)
-                .sum();
-            if num_len > 0
-                && let Some(val) = parse_zh_cardinal_int(&rest[..num_len])
-            {
-                let next_ch = rest[num_len..].chars().next();
-                let skip_one_cls = &rest[..num_len] == "一"
-                    && next_ch.is_some_and(|c| CLASSIFIERS_AFTER_ONE.contains(&c));
-                if !skip_one_cls {
-                    rebuilt.push_str(&work[cursor..start]);
-                    rebuilt.push_str(prefix);
-                    rebuilt.push_str(sep);
-                    rebuilt.push_str(&val.to_string());
-                    cursor = after_idx + space_len + num_len;
-                    continue;
-                }
-            }
-            rebuilt.push_str(&work[cursor..after_idx]);
-            cursor = after_idx;
-        }
-        rebuilt.push_str(&work[cursor..]);
-        work = rebuilt;
-    }
-
-    // 2. Single uppercase letter + Chinese numeral (`G四 -> G4`, `H一百 -> H100`, `A一百 -> A100`).
-    let chars: Vec<char> = work.chars().collect();
-    let mut out = String::with_capacity(work.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        let prev_is_ascii_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
-        if ch.is_ascii_uppercase() && !prev_is_ascii_alnum && i + 1 < chars.len() {
-            let mut j = i + 1;
-            while j < chars.len() && ZH_NUM_CHARS.contains(chars[j]) {
-                j += 1;
-            }
-            if j > i + 1 {
-                let zh_num: String = chars[i + 1..j].iter().collect();
-                let next_ch = chars.get(j).copied();
-                let skip_one_cls =
-                    zh_num == "一" && next_ch.is_some_and(|c| CLASSIFIERS_AFTER_ONE.contains(&c));
-                if !skip_one_cls && let Some(val) = parse_zh_cardinal_int(&zh_num) {
-                    out.push(ch);
-                    out.push_str(&val.to_string());
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out
-}
-
-/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode M3]`
-/// Normalizes unambiguous spoken Chinese hyphen (`杠` / `横杠`) joining ASCII identifiers
-/// (flight-recorder #77: `Decision杠R S` -> `decision-rs`, `index杠tts杠R S` -> `index-tts-rs`,
-/// `colab杠ctl` -> `colab-ctl`, `Qwen3杠ASR` -> `Qwen3-ASR`).
-///
-/// Zero false-positive invariant on natural Chinese: BOTH sides of `杠`/`横杠` (ignoring at most
-/// one optional ASCII space) must be ASCII alphanumeric, so words like `抬杠`, `杠杆`, `杠精` are
-/// never touched.
-///
-/// Retirement criterion: delete once Wave 12+ natively converts spoken kebab-case & crate suffixes
-/// (`-rs`/`-js`/`-ts`/`-py`) with >=99% accuracy and ~0% live scaffold trigger rate.
-fn normalize_spoken_hyphen_identifiers(text: &str) -> String {
-    if !text.contains('杠') {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        // Match `横杠` or `杠` (optionally preceded/followed by a single ASCII space).
-        let is_heng_gang = i + 1 < chars.len() && chars[i] == '横' && chars[i + 1] == '杠';
-        let is_gang = chars[i] == '杠';
-        if is_heng_gang || is_gang {
-            let gang_len = if is_heng_gang { 2 } else { 1 };
-            let after_gang = i + gang_len;
-            let right_idx = if after_gang < chars.len() && chars[after_gang] == ' ' {
-                after_gang + 1
-            } else {
-                after_gang
-            };
-            let trimmed_out = out.trim_end_matches(' ');
-            let left_is_ascii = trimmed_out
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-            let right_is_ascii =
-                right_idx < chars.len() && chars[right_idx].is_ascii_alphanumeric();
-            if left_is_ascii && right_is_ascii {
-                // Trim at most one space already pushed right before `杠`/`横杠`.
-                if out.ends_with(' ') {
-                    out.pop();
-                }
-                // Check for spelled-out 2-letter crate/language suffixes (`R S`, `RS`, `J S`,
-                // `T S`, `P Y`) not followed by another ASCII alphanumeric.
-                let mut matched_pkg_ext: Option<(&str, usize)> = None;
-                for &(c1, c2, ext) in &[
-                    ('r', 's', "rs"),
-                    ('j', 's', "js"),
-                    ('t', 's', "ts"),
-                    ('p', 'y', "py"),
-                ] {
-                    // Case 1: spaced letters (`R S` / `r s`).
-                    if right_idx + 2 < chars.len()
-                        && chars[right_idx].to_ascii_lowercase() == c1
-                        && chars[right_idx + 1] == ' '
-                        && chars[right_idx + 2].to_ascii_lowercase() == c2
-                        && !chars
-                            .get(right_idx + 3)
-                            .is_some_and(char::is_ascii_alphanumeric)
-                    {
-                        matched_pkg_ext = Some((ext, right_idx + 3));
-                        break;
-                    }
-                    // Case 2: unspaced letters (`RS` / `rs`).
-                    if right_idx + 1 < chars.len()
-                        && chars[right_idx].to_ascii_lowercase() == c1
-                        && chars[right_idx + 1].to_ascii_lowercase() == c2
-                        && !chars
-                            .get(right_idx + 2)
-                            .is_some_and(char::is_ascii_alphanumeric)
-                    {
-                        matched_pkg_ext = Some((ext, right_idx + 2));
-                        break;
-                    }
-                }
-                if let Some((ext, next_i)) = matched_pkg_ext {
-                    // Lowercase the immediately preceding kebab-case ASCII identifier when a
-                    // Rust/JS/TS/Py package suffix attaches (e.g. `Decision` -> `decision-rs`).
-                    let stem_start = out
-                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-                        .map_or(0, |idx| {
-                            idx + out[idx..].chars().next().map_or(0, char::len_utf8)
-                        });
-                    let lowered_stem = out[stem_start..].to_ascii_lowercase();
-                    out.truncate(stem_start);
-                    out.push_str(&lowered_stem);
-                    out.push('-');
-                    out.push_str(ext);
-                    i = next_i;
-                    continue;
-                }
-                out.push('-');
-                i = right_idx;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode H2]`
-/// Strips asymmetric mid-phrase hesitation artifacts (`，呃<非标点>` / `，嗯<非标点>`, e.g.
-/// flight-recorder #77: `是不是，呃需要更新。` -> `是不是需要更新。`) where Pass 1 inserted a
-/// pause comma before `呃`/`嗯` without a trailing comma, while preserving clause-boundary commas
-/// before coordinating conjunctions (`，呃然后` -> `，然后`) and standalone acknowledgments
-/// (`，嗯。`).
-fn strip_asymmetric_mid_phrase_fillers(text: &str) -> String {
-    const CLAUSE_STARTERS: &[&str] = &[
-        "就是", "然后", "但是", "不过", "所以", "因为", "如果", "而且", "或者", "并且", "同时",
-        "另外", "其实", "总之",
-    ];
-    let mut out = text.to_string();
-    for pat in ["，呃", "，嗯", ",呃", ",嗯"] {
-        if !out.contains(pat) {
-            continue;
-        }
-        let mut rebuilt = String::with_capacity(out.len());
-        let mut cursor = 0usize;
-        while let Some(rel) = out[cursor..].find(pat) {
-            let start = cursor + rel;
-            let after = start + pat.len();
-            let rest = &out[after..];
-            let next_ch = rest.chars().next();
-            let next_is_content = next_ch.is_some_and(|c| {
-                !c.is_whitespace()
-                    && !matches!(
-                        c,
-                        '，' | '。'
-                            | '！'
-                            | '？'
-                            | '、'
-                            | '；'
-                            | '：'
-                            | '…'
-                            | ','
-                            | '.'
-                            | '!'
-                            | '?'
-                    )
-            });
-            if next_is_content {
-                rebuilt.push_str(&out[cursor..start]);
-                if CLAUSE_STARTERS.iter().any(|s| rest.starts_with(s)) {
-                    rebuilt.push('，');
-                }
-                cursor = after;
-            } else {
-                rebuilt.push_str(&out[cursor..after]);
-                cursor = after;
-            }
-        }
-        rebuilt.push_str(&out[cursor..]);
-        out = rebuilt;
-    }
-    out
-}
-
-/// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode H / M]`
-/// Lightweight deterministic hygiene pass after Pass 2 `deliver_text` that repairs only
-/// indisputable residual artifacts (stray hesitation clusters `,嗯,` / `,呃,` and asymmetric
-/// `,呃<text>`, weak-pause fake periods around coordinating conjunctions, spoken-hyphen ASCII
-/// crate/identifier names, and context-free `[A-Z]+中文数字` codes) without altering substantive
-/// wording.
-fn clean_deliver_residual_artifacts(text: &str) -> String {
-    let mut out = normalize_spoken_hyphen_identifiers(&normalize_context_free_alphanumeric_codes(
-        text.trim(),
-    ));
-    if out.is_empty() {
-        return out;
-    }
-    for (pat, rep) in [
-        ("，嗯，就是", "，就是"),
-        ("，呃，就是", "，就是"),
-        ("，嗯，", "，"),
-        ("，呃，", "，"),
-        ("。或者", "，或者"),
-        ("。但是", "，但是"),
-        ("。而且", "，而且"),
-        ("。不过", "，不过"),
-        ("。包括", "，包括"),
-        ("。并且", "，并且"),
-        ("。然后", "，然后"),
-        ("。同时", "，同时"),
-        ("。尤其是", "，尤其是"),
-        ("但是。", "但是，"),
-        ("而且。", "而且，"),
-        ("不过。", "不过，"),
-        ("因为。", "因为，"),
-        ("所以。", "所以，"),
-        ("如果。", "如果，"),
-    ] {
-        if out.contains(pat) {
-            out = out.replace(pat, rep);
-        }
-    }
-    out = strip_asymmetric_mid_phrase_fillers(&out);
-    // Never leave a dangling comma at the very end if a conjunction period was the final char.
-    if let Some(stem) = out.strip_suffix("但是，") {
-        out = format!("{stem}但是。");
-    }
-    // Strip isolated leading hesitation filler if one ever leaks past Pass 2.
-    for lead in ["嗯，", "呃，", "嗯,", "呃,"] {
-        if let Some(rest) = out.strip_prefix(lead)
-            && !rest.trim().is_empty()
-        {
-            out = rest.trim_start().to_string();
-        }
-    }
-    collapse_impossible_double_punctuation(&out)
-}
-
-/// Collapses impossible adjacent CJK punctuation pairs (`，？` -> `？`, `，。` -> `。`, `。，` ->
-/// `。`, `？。` -> `？`, `，，` -> `，`, `。。` -> `。`, etc.) while preserving valid idioms like
-/// `……`, `——`, `？！`, `！？`, and closing quotes (`”。`, `”？`).
-fn collapse_impossible_double_punctuation(text: &str) -> String {
-    let mut out = text.to_string();
-    loop {
-        let before = out.clone();
-        for (pat, rep) in [
-            ("，？", "？"),
-            ("，！", "！"),
-            ("，。", "。"),
-            ("，；", "；"),
-            ("。，", "。"),
-            ("？，", "？"),
-            ("！，", "！"),
-            ("？。", "？"),
-            ("！。", "！"),
-            ("。？", "？"),
-            ("。！", "！"),
-            ("；。", "。"),
-            ("；，", "；"),
-            ("、。", "。"),
-            ("、，", "，"),
-            ("、？", "？"),
-            ("、！", "！"),
-            ("，，", "，"),
-            ("。。", "。"),
-            ("、、", "、"),
-            ("；；", "；"),
-        ] {
-            if out.contains(pat) {
-                out = out.replace(pat, rep);
-            }
-        }
-        if out == before {
-            break;
-        }
-    }
-    out
-}
-
-/// Splits the incoming `HostMsg::Init::system_prompt` payload into:
-/// 1. Compact Pass 1 pre-speech bias line (`<= 12` high-surprisal terms, never bloated),
-/// 2. Optional `memory:` line carrying lifetime personal entities for `< 0.5 ms` Pass 1 -> Pass 2
-///    Phonetic RAG,
-/// 3. Optional `debug_dir:` path enabling local 16 kHz WAV flight-recorder dumps, and
-/// 4. Optional `pack_dicts:` `|`-delimited paths to mounted `.imepack` `pack.imedict` files for
-///    zero-copy `mmap` poetry/idiom/xiehouyu/proverb/domain Phonetic RAG.
-fn split_bias_and_memory(
-    raw_prompt: &str,
-) -> (String, PhoneticMemoryIndex, Option<PathBuf>, PackDictRag) {
+fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
     let mut pass1_lines = Vec::new();
     let mut screen_terms: Vec<&str> = Vec::new();
     let mut memory_terms: Vec<&str> = Vec::new();
@@ -1365,14 +903,92 @@ fn split_bias_and_memory(
             pass1_lines.push(trimmed);
         }
     }
-    // Index active-screen entities FIRST (highest rank) followed by lifetime personal entities
-    // into ONE unified bilingual `PhoneticMemoryIndex` for Pass 1 -> Pass 2 retrieval.
-    let unified_terms = screen_terms.into_iter().chain(memory_terms);
-    (
-        pass1_lines.join("\n"),
-        PhoneticMemoryIndex::from_terms(unified_terms),
+    let unified_terms: Vec<String> = screen_terms
+        .into_iter()
+        .chain(memory_terms)
+        .map(str::to_owned)
+        .collect();
+    let unified_terms_key = unified_terms.join("\x1f");
+    ParsedPromptPayload {
+        pass1_prompt: pass1_lines.join("\n"),
+        unified_terms_key,
+        unified_terms,
         debug_dir,
-        PackDictRag::from_paths(&pack_dict_paths),
+        pack_dict_paths,
+    }
+}
+
+/// Cross-utterance cache retained on the warm `--voice-worker` loop so consecutive dictations
+/// reuse `PhoneticMemoryIndex` and `mmap`-backed `PackDictRag` in ~0 µs instead of rebuilding
+/// 450+ term indices and reopening `.imedict` files on every hotkey press.
+#[derive(Default)]
+struct WorkerPromptCache {
+    terms_key: String,
+    phonetic_memory: Arc<PhoneticMemoryIndex>,
+    pack_sig: Vec<(PathBuf, u64, u128)>,
+    pack_rag: Arc<PackDictRag>,
+}
+
+impl WorkerPromptCache {
+    fn resolve(
+        &mut self,
+        raw_prompt: &str,
+    ) -> (
+        String,
+        Arc<PhoneticMemoryIndex>,
+        Option<PathBuf>,
+        Arc<PackDictRag>,
+    ) {
+        let parsed = parse_prompt_payload(raw_prompt);
+        if parsed.unified_terms_key != self.terms_key {
+            self.phonetic_memory = Arc::new(PhoneticMemoryIndex::from_terms(
+                parsed.unified_terms.iter().map(String::as_str),
+            ));
+            self.terms_key = parsed.unified_terms_key;
+        }
+        let next_sig = pack_paths_signature(&parsed.pack_dict_paths);
+        if next_sig != self.pack_sig {
+            self.pack_rag = Arc::new(PackDictRag::from_paths(&parsed.pack_dict_paths));
+            self.pack_sig = next_sig;
+        }
+        (
+            parsed.pass1_prompt,
+            Arc::clone(&self.phonetic_memory),
+            parsed.debug_dir,
+            Arc::clone(&self.pack_rag),
+        )
+    }
+}
+
+fn pack_paths_signature(paths: &[PathBuf]) -> Vec<(PathBuf, u64, u128)> {
+    paths
+        .iter()
+        .map(|p| {
+            let (len, mtime) = fs::metadata(p).map_or((0, 0), |m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                (m.len(), mt)
+            });
+            (p.clone(), len, mtime)
+        })
+        .collect()
+}
+
+/// Splits the incoming `HostMsg::Init::system_prompt` payload into its four components (used by
+/// tests and one-shot utterance setup).
+#[cfg(test)]
+fn split_bias_and_memory(
+    raw_prompt: &str,
+) -> (String, PhoneticMemoryIndex, Option<PathBuf>, PackDictRag) {
+    let parsed = parse_prompt_payload(raw_prompt);
+    (
+        parsed.pass1_prompt,
+        PhoneticMemoryIndex::from_terms(parsed.unified_terms.iter().map(String::as_str)),
+        parsed.debug_dir,
+        PackDictRag::from_paths(&parsed.pack_dict_paths),
     )
 }
 
@@ -1476,10 +1092,342 @@ fn is_partial_replace_prefix(raw: &str) -> bool {
         && REPLACE_PREFIX.starts_with(trimmed)
 }
 
+/// Delivery execution strategy selected once from engine capabilities and user style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryPipeline {
+    /// Same-model Two-Pass Self-Deliver (`mode: deliver`, Wave 5+ + `WrittenPolish`):
+    /// Pass 1 pure acoustic draft + Pass 2 text-only global rewrite with Phonetic RAG.
+    TwoPassDeliver,
+    /// Single-pass Wave 3/4 `mode: written` acoustic rewriting (bypasses legacy rule cleanup).
+    NativeWritten,
+    /// Standard acoustic transcription followed by rule-based `postprocess.rs` cleanup.
+    LegacyRule(VoiceOutputStyle),
+}
+
+impl DeliveryPipeline {
+    fn resolve(eng: &Qwen3AsrEngine, style: VoiceOutputStyle) -> Self {
+        if eng.supports_deliver_mode() && style == VoiceOutputStyle::WrittenPolish {
+            Self::TwoPassDeliver
+        } else if eng.supports_written_style() && style == VoiceOutputStyle::WrittenPolish {
+            Self::NativeWritten
+        } else {
+            Self::LegacyRule(style)
+        }
+    }
+
+    const fn uses_native_written(self) -> bool {
+        matches!(self, Self::TwoPassDeliver | Self::NativeWritten)
+    }
+
+    const fn pass1_postprocess_style(self) -> VoiceOutputStyle {
+        match self {
+            Self::TwoPassDeliver | Self::NativeWritten => VoiceOutputStyle::Raw,
+            Self::LegacyRule(style) => style,
+        }
+    }
+
+    fn pass1_prompt(self, utt: &ActiveUtterance) -> String {
+        match self {
+            // Pass 1 in TwoPassDeliver is strictly a pure acoustic transducer (`""`).
+            // All screen, personal, and pack entity grounding runs exclusively through
+            // Pass 2 unified Phonetic RAG (`PhoneticMemoryIndex` + `PackDictRag`) so
+            // unfiltered bias lists can never hijack Pass 1 attention or echo into speech.
+            Self::TwoPassDeliver => String::new(),
+            Self::NativeWritten => utt.effective_prompt(true),
+            Self::LegacyRule(_) => utt.system_prompt.clone(),
+        }
+    }
+}
+
+struct DeliverPass2Outcome {
+    text: String,
+    replace_prev: bool,
+    noop: bool,
+    rag_hits: Vec<String>,
+    pass2_raw: String,
+    pass2_ms: u64,
+    noop_guarded: bool,
+    guard_reason: &'static str,
+    post_guard_text: String,
+}
+
+fn retry_append_only_deliver(
+    eng: &Qwen3AsrEngine,
+    rag_hits: &[String],
+    draft: &str,
+    max_tokens: usize,
+) -> String {
+    let retry_sys = build_deliver_system_prompt_with_rag(rag_hits, "");
+    let retry_raw = eng
+        .deliver_text(&retry_sys, draft, max_tokens)
+        .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
+    match parse_deliver_output(&retry_raw, false) {
+        DeliverAction::Append(b) | DeliverAction::Rewrite(b)
+            if !is_severe_append_truncation(draft, b) && !b.trim().is_empty() =>
+        {
+            repair_doubled_char_hallucination(draft, b)
+        }
+        _ => clean_transcript_with_style(draft, VoiceOutputStyle::LightClean),
+    }
+}
+
+/// Unified Pass 2 `mode: deliver` executor shared by BOTH rolling chunks and final flush.
+///
+/// Guarantees every non-NOOP branch passes through `clean_deliver_residual_artifacts` AND
+/// `pack_rag.apply_exact_phonetic_repairs` in one canonical place.
+/// Enforces Pass 2 schema & script-preservation invariants (#424):
+/// - An ungrounded `[REWRITE]` / `[REPLACE]` when `allow_rewrite == false` (no `prev:`) is a
+///   protocol violation.
+/// - Stripping `>= 80%` of CJK characters from a predominantly Chinese draft (`>= 4` Han chars)
+///   indicates an English-hallucination drift (`"I may be the one who has the L M."`).
+fn pass2_protocol_or_script_violation(
+    deliv_raw: &str,
+    allow_rewrite: bool,
+    draft: &str,
+    body: &str,
+) -> Option<&'static str> {
+    if !allow_rewrite {
+        let trimmed = deliv_raw.trim_start();
+        if trimmed.starts_with(REWRITE_PREFIX) || trimmed.starts_with(REPLACE_PREFIX) {
+            return Some("ungrounded_rewrite_without_prev");
+        }
+    }
+    let draft_cjk = draft
+        .chars()
+        .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        .count();
+    let body_cjk = body
+        .chars()
+        .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        .count();
+    if draft_cjk >= 4 && body_cjk.saturating_mul(5) < draft_cjk {
+        return Some("cjk_script_hallucination");
+    }
+    None
+}
+
+fn discover_edit_tagger_dir(model_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Ok(env_dir) = std::env::var("CHIME_VOICE_EDIT_TAGGER_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(env_dir));
+    }
+    candidates.push(model_dir.join("edit_tagger"));
+    if let Some(parent) = model_dir.parent() {
+        candidates.push(parent.join("edit_tagger"));
+    }
+    candidates.into_iter().find(|dir| {
+        dir.join("config.json").is_file()
+            && dir.join("merges.txt").is_file()
+            && (dir.join("model.safetensors").is_file()
+                || dir.join("edit_tagger_fp16.safetensors").is_file())
+    })
+}
+
+fn try_edit_tagger_pass2(
+    tagger: &BidirEditTagger,
+    utt: &ActiveUtterance,
+    draft: &str,
+    rag_hits: &[String],
+    allow_rewrite: bool,
+) -> Option<DeliverPass2Outcome> {
+    let t_tag = Instant::now();
+    let decision = tagger.edit_draft(draft, rag_hits, allow_rewrite).ok()?;
+    let pass2_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match decision {
+        EditTagDecision::Append(edited) => {
+            // Protect real short utterances (e.g. `#460` `"五十。"`) if the tagger ever marks
+            // every atom `DEL` without an explicit spoken cancel cue.
+            if edited.trim().is_empty() && !should_allow_noop(draft) {
+                let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+                let final_text = utt.pack_rag.apply_exact_phonetic_repairs(&fallback);
+                return Some(DeliverPass2Outcome {
+                    text: final_text,
+                    replace_prev: false,
+                    noop: false,
+                    rag_hits: rag_hits.to_vec(),
+                    pass2_raw: "[EDIT_TAG][EMPTY_GUARDED]".to_string(),
+                    pass2_ms,
+                    noop_guarded: true,
+                    guard_reason: "edit_tagger_empty_guarded",
+                    post_guard_text: fallback,
+                });
+            }
+            let final_text = utt.pack_rag.apply_exact_phonetic_repairs(&edited);
+            Some(DeliverPass2Outcome {
+                text: final_text,
+                replace_prev: false,
+                noop: false,
+                rag_hits: rag_hits.to_vec(),
+                pass2_raw: format!("[EDIT_TAG]{edited}"),
+                pass2_ms,
+                noop_guarded: false,
+                guard_reason: "bidir_edit_tagger",
+                post_guard_text: edited,
+            })
+        }
+        EditTagDecision::AbortNoop => {
+            if should_allow_noop(draft) {
+                return Some(DeliverPass2Outcome {
+                    text: String::new(),
+                    replace_prev: false,
+                    noop: true,
+                    rag_hits: rag_hits.to_vec(),
+                    pass2_raw: "[EDIT_TAG][NOOP]".to_string(),
+                    pass2_ms,
+                    noop_guarded: false,
+                    guard_reason: "bidir_edit_tagger_noop",
+                    post_guard_text: String::new(),
+                });
+            }
+            let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+            let final_text = utt.pack_rag.apply_exact_phonetic_repairs(&fallback);
+            Some(DeliverPass2Outcome {
+                text: final_text,
+                replace_prev: false,
+                noop: false,
+                rag_hits: rag_hits.to_vec(),
+                pass2_raw: "[EDIT_TAG][NOOP]".to_string(),
+                pass2_ms,
+                noop_guarded: true,
+                guard_reason: "edit_tagger_noop_guarded",
+                post_guard_text: fallback,
+            })
+        }
+        EditTagDecision::RewritePrev => None,
+    }
+}
+
+fn retrieve_pass2_rag_hits(utt: &ActiveUtterance, draft: &str) -> Vec<String> {
+    let mut rag_hits = utt.pack_rag.retrieve_for_draft(draft, 4);
+    for hit in utt.phonetic_memory.retrieve_for_draft(draft, 6) {
+        if !rag_hits.contains(&hit) && rag_hits.len() < 8 {
+            rag_hits.push(hit);
+        }
+    }
+    rag_hits
+}
+
+fn execute_deliver_pass2(
+    eng: &Qwen3AsrEngine,
+    edit_tagger: Option<&BidirEditTagger>,
+    utt: &ActiveUtterance,
+    draft: &str,
+    allow_rewrite: bool,
+    max_tokens: usize,
+) -> DeliverPass2Outcome {
+    let rag_hits = retrieve_pass2_rag_hits(utt, draft);
+
+    if let Some(tagger) = edit_tagger
+        && let Some(outcome) = try_edit_tagger_pass2(tagger, utt, draft, &rag_hits, allow_rewrite)
+    {
+        return outcome;
+    }
+    let deliv_sys = build_deliver_system_prompt_with_rag(
+        &rag_hits,
+        if allow_rewrite { &utt.prev_commit } else { "" },
+    );
+    let t_p2 = Instant::now();
+    let deliv_raw = eng
+        .deliver_text(&deliv_sys, draft, max_tokens)
+        .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
+    let pass2_ms = u64::try_from(t_p2.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let mut noop_guarded = false;
+    let mut guard_reason: &'static str = "none";
+    let mut post_guard_text = String::new();
+    let mut replace_prev = false;
+    let mut noop = false;
+
+    let raw_guarded: Option<String> = match parse_deliver_output(&deliv_raw, allow_rewrite) {
+        DeliverAction::Append(body) => {
+            if let Some(reason) =
+                pass2_protocol_or_script_violation(&deliv_raw, allow_rewrite, draft, body)
+            {
+                noop_guarded = true;
+                guard_reason = reason;
+                let pg = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+                post_guard_text.clone_from(&pg);
+                Some(pg)
+            } else if allow_rewrite && has_appended_prev_leak(&utt.prev_commit, draft, body) {
+                noop_guarded = true;
+                guard_reason = "append_prev_leak_retry";
+                let fb = retry_append_only_deliver(eng, &rag_hits, draft, max_tokens);
+                post_guard_text.clone_from(&fb);
+                Some(fb)
+            } else if is_severe_append_truncation(draft, body) {
+                noop_guarded = true;
+                guard_reason = "append_truncation";
+                let pg = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+                post_guard_text.clone_from(&pg);
+                Some(pg)
+            } else {
+                let fixed = repair_doubled_char_hallucination(draft, body);
+                if fixed != body {
+                    guard_reason = "doubled_char_repair";
+                }
+                post_guard_text.clone_from(&fixed);
+                Some(fixed)
+            }
+        }
+        DeliverAction::Rewrite(body) => {
+            if is_valid_rewrite_action(&utt.prev_commit, draft, body) {
+                replace_prev = true;
+                if body.trim().is_empty() {
+                    None
+                } else {
+                    let fixed = repair_doubled_char_hallucination(draft, body);
+                    if fixed != body {
+                        guard_reason = "doubled_char_repair";
+                    }
+                    post_guard_text.clone_from(&fixed);
+                    Some(fixed)
+                }
+            } else {
+                noop_guarded = true;
+                guard_reason = "false_rewrite_retry";
+                let fb = retry_append_only_deliver(eng, &rag_hits, draft, max_tokens);
+                post_guard_text.clone_from(&fb);
+                Some(fb)
+            }
+        }
+        DeliverAction::Noop if should_allow_noop(draft) => {
+            noop = true;
+            None
+        }
+        DeliverAction::Noop => {
+            noop_guarded = true;
+            guard_reason = "stray_noop";
+            let pg = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+            post_guard_text.clone_from(&pg);
+            Some(pg)
+        }
+    };
+
+    let text = raw_guarded.map_or_else(String::new, |guarded| {
+        utt.pack_rag
+            .apply_exact_phonetic_repairs(&clean_deliver_residual_artifacts(&guarded))
+    });
+
+    DeliverPass2Outcome {
+        text,
+        replace_prev,
+        noop,
+        rag_hits,
+        pass2_raw: deliv_raw,
+        pass2_ms,
+        noop_guarded,
+        guard_reason,
+        post_guard_text,
+    }
+}
+
 struct ActiveUtterance {
+    session_id: u64,
     system_prompt: String,
-    phonetic_memory: PhoneticMemoryIndex,
-    pack_rag: PackDictRag,
+    phonetic_memory: Arc<PhoneticMemoryIndex>,
+    pack_rag: Arc<PackDictRag>,
     debug_dir: Option<PathBuf>,
     prev_commit: String,
     live_preview: bool,
@@ -1497,17 +1445,20 @@ struct ActiveUtterance {
 
 impl ActiveUtterance {
     fn new(
+        session_id: u64,
         system_prompt: &str,
         prev_commit: &str,
         live_preview: bool,
         output_style: VoiceOutputStyle,
         max_record_secs: u64,
+        prompt_cache: &mut WorkerPromptCache,
     ) -> Self {
         let clamped_secs = max_record_secs.clamp(10, 1800);
         let max_samples = usize::try_from(clamped_secs).unwrap_or(600) * SAMPLE_RATE;
         let (pass1_prompt, phonetic_memory, debug_dir, pack_rag) =
-            split_bias_and_memory(system_prompt);
+            prompt_cache.resolve(system_prompt);
         Self {
+            session_id,
             system_prompt: pass1_prompt,
             phonetic_memory,
             pack_rag,
@@ -1550,17 +1501,6 @@ impl ActiveUtterance {
             lines.join("\n")
         } else {
             self.system_prompt.clone()
-        }
-    }
-
-    fn effective_postprocess_style(&self, native_written: bool) -> VoiceOutputStyle {
-        if native_written && self.output_style == VoiceOutputStyle::WrittenPolish {
-            // Native Wave 3/4 models perform spoken->written rewriting, backtrack resolution,
-            // filler removal, ITN, and pause smoothing end-to-end from acoustics; bypass legacy
-            // hardcoded text heuristics in `postprocess.rs`.
-            VoiceOutputStyle::Raw
-        } else {
-            self.output_style
         }
     }
 
@@ -1610,7 +1550,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 let aborts_preview = matches!(
                     &frame,
                     Ok(InboundHostFrame::Control(
-                        HostMsg::Flush | HostMsg::Cancel | HostMsg::Shutdown
+                        HostMsg::Init { .. } | HostMsg::Flush | HostMsg::Cancel | HostMsg::Shutdown
                     ) | InboundHostFrame::Eof)
                 );
                 let sent = tx.send(frame).is_ok();
@@ -1626,35 +1566,43 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
     let mut stdout = io::stdout().lock();
     let mut loaded_dir: Option<PathBuf> = None;
     let mut engine: Option<Qwen3AsrEngine> = None;
+    let mut edit_tagger: Option<BidirEditTagger> = None;
+    let mut prompt_cache = WorkerPromptCache::default();
     let mut current: Option<ActiveUtterance> = None;
+    let mut pending_frame: Option<InboundHostFrame> = None;
 
     loop {
-        let frame_res = if current.is_some() {
-            match rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(f) => f,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+        let frame = if let Some(queued) = pending_frame.take() {
+            queued
         } else {
-            match rx.recv_timeout(idle_timeout) {
+            let frame_res = if current.is_some() {
+                match rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(f) => f,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv_timeout(idle_timeout) {
+                    Ok(f) => f,
+                    Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                        // Idle timeout elapsed: exit cleanly so OS reclaims 100% of Metal memory.
+                        break;
+                    }
+                }
+            };
+
+            match frame_res {
                 Ok(f) => f,
-                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
-                    // Idle timeout elapsed: exit cleanly so OS reclaims 100% of Metal memory.
+                Err(e) => {
+                    let _ = write_json_frame(
+                        &mut stdout,
+                        &WorkerMsg::Error {
+                            session_id: current.as_ref().map_or(0, |u| u.session_id),
+                            message: e.to_string(),
+                        },
+                    );
                     break;
                 }
-            }
-        };
-
-        let frame = match frame_res {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = write_json_frame(
-                    &mut stdout,
-                    &WorkerMsg::Error {
-                        message: e.to_string(),
-                    },
-                );
-                break;
             }
         };
 
@@ -1664,6 +1612,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 current = None;
             }
             InboundHostFrame::Control(HostMsg::Init {
+                session_id,
                 model_dir,
                 system_prompt,
                 live_preview,
@@ -1677,6 +1626,8 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 if needs_load {
                     match Qwen3AsrEngine::load_from_dir(Path::new(&model_dir)) {
                         Ok(loaded) => {
+                            edit_tagger = discover_edit_tagger_dir(&dir_path)
+                                .and_then(|d| BidirEditTagger::load_from_dir(&d).ok());
                             engine = Some(loaded);
                             loaded_dir = Some(dir_path);
                         }
@@ -1684,6 +1635,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             write_json_frame(
                                 &mut stdout,
                                 &WorkerMsg::Error {
+                                    session_id,
                                     message: e.to_string(),
                                 },
                             )?;
@@ -1696,34 +1648,41 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                     .as_ref()
                     .is_some_and(|e| e.supports_written_style() || e.supports_deliver_mode());
                 current = Some(ActiveUtterance::new(
+                    session_id,
                     &system_prompt,
                     &prev_commit,
                     live_preview,
                     output_style,
                     max_record_secs,
+                    &mut prompt_cache,
                 ));
-                write_json_frame(&mut stdout, &WorkerMsg::Ready { native_written })?;
+                write_json_frame(
+                    &mut stdout,
+                    &WorkerMsg::Ready {
+                        session_id,
+                        native_written,
+                    },
+                )?;
                 if needs_load && let Some(eng) = engine.as_ref() {
                     // Pre-compile Metal shaders immediately after Ready while the user is still
                     // speaking their first ~250 ms syllable.
                     eng.warmup();
                 }
             }
-            InboundHostFrame::Control(HostMsg::AudioChunk) => {}
             InboundHostFrame::Pcm(mut samples) => {
-                // Capture `control_gen` BEFORE draining `rx`: if any `Flush`/`Cancel` arrived prior
-                // to this snapshot, it is guaranteed to be observed in `rx.try_recv()` below; if
-                // one arrives afterward, `PreviewCancel::is_cancelled()` aborts the preview
-                // mid-decode.
+                // Capture `control_gen` BEFORE draining `rx`: if any `Init`/`Flush`/`Cancel`
+                // arrived prior to this snapshot, it is guaranteed to be observed in
+                // `rx.try_recv()` below; if one arrives afterward, `PreviewCancel::is_cancelled()`
+                // aborts the preview mid-decode.
                 let snap_gen = control_gen.load(Ordering::Acquire);
                 // Drain any additional queued PCM chunks so preview always reflects the freshest
-                // audio without falling behind on long dictations.
-                let mut pending_control: Option<HostMsg> = None;
+                // audio without falling behind on long dictations; stash any trailing control frame
+                // into `pending_frame` so it is ALWAYS dispatched cleanly on the next iteration!
                 while let Ok(Ok(next)) = rx.try_recv() {
                     match next {
                         InboundHostFrame::Pcm(more) => samples.extend_from_slice(&more),
                         InboundHostFrame::Control(c) => {
-                            pending_control = Some(c);
+                            pending_frame = Some(InboundHostFrame::Control(c));
                             break;
                         }
                         InboundHostFrame::Eof => return Ok(()),
@@ -1746,70 +1705,45 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             ROLL_MAX_SAMPLES,
                         );
                         let head = &utt.active_pcm[..split];
-                        let native_written = eng.supports_written_style();
-                        let deliver_mode = eng.supports_deliver_mode();
-                        let eff_prompt = if deliver_mode {
-                            utt.system_prompt.clone()
-                        } else {
-                            utt.effective_prompt(native_written)
-                        };
-                        let eff_style =
-                            utt.effective_postprocess_style(native_written || deliver_mode);
+                        let pipeline = DeliveryPipeline::resolve(eng, utt.output_style);
+                        let eff_prompt = pipeline.pass1_prompt(utt);
                         if has_speech_energy(head)
                             && let Ok(seg_text) = eng.transcribe(head, &eff_prompt, 256)
                         {
-                            let cleaned = if deliver_mode
-                                && utt.output_style == VoiceOutputStyle::WrittenPolish
-                            {
-                                let draft = seg_text.trim();
-                                if draft.is_empty() {
-                                    String::new()
-                                } else {
-                                    let mut rag_hits = utt.pack_rag.retrieve_for_draft(draft, 4);
-                                    for hit in utt.phonetic_memory.retrieve_for_draft(draft, 6) {
-                                        if !rag_hits.contains(&hit) && rag_hits.len() < 8 {
-                                            rag_hits.push(hit);
-                                        }
-                                    }
-                                    let deliv_sys =
-                                        build_deliver_system_prompt_with_rag(&rag_hits, "");
-                                    let deliv_raw = eng
-                                        .deliver_text(&deliv_sys, draft, 256)
-                                        .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
-                                    match parse_deliver_output(&deliv_raw, false) {
-                                        DeliverAction::Append(body)
-                                        | DeliverAction::Rewrite(body) => {
-                                            let safe_body =
-                                                if is_severe_append_truncation(draft, body) {
-                                                    clean_transcript_with_style(
-                                                        draft,
-                                                        VoiceOutputStyle::LightClean,
-                                                    )
-                                                } else {
-                                                    repair_doubled_char_hallucination(draft, body)
-                                                };
-                                            clean_deliver_residual_artifacts(&safe_body)
-                                        }
-                                        DeliverAction::Noop if should_allow_noop(draft) => {
-                                            String::new()
-                                        }
-                                        DeliverAction::Noop => clean_deliver_residual_artifacts(
-                                            &clean_transcript_with_style(
-                                                draft,
-                                                VoiceOutputStyle::LightClean,
-                                            ),
-                                        ),
+                            let cleaned = match pipeline {
+                                DeliveryPipeline::TwoPassDeliver => {
+                                    let draft = seg_text.trim();
+                                    if draft.is_empty() {
+                                        String::new()
+                                    } else {
+                                        execute_deliver_pass2(
+                                            eng,
+                                            edit_tagger.as_ref(),
+                                            utt,
+                                            draft,
+                                            false,
+                                            256,
+                                        )
+                                        .text
                                     }
                                 }
-                            } else {
-                                let (_, seg_body) = parse_replace_output(&seg_text, false);
-                                clean_transcript_with_style(seg_body, eff_style)
+                                DeliveryPipeline::NativeWritten
+                                | DeliveryPipeline::LegacyRule(_) => {
+                                    let (_, seg_body) = parse_replace_output(&seg_text, false);
+                                    clean_transcript_with_style(
+                                        seg_body,
+                                        pipeline.pass1_postprocess_style(),
+                                    )
+                                }
                             };
                             let cleaned = strip_rolling_chunk_mid_phrase_period(&cleaned);
                             if !cleaned.is_empty() {
                                 write_json_frame(
                                     &mut stdout,
-                                    &WorkerMsg::CommitSegment { text: cleaned },
+                                    &WorkerMsg::CommitSegment {
+                                        session_id: utt.session_id,
+                                        text: cleaned,
+                                    },
                                 )?;
                             }
                         }
@@ -1824,13 +1758,13 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                     }
 
                     // Emit incremental streaming preview when live_preview is enabled and no
-                    // Flush/Cancel arrived yet.
+                    // control frame (`Init`/`Flush`/`Cancel`) arrived yet.
                     let min_required_samples = if utt.last_preview_samples == 0 {
                         FIRST_PREVIEW_MIN_SAMPLES
                     } else {
                         utt.last_preview_samples + STREAM_MIN_NEW_SAMPLES
                     };
-                    if pending_control.is_none()
+                    if pending_frame.is_none()
                         && utt.live_preview
                         && utt.active_pcm.len() >= min_required_samples
                         && utt.last_preview_at.elapsed() >= STREAM_PREVIEW_INTERVAL
@@ -1840,20 +1774,15 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         utt.last_preview_at = Instant::now();
                         let approx_secs = utt.active_pcm.len().div_ceil(SAMPLE_RATE);
                         let preview_budget = (approx_secs * 10 + 12).clamp(24, 160);
-                        let native_written = eng.supports_written_style();
-                        let deliver_mode = eng.supports_deliver_mode();
+                        let pipeline = DeliveryPipeline::resolve(eng, utt.output_style);
                         // For two-pass `mode: deliver` models (Wave 5+), Pass 1 streaming preview
                         // receives ONLY compact bias entities (`system_prompt`) — NEVER `prev:`,
                         // which belongs exclusively to Pass 2 so prior sentences can never leak or
                         // echo into the live input box!
-                        let eff_prompt = if deliver_mode {
-                            utt.system_prompt.clone()
-                        } else {
-                            utt.effective_prompt(native_written)
-                        };
-                        let eff_style =
-                            utt.effective_postprocess_style(native_written || deliver_mode);
-                        let allow_replace = !deliver_mode && utt.allows_replace(native_written);
+                        let eff_prompt = pipeline.pass1_prompt(utt);
+                        let eff_style = pipeline.pass1_postprocess_style();
+                        let allow_replace =
+                            pipeline == DeliveryPipeline::NativeWritten && utt.allows_replace(true);
                         let cancel = PreviewCancel::new(&control_gen, snap_gen);
                         match eng.transcribe_streaming_cancellable(
                             &utt.active_pcm,
@@ -1886,6 +1815,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                         write_json_frame(
                                             &mut stdout,
                                             &WorkerMsg::Partial {
+                                                session_id: utt.session_id,
                                                 text: combined,
                                                 replace_prev,
                                             },
@@ -1897,6 +1827,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                 write_json_frame(
                                     &mut stdout,
                                     &WorkerMsg::Error {
+                                        session_id: utt.session_id,
                                         message: e.to_string(),
                                     },
                                 )?;
@@ -1904,22 +1835,14 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         }
                     }
                 }
-
-                if let Some(ctrl) = pending_control {
-                    match ctrl {
-                        HostMsg::Flush => {
-                            finish_utterance(engine.as_ref(), current.take(), &mut stdout)?;
-                        }
-                        HostMsg::Cancel => {
-                            current = None;
-                        }
-                        HostMsg::Shutdown => break,
-                        HostMsg::Init { .. } | HostMsg::AudioChunk => {}
-                    }
-                }
             }
             InboundHostFrame::Control(HostMsg::Flush) => {
-                finish_utterance(engine.as_ref(), current.take(), &mut stdout)?;
+                finish_utterance(
+                    engine.as_ref(),
+                    edit_tagger.as_ref(),
+                    current.take(),
+                    &mut stdout,
+                )?;
             }
         }
     }
@@ -1929,6 +1852,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
 
 fn finish_utterance<W: io::Write>(
     engine: Option<&Qwen3AsrEngine>,
+    edit_tagger: Option<&BidirEditTagger>,
     utt: Option<ActiveUtterance>,
     stdout: &mut W,
 ) -> Result<(), VoiceError> {
@@ -1936,6 +1860,7 @@ fn finish_utterance<W: io::Write>(
         write_json_frame(
             stdout,
             &WorkerMsg::Final {
+                session_id: 0,
                 text: String::new(),
                 replace_prev: false,
                 noop: false,
@@ -1948,6 +1873,7 @@ fn finish_utterance<W: io::Write>(
         write_json_frame(
             stdout,
             &WorkerMsg::Error {
+                session_id: utt.session_id,
                 message: "voice model is not loaded".into(),
             },
         )?;
@@ -1960,7 +1886,7 @@ fn finish_utterance<W: io::Write>(
         .and_then(|dir| plan_debug_wav_path(&dir, utt.active_pcm.len()).map(|(p, s)| (dir, p, s)));
     let wav_path = planned_wav.as_ref().map(|(_, _, s)| s.clone());
 
-    let res = finish_utterance_inner(eng, &mut utt, wav_path, stdout);
+    let res = finish_utterance_inner(eng, edit_tagger, &mut utt, wav_path, stdout);
 
     if let Some((dir, path, _)) = planned_wav {
         spawn_save_debug_wav(dir, path, utt.active_pcm);
@@ -1968,9 +1894,9 @@ fn finish_utterance<W: io::Write>(
     res
 }
 
-#[allow(clippy::too_many_lines)]
 fn finish_utterance_inner<W: io::Write>(
     eng: &Qwen3AsrEngine,
+    edit_tagger: Option<&BidirEditTagger>,
     utt: &mut ActiveUtterance,
     wav_path: Option<String>,
     stdout: &mut W,
@@ -1981,6 +1907,7 @@ fn finish_utterance_inner<W: io::Write>(
         write_json_frame(
             stdout,
             &WorkerMsg::Final {
+                session_id: utt.session_id,
                 text: clean_transcript_with_style(&utt.committed_prefix, utt.output_style),
                 replace_prev: false,
                 noop: false,
@@ -1996,11 +1923,9 @@ fn finish_utterance_inner<W: io::Write>(
     }
 
     // WhisperX-inspired VAD silence compression: only rewrite `final_pcm` (and invalidate cached
-    // acoustic windows) when the utterance actually contained >= 4.0 s of dead room air. Normal
-    // 0.5–1.5 s thinking pauses keep 100% of `stream_cache` (`cached_window_feats` +
-    // `stable_prefix_ids` + `prev_out_ids`) hot, eliminating 2x–3x cold re-encode stalls on key-up;
-    // even when extreme dead air is compressed, `prev_out_ids` is retained for zero-loss
-    // speculative verification.
+    // acoustic windows) when the utterance actually contained >= 4.0 s of dead room air. When
+    // debug WAV saving is off (production default), reuse `utt.active_pcm` in place without
+    // cloning up to 2.3 MB of PCM samples!
     let mut final_pcm = if utt.active_pcm.len() > SAMPLE_RATE * 6 {
         let compressed = compress_long_silences(&utt.active_pcm);
         if compressed.len() + SAMPLE_RATE * 4 <= utt.active_pcm.len()
@@ -2008,254 +1933,155 @@ fn finish_utterance_inner<W: io::Write>(
         {
             utt.stream_cache.reset_audio_keep_draft();
             compressed
-        } else {
+        } else if wav_path.is_some() {
             utt.active_pcm.clone()
+        } else {
+            std::mem::take(&mut utt.active_pcm)
         }
-    } else {
+    } else if wav_path.is_some() {
         utt.active_pcm.clone()
+    } else {
+        std::mem::take(&mut utt.active_pcm)
     };
     // Pad 200 ms of trailing silence for clean end-of-utterance punctuation.
     final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
-    let native_written = eng.supports_written_style();
-    let deliver_mode = eng.supports_deliver_mode();
-    let eff_style = utt.effective_postprocess_style(native_written || deliver_mode);
-    let allow_replace = utt.allows_replace(native_written || deliver_mode);
 
-    // Same-model Two-Pass Self-Deliver (Wave 5+, `written_polish` only):
-    //   Pass 1 (Audio -> Draft): pure acoustic transcription with bias terms (maximizes raw WER).
-    //   Pass 2 (Text -> Deliver): resident 28L Qwen3 decoder skips `audio_tower` (~60-80ms, 0 MB
-    //   extra RAM) with full global visibility over `(prev, draft)` to execute MECE 3-action
-    //   `[APPEND]` / `[REWRITE]` / `[NOOP]` + holistic written cleanup.
-    if deliver_mode && utt.output_style == VoiceOutputStyle::WrittenPolish {
-        // Reuse `utt.stream_cache` (cached 8 s AuT windows + `LocalAgreement-2` parallel-prefill
-        // prefix) for Pass 1! Unlike single-pass `mode: written`, Pass 1 is pure acoustic draft
-        // with the exact same `system_prompt` as streaming preview, while Pass 2 (`deliver_text`)
-        // retains full global visibility over `(prev, draft)` for backtracking and rewriting.
-        let t_p1 = Instant::now();
-        let pass1_res = eng.transcribe_streaming(
+    let pipeline = DeliveryPipeline::resolve(eng, utt.output_style);
+    let allow_replace = utt.allows_replace(pipeline.uses_native_written());
+
+    match pipeline {
+        DeliveryPipeline::TwoPassDeliver => finish_two_pass_deliver(
+            eng,
+            edit_tagger,
+            utt,
             &final_pcm,
-            &utt.system_prompt,
-            384,
-            &mut utt.stream_cache,
-            true,
-        );
-        let pass1_ms = u64::try_from(t_p1.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match pass1_res {
-            Ok(raw_tail) => {
-                let draft = utt.join_with_prefix(&raw_tail);
-                if draft.trim().is_empty() {
-                    write_json_frame(
-                        stdout,
-                        &WorkerMsg::Final {
-                            text: String::new(),
-                            replace_prev: false,
-                            noop: false,
-                            debug: Some(VoiceDebugTrace {
-                                pass1_ms,
-                                audio_ms,
-                                wav_path,
-                                model_version: eng.model_version().to_string(),
-                                ..VoiceDebugTrace::default()
-                            }),
-                        },
-                    )?;
-                    return Ok(());
-                }
-                let mut rag_hits = utt.pack_rag.retrieve_for_draft(&draft, 4);
-                for hit in utt.phonetic_memory.retrieve_for_draft(&draft, 6) {
-                    if !rag_hits.contains(&hit) && rag_hits.len() < 8 {
-                        rag_hits.push(hit);
-                    }
-                }
-                let deliv_sys = build_deliver_system_prompt_with_rag(
-                    &rag_hits,
-                    if allow_replace { &utt.prev_commit } else { "" },
-                );
-                let t_p2 = Instant::now();
-                let deliv_raw = eng
-                    .deliver_text(&deliv_sys, &draft, 384)
-                    .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
-                let pass2_ms = u64::try_from(t_p2.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let mut noop_guarded = false;
-                let mut guard_reason = "none";
-                let mut post_guard_text = String::new();
-                let (text, replace_prev, noop) =
-                    match parse_deliver_output(&deliv_raw, allow_replace) {
-                        DeliverAction::Append(body) => {
-                            if allow_replace
-                                && has_appended_prev_leak(&utt.prev_commit, &draft, body)
-                            {
-                                noop_guarded = true;
-                                guard_reason = "append_prev_leak_retry";
-                                let retry_sys = build_deliver_system_prompt_with_rag(&rag_hits, "");
-                                let retry_raw = eng
-                                    .deliver_text(&retry_sys, &draft, 384)
-                                    .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
-                                let fallback = match parse_deliver_output(&retry_raw, false) {
-                                    DeliverAction::Append(b) | DeliverAction::Rewrite(b)
-                                        if !is_severe_append_truncation(&draft, b)
-                                            && !b.trim().is_empty() =>
-                                    {
-                                        repair_doubled_char_hallucination(&draft, b)
-                                    }
-                                    _ => clean_transcript_with_style(
-                                        &draft,
-                                        VoiceOutputStyle::LightClean,
-                                    ),
-                                };
-                                post_guard_text.clone_from(&fallback);
-                                (
-                                    utt.pack_rag.apply_exact_phonetic_repairs(
-                                        &clean_deliver_residual_artifacts(&fallback),
-                                    ),
-                                    false,
-                                    false,
-                                )
-                            } else if is_severe_append_truncation(&draft, body) {
-                                noop_guarded = true;
-                                guard_reason = "append_truncation";
-                                let pg = clean_transcript_with_style(
-                                    &draft,
-                                    VoiceOutputStyle::LightClean,
-                                );
-                                post_guard_text.clone_from(&pg);
-                                (
-                                    utt.pack_rag.apply_exact_phonetic_repairs(
-                                        &clean_deliver_residual_artifacts(&pg),
-                                    ),
-                                    false,
-                                    false,
-                                )
-                            } else {
-                                let fixed = repair_doubled_char_hallucination(&draft, body);
-                                if fixed != body {
-                                    guard_reason = "doubled_char_repair";
-                                }
-                                post_guard_text.clone_from(&fixed);
-                                (
-                                    utt.pack_rag.apply_exact_phonetic_repairs(
-                                        &clean_deliver_residual_artifacts(&fixed),
-                                    ),
-                                    false,
-                                    false,
-                                )
-                            }
-                        }
-                        DeliverAction::Rewrite(body) => {
-                            if is_valid_rewrite_action(&utt.prev_commit, &draft, body) {
-                                let cleaned = if body.trim().is_empty() {
-                                    String::new()
-                                } else {
-                                    let fixed = repair_doubled_char_hallucination(&draft, body);
-                                    if fixed != body {
-                                        guard_reason = "doubled_char_repair";
-                                    }
-                                    post_guard_text.clone_from(&fixed);
-                                    utt.pack_rag.apply_exact_phonetic_repairs(
-                                        &clean_deliver_residual_artifacts(&fixed),
-                                    )
-                                };
-                                (cleaned, true, false)
-                            } else {
-                                noop_guarded = true;
-                                guard_reason = "false_rewrite_retry";
-                                let retry_sys = build_deliver_system_prompt_with_rag(&rag_hits, "");
-                                let retry_raw = eng
-                                    .deliver_text(&retry_sys, &draft, 384)
-                                    .unwrap_or_else(|_| format!("{APPEND_PREFIX}{draft}"));
-                                let fallback = match parse_deliver_output(&retry_raw, false) {
-                                    DeliverAction::Append(b) | DeliverAction::Rewrite(b)
-                                        if !is_severe_append_truncation(&draft, b)
-                                            && !b.trim().is_empty() =>
-                                    {
-                                        repair_doubled_char_hallucination(&draft, b)
-                                    }
-                                    _ => clean_transcript_with_style(
-                                        &draft,
-                                        VoiceOutputStyle::LightClean,
-                                    ),
-                                };
-                                post_guard_text.clone_from(&fallback);
-                                (
-                                    utt.pack_rag.apply_exact_phonetic_repairs(
-                                        &clean_deliver_residual_artifacts(&fallback),
-                                    ),
-                                    false,
-                                    false,
-                                )
-                            }
-                        }
-                        DeliverAction::Noop if should_allow_noop(&draft) => {
-                            (String::new(), false, true)
-                        }
-                        DeliverAction::Noop => {
-                            noop_guarded = true;
-                            guard_reason = "stray_noop";
-                            let pg =
-                                clean_transcript_with_style(&draft, VoiceOutputStyle::LightClean);
-                            post_guard_text.clone_from(&pg);
-                            (clean_deliver_residual_artifacts(&pg), false, false)
-                        }
-                    };
-                let text = collapse_impossible_double_punctuation(&text);
-                let scaffold_changed = !post_guard_text.is_empty() && post_guard_text != text;
-                let stage_trace = serde_json::json!({
-                    "guard_reason": guard_reason,
-                    "post_guard": post_guard_text,
-                    "post_scaffold": text,
-                    "scaffold_changed": scaffold_changed,
-                })
-                .to_string();
+            allow_replace,
+            audio_ms,
+            wav_path,
+            stdout,
+        ),
+        DeliveryPipeline::NativeWritten | DeliveryPipeline::LegacyRule(_) => finish_single_pass(
+            eng,
+            utt,
+            pipeline,
+            &final_pcm,
+            allow_replace,
+            audio_ms,
+            wav_path,
+            stdout,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_two_pass_deliver<W: io::Write>(
+    eng: &Qwen3AsrEngine,
+    edit_tagger: Option<&BidirEditTagger>,
+    utt: &mut ActiveUtterance,
+    final_pcm: &[f32],
+    allow_replace: bool,
+    audio_ms: u64,
+    wav_path: Option<String>,
+    stdout: &mut W,
+) -> Result<(), VoiceError> {
+    let t_p1 = Instant::now();
+    // Pure acoustic Pass 1 (`""`): matches streaming preview prompt identically and keeps
+    // unfiltered screen/memory bias lists out of the acoustic decoder.
+    let pass1_res = eng.transcribe_streaming(final_pcm, "", 384, &mut utt.stream_cache, true);
+    let pass1_ms = u64::try_from(t_p1.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match pass1_res {
+        Ok(raw_tail) => {
+            let draft = utt.join_with_prefix(&raw_tail);
+            if draft.trim().is_empty() {
                 write_json_frame(
                     stdout,
                     &WorkerMsg::Final {
-                        text,
-                        replace_prev,
-                        noop,
+                        session_id: utt.session_id,
+                        text: String::new(),
+                        replace_prev: false,
+                        noop: false,
                         debug: Some(VoiceDebugTrace {
-                            pass1_draft: draft,
-                            rag_terms: rag_hits,
-                            pass2_raw: deliv_raw,
-                            noop_guarded,
                             pass1_ms,
-                            pass2_ms,
                             audio_ms,
                             wav_path,
                             model_version: eng.model_version().to_string(),
-                            stage_trace,
+                            ..VoiceDebugTrace::default()
                         }),
                     },
                 )?;
+                return Ok(());
             }
-            Err(e) => {
-                write_json_frame(
-                    stdout,
-                    &WorkerMsg::Error {
-                        message: e.to_string(),
-                    },
-                )?;
-            }
+            let p2 = execute_deliver_pass2(eng, edit_tagger, utt, &draft, allow_replace, 384);
+            let scaffold_changed = !p2.post_guard_text.is_empty() && p2.post_guard_text != p2.text;
+            let stage_trace = serde_json::json!({
+                "guard_reason": p2.guard_reason,
+                "post_guard": p2.post_guard_text,
+                "post_scaffold": p2.text,
+                "scaffold_changed": scaffold_changed,
+            })
+            .to_string();
+            write_json_frame(
+                stdout,
+                &WorkerMsg::Final {
+                    session_id: utt.session_id,
+                    text: p2.text,
+                    replace_prev: p2.replace_prev,
+                    noop: p2.noop,
+                    debug: Some(VoiceDebugTrace {
+                        pass1_draft: draft,
+                        rag_terms: p2.rag_hits,
+                        pass2_raw: p2.pass2_raw,
+                        noop_guarded: p2.noop_guarded,
+                        pass1_ms,
+                        pass2_ms: p2.pass2_ms,
+                        audio_ms,
+                        wav_path,
+                        model_version: eng.model_version().to_string(),
+                        stage_trace,
+                    }),
+                },
+            )
         }
-        return Ok(());
+        Err(e) => write_json_frame(
+            stdout,
+            &WorkerMsg::Error {
+                session_id: utt.session_id,
+                message: e.to_string(),
+            },
+        ),
     }
+}
 
-    let eff_prompt = utt.effective_prompt(native_written);
-    // For single-pass Wave 3/4 `mode: written` models, run an unconstrained full-utterance decode
-    // on release (skipping `StreamCache`'s locked mid-sentence preview prefix).
+#[allow(clippy::too_many_arguments)]
+fn finish_single_pass<W: io::Write>(
+    eng: &Qwen3AsrEngine,
+    utt: &mut ActiveUtterance,
+    pipeline: DeliveryPipeline,
+    final_pcm: &[f32],
+    allow_replace: bool,
+    audio_ms: u64,
+    wav_path: Option<String>,
+    stdout: &mut W,
+) -> Result<(), VoiceError> {
+    let eff_prompt = pipeline.pass1_prompt(utt);
     let t_p1 = Instant::now();
-    let decode_res = if native_written && utt.output_style == VoiceOutputStyle::WrittenPolish {
-        eng.transcribe(&final_pcm, &eff_prompt, 384)
+    let decode_res = if pipeline == DeliveryPipeline::NativeWritten {
+        eng.transcribe(final_pcm, &eff_prompt, 384)
     } else {
-        eng.transcribe_streaming(&final_pcm, &eff_prompt, 384, &mut utt.stream_cache, true)
+        eng.transcribe_streaming(final_pcm, &eff_prompt, 384, &mut utt.stream_cache, true)
     };
     let pass1_ms = u64::try_from(t_p1.elapsed().as_millis()).unwrap_or(u64::MAX);
     match decode_res {
         Ok(tail) => {
             let (replace_prev, body) = parse_replace_output(&tail, allow_replace);
-            let combined = clean_transcript_with_style(&utt.join_with_prefix(body), eff_style);
+            let combined = clean_transcript_with_style(
+                &utt.join_with_prefix(body),
+                pipeline.pass1_postprocess_style(),
+            );
             write_json_frame(
                 stdout,
                 &WorkerMsg::Final {
+                    session_id: utt.session_id,
                     text: combined,
                     replace_prev,
                     noop: false,
@@ -2268,18 +2094,16 @@ fn finish_utterance_inner<W: io::Write>(
                         ..VoiceDebugTrace::default()
                     }),
                 },
-            )?;
+            )
         }
-        Err(e) => {
-            write_json_frame(
-                stdout,
-                &WorkerMsg::Error {
-                    message: e.to_string(),
-                },
-            )?;
-        }
+        Err(e) => write_json_frame(
+            stdout,
+            &WorkerMsg::Error {
+                session_id: utt.session_id,
+                message: e.to_string(),
+            },
+        ),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2288,20 +2112,44 @@ mod tests {
 
     #[test]
     fn effective_prompt_formats_prev_and_bias_cleanly() {
+        let mut cache = WorkerPromptCache::default();
         let utt = ActiveUtterance::new(
+            1,
             "基座, Fn",
             "一直摁住F1的。",
             true,
             VoiceOutputStyle::WrittenPolish,
             60,
+            &mut cache,
         );
         assert_eq!(
             utt.effective_prompt(true),
             "mode: written\nprev: 一直摁住F1的。\n基座, Fn"
         );
-        assert_eq!(utt.effective_postprocess_style(true), VoiceOutputStyle::Raw);
+        assert_eq!(
+            DeliveryPipeline::NativeWritten.pass1_postprocess_style(),
+            VoiceOutputStyle::Raw
+        );
+        assert_eq!(
+            DeliveryPipeline::LegacyRule(VoiceOutputStyle::LightClean).pass1_postprocess_style(),
+            VoiceOutputStyle::LightClean
+        );
         assert!(utt.allows_replace(true));
         assert!(!utt.allows_replace(false));
+
+        // Second utterance with identical prompt reuses cached Arc<PhoneticMemoryIndex> &
+        // Arc<PackDictRag>!
+        let utt2 = ActiveUtterance::new(
+            2,
+            "基座, Fn",
+            "",
+            true,
+            VoiceOutputStyle::WrittenPolish,
+            60,
+            &mut cache,
+        );
+        assert!(Arc::ptr_eq(&utt.phonetic_memory, &utt2.phonetic_memory));
+        assert!(Arc::ptr_eq(&utt.pack_rag, &utt2.pack_rag));
     }
 
     #[test]

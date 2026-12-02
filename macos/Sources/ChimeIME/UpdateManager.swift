@@ -37,6 +37,12 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
     public let voice_pro_pack_sha256: String?
     /// Optional byte size for the flagship Pro 1.7B voice pack archive.
     public let voice_pro_pack_bytes: UInt64?
+    /// Optional independent version & archive metadata for the non-autoregressive Bidirectional
+    /// Edit-Tagging Pass 2 pack (`voice-models/edit_tagger/`).
+    public let voice_edit_tagger_version: String?
+    public let voice_edit_tagger_url: String?
+    public let voice_edit_tagger_sha256: String?
+    public let voice_edit_tagger_bytes: UInt64?
 
     public var effectivePacksVersion: String {
         if let v = packs_version, !v.isEmpty { return v }

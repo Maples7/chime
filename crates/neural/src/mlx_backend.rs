@@ -8,6 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use chime_mlx::{
+    EagleBackboneShape, EagleDraftHead, Embedding as MlxEmbedding, Linear as MlxLinear,
+    QuantConfig, eval_batch, mlx_dim, take_tensor, transpose_2d,
+};
 use mlx_rs::{
     Array, Dtype as MlxDtype,
     fast::{
@@ -15,14 +19,24 @@ use mlx_rs::{
     },
     nn::{log_softmax, silu},
     ops::{
-        DequantizeOptions, QuantizedMatmulOptions, broadcast_to, concatenate, dequantize,
-        indexing::TryIndexOp, logsumexp_axis, quantized_matmul, zeros,
+        broadcast_to, concatenate,
+        indexing::{TryIndexOp, argmax_axis},
+        logsumexp_axis, max_axis, zeros,
     },
     transforms::eval,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{ModelConfig, NeuralError, QuantizationConfig};
+
+/// Self-attention masking mode for [`MlxTransformer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionMask {
+    /// Standard autoregressive causal mask (`step_len > 1`).
+    Causal,
+    /// Full bidirectional unmasked self-attention (used by `BidirListwiseJudge` cross-encoders).
+    Bidirectional,
+}
 
 /// Dynamic context and host-application routing policy for a mounted `LoRA` adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -226,283 +240,69 @@ pub struct MlxLoraAdapter {
     layers: Vec<MlxLoraLayer>,
 }
 
-#[derive(Debug, Clone)]
-enum MlxLinear {
-    Dense {
-        weight_t: Array,
-    },
-    Quantized {
-        weight: Array,
-        scales: Array,
-        biases: Array,
-        group_size: i32,
-        bits: i32,
-    },
+fn to_mlx_qcfg(qcfg: Option<QuantizationConfig>) -> Option<QuantConfig> {
+    qcfg.map(|qc| QuantConfig {
+        group_size: qc.group_size,
+        bits: qc.bits,
+    })
 }
 
-impl MlxLinear {
-    fn load(
-        raw: &mut HashMap<String, Array>,
-        prefix: &str,
-        qcfg: Option<QuantizationConfig>,
-    ) -> Result<Self, NeuralError> {
-        let w = take_tensor(raw, &format!("{prefix}.weight"))?;
-        if let Some(qc) = qcfg
-            && let Some(scales) = raw.remove(&format!("{prefix}.scales"))
-            && let Some(biases) = raw.remove(&format!("{prefix}.biases"))
-        {
-            Ok(Self::Quantized {
-                weight: w,
-                scales,
-                biases,
-                group_size: qc.group_size,
-                bits: qc.bits,
-            })
-        } else {
-            Ok(Self::Dense {
-                weight_t: transpose_2d(&w)?,
-            })
+fn apply_stacked_lora(
+    mut out: Array,
+    x: &Array,
+    stacked: Option<&MlxStackedLoraProj>,
+    lora_scales: &[f32],
+) -> Result<Array, NeuralError> {
+    let Some(st) = stacked else {
+        return Ok(out);
+    };
+    if !lora_scales.iter().any(|s| s.abs() > 1e-4) {
+        return Ok(out);
+    }
+    let mut any_active = false;
+    let mut gate_vec = Vec::with_capacity(st.total_rank);
+    for &(adapter_idx, r) in &st.slices {
+        let s = lora_scales.get(adapter_idx).copied().unwrap_or(0.0);
+        if s.abs() > 1e-4 {
+            any_active = true;
         }
+        gate_vec.extend(std::iter::repeat_n(s, r));
+    }
+    if !any_active {
+        return Ok(out);
     }
 
-    fn concat_outputs(parts: &[&Self]) -> Result<Self, NeuralError> {
-        let Some(first) = parts.first() else {
-            return Err(NeuralError::Safetensors(
-                "cannot fuse empty MlxLinear list".to_string(),
-            ));
-        };
-        match first {
-            Self::Quantized {
-                group_size, bits, ..
-            } => {
-                let mut ws = Vec::with_capacity(parts.len());
-                let mut ss = Vec::with_capacity(parts.len());
-                let mut bs = Vec::with_capacity(parts.len());
-                for p in parts {
-                    let Self::Quantized {
-                        weight,
-                        scales,
-                        biases,
-                        ..
-                    } = p
-                    else {
-                        return Err(NeuralError::Safetensors(
-                            "mixed quantized/dense MlxLinear fusion".to_string(),
-                        ));
-                    };
-                    ws.push(weight);
-                    ss.push(scales);
-                    bs.push(biases);
-                }
-                let weight = concatenate(&ws, 0).map_err(mlx_err)?;
-                let scales = concatenate(&ss, 0).map_err(mlx_err)?;
-                let biases = concatenate(&bs, 0).map_err(mlx_err)?;
-                eval([&weight, &scales, &biases]).map_err(mlx_err)?;
-                Ok(Self::Quantized {
-                    weight,
-                    scales,
-                    biases,
-                    group_size: *group_size,
-                    bits: *bits,
-                })
-            }
-            Self::Dense { .. } => {
-                let mut wts = Vec::with_capacity(parts.len());
-                for p in parts {
-                    let Self::Dense { weight_t } = p else {
-                        return Err(NeuralError::Safetensors(
-                            "mixed dense/quantized MlxLinear fusion".to_string(),
-                        ));
-                    };
-                    wts.push(weight_t);
-                }
-                let weight_t = concatenate(&wts, 1).map_err(mlx_err)?;
-                eval([&weight_t]).map_err(mlx_err)?;
-                Ok(Self::Dense { weight_t })
-            }
-        }
-    }
-
-    fn forward(&self, x: &Array) -> Result<Array, NeuralError> {
-        match self {
-            Self::Dense { weight_t } => x.matmul(weight_t).map_err(mlx_err),
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-            } => quantized_matmul(
-                x,
-                weight,
-                scales,
-                Some(biases),
-                QuantizedMatmulOptions {
-                    transpose: true,
-                    group_size: Some(*group_size),
-                    bits: Some(*bits),
-                    ..Default::default()
-                },
-            )
-            .map_err(mlx_err),
-        }
-    }
-
-    fn apply_stacked_lora(
-        mut out: Array,
-        x: &Array,
-        stacked: Option<&MlxStackedLoraProj>,
-        lora_scales: &[f32],
-    ) -> Result<Array, NeuralError> {
-        let Some(st) = stacked else {
-            return Ok(out);
-        };
-        let mut any_active = false;
-        let mut gate_vec = Vec::with_capacity(st.total_rank);
-        for &(adapter_idx, r) in &st.slices {
-            let s = lora_scales.get(adapter_idx).copied().unwrap_or(0.0);
-            if s.abs() > 1e-4 {
-                any_active = true;
-            }
-            gate_vec.extend(std::iter::repeat_n(s, r));
-        }
-        if !any_active {
-            return Ok(out);
-        }
-
-        let target_dtype = out.dtype();
-        let compute_dtype = st.a_cat_t.dtype();
-        let x_cast = if x.dtype() == compute_dtype {
-            x.clone()
-        } else {
-            x.as_dtype(compute_dtype).map_err(mlx_err)?
-        };
-        let total_r_i32 = i32::try_from(st.total_rank).unwrap_or(0);
-        let gate_arr = Array::from_slice(&gate_vec, &[1, 1, total_r_i32])
-            .as_dtype(compute_dtype)
-            .map_err(mlx_err)?;
-        let low = x_cast.matmul(&st.a_cat_t).map_err(mlx_err)?;
-        let gated_low = low.multiply(&gate_arr).map_err(mlx_err)?;
-        let delta = gated_low.matmul(&st.b_cat_t).map_err(mlx_err)?;
-        let delta_cast = if delta.dtype() == target_dtype {
-            delta
-        } else {
-            delta.as_dtype(target_dtype).map_err(mlx_err)?
-        };
-        out = out.add(&delta_cast).map_err(mlx_err)?;
-        Ok(out)
-    }
-
-    fn forward_with_stacked_lora(
-        &self,
-        x: &Array,
-        stacked: Option<&MlxStackedLoraProj>,
-        lora_scales: &[f32],
-    ) -> Result<Array, NeuralError> {
-        let out = self.forward(x)?;
-        Self::apply_stacked_lora(out, x, stacked, lora_scales)
-    }
+    let target_dtype = out.dtype();
+    let compute_dtype = st.a_cat_t.dtype();
+    let x_cast = if x.dtype() == compute_dtype {
+        x.clone()
+    } else {
+        x.as_dtype(compute_dtype).map_err(mlx_err)?
+    };
+    let total_r_i32 = i32::try_from(st.total_rank).unwrap_or(0);
+    let gate_arr = Array::from_slice(&gate_vec, &[1, 1, total_r_i32])
+        .as_dtype(compute_dtype)
+        .map_err(mlx_err)?;
+    let low = x_cast.matmul(&st.a_cat_t).map_err(mlx_err)?;
+    let gated_low = low.multiply(&gate_arr).map_err(mlx_err)?;
+    let delta = gated_low.matmul(&st.b_cat_t).map_err(mlx_err)?;
+    let delta_cast = if delta.dtype() == target_dtype {
+        delta
+    } else {
+        delta.as_dtype(target_dtype).map_err(mlx_err)?
+    };
+    out = out.add(&delta_cast).map_err(mlx_err)?;
+    Ok(out)
 }
 
-#[derive(Debug, Clone)]
-enum MlxEmbedding {
-    Dense(Array),
-    Quantized {
-        weight: Array,
-        scales: Array,
-        biases: Array,
-        group_size: i32,
-        bits: i32,
-    },
-}
-
-impl MlxEmbedding {
-    fn load(
-        raw: &mut HashMap<String, Array>,
-        prefix: &str,
-        qcfg: Option<QuantizationConfig>,
-    ) -> Result<Self, NeuralError> {
-        let w = take_tensor(raw, &format!("{prefix}.weight"))?;
-        if let Some(qc) = qcfg
-            && let Some(scales) = raw.remove(&format!("{prefix}.scales"))
-            && let Some(biases) = raw.remove(&format!("{prefix}.biases"))
-        {
-            Ok(Self::Quantized {
-                weight: w,
-                scales,
-                biases,
-                group_size: qc.group_size,
-                bits: qc.bits,
-            })
-        } else {
-            Ok(Self::Dense(w))
-        }
-    }
-
-    fn lookup(&self, step_tokens: &[i32], step_len: i32, d: i32) -> Result<Array, NeuralError> {
-        self.lookup_batch(step_tokens, 1, step_len, d)
-    }
-
-    fn lookup_batch(
-        &self,
-        batch_tokens: &[i32],
-        batch_size: i32,
-        step_len: i32,
-        d: i32,
-    ) -> Result<Array, NeuralError> {
-        match self {
-            Self::Dense(arr) => {
-                let ids_arr = Array::from_slice(batch_tokens, &[batch_size, step_len]);
-                arr.take_axis(&ids_arr, 0).map_err(mlx_err)
-            }
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-            } => {
-                let ids_1d = Array::from_slice(batch_tokens, &[batch_size * step_len]);
-                let w_rows = weight.take_axis(&ids_1d, 0).map_err(mlx_err)?;
-                let s_rows = scales.take_axis(&ids_1d, 0).map_err(mlx_err)?;
-                let b_rows = biases.take_axis(&ids_1d, 0).map_err(mlx_err)?;
-                dequantize(
-                    &w_rows,
-                    &s_rows,
-                    Some(&b_rows),
-                    DequantizeOptions {
-                        group_size: Some(*group_size),
-                        bits: Some(*bits),
-                        ..Default::default()
-                    },
-                )
-                .map_err(mlx_err)?
-                .reshape(&[batch_size, step_len, d])
-                .map_err(mlx_err)
-            }
-        }
-    }
-
-    fn to_tied_lm_head(&self) -> Result<MlxLinear, NeuralError> {
-        match self {
-            Self::Dense(arr) => Ok(MlxLinear::Dense {
-                weight_t: transpose_2d(arr)?,
-            }),
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-            } => Ok(MlxLinear::Quantized {
-                weight: weight.clone(),
-                scales: scales.clone(),
-                biases: biases.clone(),
-                group_size: *group_size,
-                bits: *bits,
-            }),
-        }
-    }
+fn forward_with_stacked_lora(
+    lin: &MlxLinear,
+    x: &Array,
+    stacked: Option<&MlxStackedLoraProj>,
+    lora_scales: &[f32],
+) -> Result<Array, NeuralError> {
+    let out = lin.forward(x)?;
+    apply_stacked_lora(out, x, stacked, lora_scales)
 }
 
 #[derive(Debug, Clone)]
@@ -635,7 +435,7 @@ impl MlxTransformer {
             })?;
             raw.extend(loaded);
         }
-        Self::from_raw_tensors(cfg, raw)
+        Self::from_raw_tensors(cfg, &mut raw)
     }
 
     /// Loads `model.safetensors` (either native 4-bit MLX quantized or `FP16`/`F32`) directly onto
@@ -645,49 +445,47 @@ impl MlxTransformer {
     ///
     /// Returns [`NeuralError::Safetensors`] if loading or tensor validation fails.
     pub fn load_safetensors_file(cfg: &ModelConfig, st_path: &Path) -> Result<Self, NeuralError> {
-        let raw = Array::load_safetensors(st_path)
+        let mut raw = Array::load_safetensors(st_path)
             .map_err(|e| NeuralError::Safetensors(format!("MLX load_safetensors failed: {e}")))?;
-        Self::from_raw_tensors(cfg, raw)
+        Self::from_raw_tensors(cfg, &mut raw)
     }
 
-    fn from_raw_tensors(
+    pub(crate) fn from_raw_tensors(
         cfg: &ModelConfig,
-        mut raw: HashMap<String, Array>,
+        raw: &mut HashMap<String, Array>,
     ) -> Result<Self, NeuralError> {
-        let qcfg = cfg.quantization;
-        let embed_qcfg = qcfg.map(|qc| QuantizationConfig {
+        let qcfg = to_mlx_qcfg(cfg.quantization);
+        let embed_qcfg = cfg.quantization.map(|qc| QuantConfig {
             group_size: qc.embed_group_size.unwrap_or(qc.group_size),
             bits: qc.embed_bits.unwrap_or(qc.bits),
-            ..qc
         });
-        let embed_tokens = MlxEmbedding::load(&mut raw, "model.embed_tokens", embed_qcfg)?;
-        let final_norm = take_tensor(&mut raw, "model.norm.weight")?;
+        let embed_tokens = MlxEmbedding::load(raw, "model.embed_tokens", embed_qcfg)?;
+        let final_norm = take_tensor(raw, "model.norm.weight")?;
         let lm_head = if raw.contains_key("lm_head.weight") {
-            MlxLinear::load(&mut raw, "lm_head", embed_qcfg)?
+            MlxLinear::load(raw, "lm_head", embed_qcfg)?
         } else {
-            embed_tokens.to_tied_lm_head()?
+            embed_tokens.to_tied_linear()
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for idx in 0..cfg.num_hidden_layers {
             let p = format!("model.layers.{idx}");
-            let input_norm = take_tensor(&mut raw, &format!("{p}.input_layernorm.weight"))?;
-            let q_proj = MlxLinear::load(&mut raw, &format!("{p}.self_attn.q_proj"), qcfg)?;
+            let input_norm = take_tensor(raw, &format!("{p}.input_layernorm.weight"))?;
+            let q_proj = MlxLinear::load(raw, &format!("{p}.self_attn.q_proj"), qcfg)?;
             let q_bias = raw.remove(&format!("{p}.self_attn.q_proj.bias"));
             let q_norm = raw.remove(&format!("{p}.self_attn.q_norm.weight"));
-            let k_proj = MlxLinear::load(&mut raw, &format!("{p}.self_attn.k_proj"), qcfg)?;
+            let k_proj = MlxLinear::load(raw, &format!("{p}.self_attn.k_proj"), qcfg)?;
             let k_bias = raw.remove(&format!("{p}.self_attn.k_proj.bias"));
             let k_norm = raw.remove(&format!("{p}.self_attn.k_norm.weight"));
-            let v_proj = MlxLinear::load(&mut raw, &format!("{p}.self_attn.v_proj"), qcfg)?;
+            let v_proj = MlxLinear::load(raw, &format!("{p}.self_attn.v_proj"), qcfg)?;
             let v_bias = raw.remove(&format!("{p}.self_attn.v_proj.bias"));
-            let qkv_proj = MlxLinear::concat_outputs(&[&q_proj, &k_proj, &v_proj])?;
-            let o_proj = MlxLinear::load(&mut raw, &format!("{p}.self_attn.o_proj"), qcfg)?;
-            let post_attn_norm =
-                take_tensor(&mut raw, &format!("{p}.post_attention_layernorm.weight"))?;
-            let gate_proj = MlxLinear::load(&mut raw, &format!("{p}.mlp.gate_proj"), qcfg)?;
-            let up_proj = MlxLinear::load(&mut raw, &format!("{p}.mlp.up_proj"), qcfg)?;
-            let gate_up_proj = MlxLinear::concat_outputs(&[&gate_proj, &up_proj])?;
-            let down_proj = MlxLinear::load(&mut raw, &format!("{p}.mlp.down_proj"), qcfg)?;
+            let qkv_proj = MlxLinear::concat_outputs_lazy(&[&q_proj, &k_proj, &v_proj])?;
+            let o_proj = MlxLinear::load(raw, &format!("{p}.self_attn.o_proj"), qcfg)?;
+            let post_attn_norm = take_tensor(raw, &format!("{p}.post_attention_layernorm.weight"))?;
+            let gate_proj = MlxLinear::load(raw, &format!("{p}.mlp.gate_proj"), qcfg)?;
+            let up_proj = MlxLinear::load(raw, &format!("{p}.mlp.up_proj"), qcfg)?;
+            let gate_up_proj = MlxLinear::concat_outputs_lazy(&[&gate_proj, &up_proj])?;
+            let down_proj = MlxLinear::load(raw, &format!("{p}.mlp.down_proj"), qcfg)?;
 
             layers.push(MlxLayer {
                 input_norm,
@@ -704,7 +502,14 @@ impl MlxTransformer {
             });
         }
 
-        let _ = eval([&final_norm]);
+        // Single batched Metal eval across all fused QKV + GateUp layers (72 barriers -> 1!).
+        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 6 + 1);
+        for layer in &layers {
+            layer.qkv_proj.collect_arrays(&mut to_eval);
+            layer.gate_up_proj.collect_arrays(&mut to_eval);
+        }
+        to_eval.push(&final_norm);
+        eval_batch(&to_eval)?;
 
         Ok(Self {
             config: cfg.clone(),
@@ -1245,6 +1050,7 @@ impl MlxTransformer {
         offset_i32: i32,
         past_kv: Option<(&Array, &Array)>,
         lora_scales: &[f32],
+        attn_mask: AttentionMask,
     ) -> Result<(Array, Array, Array), NeuralError> {
         let n_heads = self.config.num_attention_heads as i32;
         let n_kv = self.config.num_key_value_heads as i32;
@@ -1265,7 +1071,7 @@ impl MlxTransformer {
         let q_end = q_out_dim;
         let k_end = q_end + kv_out_dim;
         let v_end = k_end + kv_out_dim;
-        let mut q_lin = MlxLinear::apply_stacked_lora(
+        let mut q_lin = apply_stacked_lora(
             qkv.try_index((.., .., ..q_end)).map_err(mlx_err)?,
             &normed,
             st_layer.and_then(|sl| sl.q.as_ref()),
@@ -1275,7 +1081,7 @@ impl MlxTransformer {
             q_lin = q_lin.add(b).map_err(mlx_err)?;
         }
 
-        let mut k_lin = MlxLinear::apply_stacked_lora(
+        let mut k_lin = apply_stacked_lora(
             qkv.try_index((.., .., q_end..k_end)).map_err(mlx_err)?,
             &normed,
             st_layer.and_then(|sl| sl.k.as_ref()),
@@ -1285,7 +1091,7 @@ impl MlxTransformer {
             k_lin = k_lin.add(b).map_err(mlx_err)?;
         }
 
-        let mut v_lin = MlxLinear::apply_stacked_lora(
+        let mut v_lin = apply_stacked_lora(
             qkv.try_index((.., .., k_end..v_end)).map_err(mlx_err)?,
             &normed,
             st_layer.and_then(|sl| sl.v.as_ref()),
@@ -1361,10 +1167,9 @@ impl MlxTransformer {
             (k_rope, v_heads)
         };
 
-        let mask = if step_len > 1 {
-            Some(ScaledDotProductAttentionMask::Causal)
-        } else {
-            None
+        let mask = match attn_mask {
+            AttentionMask::Causal if step_len > 1 => Some(ScaledDotProductAttentionMask::Causal),
+            AttentionMask::Causal | AttentionMask::Bidirectional => None,
         };
         let attn = scaled_dot_product_attention(&q_rope, &k_full, &v_full, scale, mask, None)
             .map_err(mlx_err)?;
@@ -1373,7 +1178,8 @@ impl MlxTransformer {
             .map_err(mlx_err)?
             .reshape(&[batch_size, step_len, q_out_dim])
             .map_err(mlx_err)?;
-        let attn_proj = layer.o_proj.forward_with_stacked_lora(
+        let attn_proj = forward_with_stacked_lora(
+            &layer.o_proj,
             &attn_flat,
             st_layer.and_then(|sl| sl.o.as_ref()),
             lora_scales,
@@ -1388,14 +1194,14 @@ impl MlxTransformer {
         .map_err(mlx_err)?;
         // Single fused Gate+Up quantized_matmul instead of 2 separate Metal GEMMs!
         let gu = layer.gate_up_proj.forward(&post)?;
-        let gate_raw = MlxLinear::apply_stacked_lora(
+        let gate_raw = apply_stacked_lora(
             gu.try_index((.., .., ..inter_dim)).map_err(mlx_err)?,
             &post,
             st_layer.and_then(|sl| sl.gate.as_ref()),
             lora_scales,
         )?;
         let gate = silu(&gate_raw).map_err(mlx_err)?;
-        let up = MlxLinear::apply_stacked_lora(
+        let up = apply_stacked_lora(
             gu.try_index((.., .., inter_dim..(inter_dim * 2)))
                 .map_err(mlx_err)?,
             &post,
@@ -1403,7 +1209,8 @@ impl MlxTransformer {
             lora_scales,
         )?;
         let gated = gate.multiply(&up).map_err(mlx_err)?;
-        let down = layer.down_proj.forward_with_stacked_lora(
+        let down = forward_with_stacked_lora(
+            &layer.down_proj,
             &gated,
             st_layer.and_then(|sl| sl.down.as_ref()),
             lora_scales,
@@ -1425,7 +1232,9 @@ impl MlxTransformer {
         let step_len = step_tokens.len() as i32;
         let offset_i32 = pos_offset as i32;
         let d = self.config.hidden_size as i32;
-        let mut hidden = self.embed_tokens.lookup(step_tokens, step_len, d)?;
+        let mut hidden = self
+            .embed_tokens
+            .lookup_batch(step_tokens, 1, step_len, d)?;
 
         let mut next_keys = Vec::with_capacity(self.config.num_hidden_layers);
         let mut next_vals = Vec::with_capacity(self.config.num_hidden_layers);
@@ -1441,6 +1250,7 @@ impl MlxTransformer {
                 offset_i32,
                 past_kv,
                 lora_scales,
+                AttentionMask::Causal,
             )?;
             hidden = h;
             next_keys.push(k_full);
@@ -1678,7 +1488,7 @@ impl MlxTransformer {
                 let q_end = q_out_dim;
                 let k_end = q_end + kv_out_dim;
                 let v_end = k_end + kv_out_dim;
-                let mut q_lin = MlxLinear::apply_stacked_lora(
+                let mut q_lin = apply_stacked_lora(
                     qkv.try_index((.., .., ..q_end)).map_err(mlx_err)?,
                     &normed,
                     st_layer.and_then(|sl| sl.q.as_ref()),
@@ -1687,7 +1497,7 @@ impl MlxTransformer {
                 if let Some(b) = &layer.q_bias {
                     q_lin = q_lin.add(b).map_err(mlx_err)?;
                 }
-                let mut k_lin = MlxLinear::apply_stacked_lora(
+                let mut k_lin = apply_stacked_lora(
                     qkv.try_index((.., .., q_end..k_end)).map_err(mlx_err)?,
                     &normed,
                     st_layer.and_then(|sl| sl.k.as_ref()),
@@ -1696,7 +1506,7 @@ impl MlxTransformer {
                 if let Some(b) = &layer.k_bias {
                     k_lin = k_lin.add(b).map_err(mlx_err)?;
                 }
-                let mut v_lin = MlxLinear::apply_stacked_lora(
+                let mut v_lin = apply_stacked_lora(
                     qkv.try_index((.., .., k_end..v_end)).map_err(mlx_err)?,
                     &normed,
                     st_layer.and_then(|sl| sl.v.as_ref()),
@@ -1770,7 +1580,8 @@ impl MlxTransformer {
                     .map_err(mlx_err)?
                     .reshape(&[batch_size, 1, q_out_dim])
                     .map_err(mlx_err)?;
-                let attn_proj = layer.o_proj.forward_with_stacked_lora(
+                let attn_proj = forward_with_stacked_lora(
+                    &layer.o_proj,
                     &attn_flat,
                     st_layer.and_then(|sl| sl.o.as_ref()),
                     lora_scales,
@@ -1783,14 +1594,14 @@ impl MlxTransformer {
                 )
                 .map_err(mlx_err)?;
                 let gu = layer.gate_up_proj.forward(&post)?;
-                let gate_raw = MlxLinear::apply_stacked_lora(
+                let gate_raw = apply_stacked_lora(
                     gu.try_index((.., .., ..inter_dim)).map_err(mlx_err)?,
                     &post,
                     st_layer.and_then(|sl| sl.gate.as_ref()),
                     lora_scales,
                 )?;
                 let gate = silu(&gate_raw).map_err(mlx_err)?;
-                let up = MlxLinear::apply_stacked_lora(
+                let up = apply_stacked_lora(
                     gu.try_index((.., .., inter_dim..(inter_dim * 2)))
                         .map_err(mlx_err)?,
                     &post,
@@ -1798,7 +1609,8 @@ impl MlxTransformer {
                     lora_scales,
                 )?;
                 let gated = gate.multiply(&up).map_err(mlx_err)?;
-                let down = layer.down_proj.forward_with_stacked_lora(
+                let down = forward_with_stacked_lora(
+                    &layer.down_proj,
                     &gated,
                     st_layer.and_then(|sl| sl.down.as_ref()),
                     lora_scales,
@@ -1819,6 +1631,7 @@ impl MlxTransformer {
                     max_len as i32,
                     past_ref,
                     lora_scales,
+                    AttentionMask::Causal,
                 )?;
                 hidden = h;
                 if need_child_kvs {
@@ -1993,6 +1806,7 @@ impl MlxTransformer {
                 offset_i32,
                 past_kv,
                 lora_scales,
+                AttentionMask::Causal,
             )?;
             hidden = h;
         }
@@ -2024,8 +1838,23 @@ impl MlxTransformer {
     /// # Errors
     ///
     /// Returns [`NeuralError::Safetensors`] if Metal execution fails.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn forward_hidden_sequence(&self, tokens: &[u32]) -> Result<Array, NeuralError> {
+        self.forward_hidden_sequence_with_mask(tokens, AttentionMask::Causal)
+    }
+
+    /// Runs the Transformer forward over `tokens` (`[1, L]`) under either [`AttentionMask::Causal`]
+    /// or [`AttentionMask::Bidirectional`] (used by `BidirListwiseJudge` cross-encoders) and
+    /// returns the final RMS-normalized hidden states `[1, L, hidden_size]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError::Safetensors`] if Metal execution fails.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub fn forward_hidden_sequence_with_mask(
+        &self,
+        tokens: &[u32],
+        attn_mask: AttentionMask,
+    ) -> Result<Array, NeuralError> {
         let len = tokens.len();
         if len == 0 {
             return Err(NeuralError::Safetensors(
@@ -2040,8 +1869,17 @@ impl MlxTransformer {
         let d = self.config.hidden_size as i32;
         let mut hidden = self.embed_tokens.lookup_batch(&ids, 1, len as i32, d)?;
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            let (h, _, _) =
-                self.forward_layer(l_idx, layer, &hidden, 1, len as i32, 0, None, &[])?;
+            let (h, _, _) = self.forward_layer(
+                l_idx,
+                layer,
+                &hidden,
+                1,
+                len as i32,
+                0,
+                None,
+                &[],
+                attn_mask,
+            )?;
             hidden = h;
         }
         rms_norm(&hidden, Some(&self.final_norm), self.config.rms_norm_eps).map_err(mlx_err)
@@ -2060,48 +1898,48 @@ impl MlxTransformer {
             .iter()
             .map(|&t| i32::try_from(t).unwrap_or(0).clamp(0, vocab_max))
             .collect();
-        self.embed_tokens
-            .lookup_batch(&ids, 1, tokens.len() as i32, self.config.hidden_size as i32)
+        Ok(self.embed_tokens.lookup_batch(
+            &ids,
+            1,
+            tokens.len() as i32,
+            self.config.hidden_size as i32,
+        )?)
     }
 
     /// Projects a single hidden state `[1, 1, hidden_size]` through the tied `lm_head`, masks
     /// special tokens (`0`, `1`), and returns `(top1_token_id, top1_softmax_prob)`.
     ///
+    /// Computes `argmax`, `max`, and `logsumexp` on Metal GPU so only 8 bytes transfer back to CPU
+    /// instead of the full 147 KB vocabulary logits!
+    ///
     /// # Errors
     ///
     /// Returns [`NeuralError::Safetensors`] if Metal execution fails.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn lm_head_top1(&self, h_last: &Array) -> Result<(u32, f32), NeuralError> {
+        let vocab_i32 = mlx_dim("vocab_size", self.config.vocab_size)?;
+        if vocab_i32 <= 2 {
+            return Ok((0, 0.0));
+        }
         let logits = self
             .lm_head
             .forward(h_last)?
-            .reshape(&[self.config.vocab_size as i32])
+            .reshape(&[vocab_i32])
             .map_err(mlx_err)?
             .as_dtype(MlxDtype::Float32)
             .map_err(mlx_err)?;
-        eval([&logits]).map_err(mlx_err)?;
-        let vals = logits.as_slice::<f32>();
-        if vals.len() <= 2 {
-            return Ok((0, 0.0));
-        }
-        let mut best_idx = 2usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &v) in vals.iter().enumerate().skip(2) {
-            if v > best_val {
-                best_val = v;
-                best_idx = idx;
-            }
-        }
-        let mut sum_exp = 0.0_f64;
-        for &v in vals.iter().skip(2) {
-            sum_exp += f64::from((v - best_val).exp());
-        }
-        let prob = if sum_exp > 0.0 {
-            (1.0 / sum_exp) as f32
-        } else {
-            0.0
-        };
-        Ok((u32::try_from(best_idx).unwrap_or(0), prob))
+        let valid = logits.try_index(2..).map_err(mlx_err)?;
+        let best_rel = argmax_axis(&valid, 0, false).map_err(mlx_err)?;
+        let best_val = max_axis(&valid, 0, false).map_err(mlx_err)?;
+        let lse = logsumexp_axis(&valid, 0, false).map_err(mlx_err)?;
+        let prob_arr = best_val
+            .subtract(&lse)
+            .map_err(mlx_err)?
+            .exp()
+            .map_err(mlx_err)?;
+        eval([&best_rel, &prob_arr]).map_err(mlx_err)?;
+        let best_idx = best_rel.item_cast::<u32>().saturating_add(2);
+        let prob = prob_arr.item_cast::<f32>();
+        Ok((best_idx, if prob.is_finite() { prob } else { 0.0 }))
     }
 }
 
@@ -2109,17 +1947,21 @@ impl MlxTransformer {
 pub const SMART_PUNCT_LABELS: [&str; 7] = ["", "，", "。", "？", "！", "、", "；"];
 
 /// Zero-latency (`~1.06 MB` FP16, `< 0.2 ms`) 2-layer MLP head on top of the Tier-1 backbone's
-/// final hidden state predicting post-commit punctuation (`，。？！、；` or `NONE`).
+/// final hidden state predicting post-commit punctuation (`，。？！、；` or `NONE`) and optional
+/// v0.24 bilingual ASCII code-switch probability (`codeswitch_head`).
 #[derive(Debug, Clone)]
 pub struct SmartPunctHead {
     fc1_w_t: Array,
     fc1_b: Array,
     fc2_w_t: Array,
     fc2_b: Array,
+    cs_w_t: Option<Array>,
+    cs_b: Option<Array>,
 }
 
 impl SmartPunctHead {
-    /// Loads `smart_punct_head_fp16.safetensors` onto Metal unified memory.
+    /// Loads `smart_punct_head_fp16.safetensors` or `smart_punct_v2_fp16.safetensors` onto Metal
+    /// unified memory.
     ///
     /// # Errors
     ///
@@ -2143,12 +1985,34 @@ impl SmartPunctHead {
         let fc2_b = take_tensor(&mut raw, "punct_head.fc2.bias")?
             .as_dtype(MlxDtype::Float32)
             .map_err(mlx_err)?;
-        eval([&fc1_w_t, &fc1_b, &fc2_w_t, &fc2_b]).map_err(mlx_err)?;
+        let (cs_w_t, cs_b) = if let (Some(cw), Some(cb)) = (
+            raw.remove("codeswitch_head.weight"),
+            raw.remove("codeswitch_head.bias"),
+        ) {
+            (
+                Some(
+                    transpose_2d(&cw)?
+                        .as_dtype(MlxDtype::Float32)
+                        .map_err(mlx_err)?,
+                ),
+                Some(cb.as_dtype(MlxDtype::Float32).map_err(mlx_err)?),
+            )
+        } else {
+            (None, None)
+        };
+        let mut to_eval: Vec<&Array> = vec![&fc1_w_t, &fc1_b, &fc2_w_t, &fc2_b];
+        if let (Some(cw), Some(cb)) = (cs_w_t.as_ref(), cs_b.as_ref()) {
+            to_eval.push(cw);
+            to_eval.push(cb);
+        }
+        eval_batch(&to_eval)?;
         Ok(Self {
             fc1_w_t,
             fc1_b,
             fc2_w_t,
             fc2_b,
+            cs_w_t,
+            cs_b,
         })
     }
 
@@ -2157,8 +2021,22 @@ impl SmartPunctHead {
     /// # Errors
     ///
     /// Returns [`NeuralError::Safetensors`] if Metal execution fails.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn predict(&self, h_last: &Array) -> Result<(usize, f32), NeuralError> {
+        let (idx, prob, _) = self.predict_with_codeswitch(h_last)?;
+        Ok((idx, prob))
+    }
+
+    /// Predicts `(punct_class_idx, punct_prob, optional_ascii_codeswitch_prob)` in one fused MLP
+    /// forward pass when `SmartPunct v2` weights include `codeswitch_head`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError::Safetensors`] if Metal execution fails.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn predict_with_codeswitch(
+        &self,
+        h_last: &Array,
+    ) -> Result<(usize, f32, Option<f32>), NeuralError> {
         let hf = h_last.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
         let h1 = silu(
             &hf.matmul(&self.fc1_w_t)
@@ -2174,7 +2052,23 @@ impl SmartPunctHead {
             .map_err(mlx_err)?
             .reshape(&[7])
             .map_err(mlx_err)?;
-        eval([&logits]).map_err(mlx_err)?;
+        let cs_logits = if let (Some(cw), Some(cb)) = (self.cs_w_t.as_ref(), self.cs_b.as_ref()) {
+            Some(
+                h1.matmul(cw)
+                    .map_err(mlx_err)?
+                    .add(cb)
+                    .map_err(mlx_err)?
+                    .reshape(&[2])
+                    .map_err(mlx_err)?,
+            )
+        } else {
+            None
+        };
+        if let Some(csl) = cs_logits.as_ref() {
+            eval([&logits, csl]).map_err(mlx_err)?;
+        } else {
+            eval([&logits]).map_err(mlx_err)?;
+        }
         let vals = logits.as_slice::<f32>();
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
@@ -2190,200 +2084,65 @@ impl SmartPunctHead {
         } else {
             0.0
         };
-        Ok((best_i, prob))
+        let cs_prob = cs_logits.map(|csl| {
+            let cs_v = csl.as_slice::<f32>();
+            let diff = f64::from(cs_v[1] - cs_v[0]);
+            (1.0 / (1.0 + (-diff).exp())) as f32
+        });
+        Ok((best_i, prob, cs_prob))
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct EagleConfigJson {
-    #[serde(default = "default_eagle_inter")]
-    inter_size: usize,
-    #[serde(default)]
-    quantization: Option<QuantizationConfig>,
-}
-
-const fn default_eagle_inter() -> usize {
-    2048
-}
-
-/// Single-layer EAGLE recurrent neural ghost-Tab draft head (`~8.27 MB` 4-bit MLX, `~1.5 ms`),
-/// aligned to the `SOUP-50` 12-layer Tier-1 backbone (`80.36%` Top-5 backbone agreement).
+/// 1-layer or 2-layer (`v0.24 EAGLE-3 2L`) recurrent neural ghost-Tab draft head powered by
+/// [`chime_mlx::EagleDraftHead`], supporting both 4-bit MLX quantized and FP16 bundles.
 #[derive(Debug, Clone)]
 pub struct EagleGhostHead {
-    fc: MlxLinear,
-    input_norm: Array,
-    qkv_proj: MlxLinear,
-    q_norm: Array,
-    k_norm: Array,
-    o_proj: MlxLinear,
-    post_norm: Array,
-    gate_up_proj: MlxLinear,
-    down_proj: MlxLinear,
-    out_norm: Array,
-    n_heads: i32,
-    n_kv: i32,
-    head_dim: i32,
-    inter_size: i32,
-    eps: f32,
-    rope_theta: f32,
+    head: EagleDraftHead,
 }
 
 impl EagleGhostHead {
-    /// Loads `eagle_ghost.safetensors` (+ optional `eagle_config.json`) from `model_dir`.
+    /// Loads `eagle_ghost.safetensors` or `eagle_draft_fp16.safetensors` (+ optional
+    /// `eagle_config.json`) from `model_dir`, auto-detecting 1L vs v0.24 2L architectures.
     ///
     /// # Errors
     ///
     /// Returns [`NeuralError`] if loading or weight fusion fails.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn load_dir(model_dir: &Path, base_cfg: &ModelConfig) -> Result<Self, NeuralError> {
+        let candidates = [
+            model_dir.join("eagle_ghost.safetensors"),
+            model_dir.join("eagle_draft_fp16.safetensors"),
+            model_dir.join("eagle_draft.safetensors"),
+        ];
+        let st_path = candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| model_dir.join("eagle_ghost.safetensors"));
         let cfg_path = model_dir.join("eagle_config.json");
-        let ecfg: EagleConfigJson = if cfg_path.is_file() {
-            serde_json::from_slice(&std::fs::read(&cfg_path)?)?
-        } else {
-            EagleConfigJson {
-                inter_size: 2048,
-                quantization: None,
-            }
-        };
-        let st_path = model_dir.join("eagle_ghost.safetensors");
-        let mut raw = Array::load_safetensors(&st_path).map_err(|e| {
-            NeuralError::Safetensors(format!(
-                "MLX load_safetensors {} failed: {e}",
-                st_path.display()
-            ))
-        })?;
-        let qcfg = ecfg.quantization;
-        let fc = MlxLinear::load(&mut raw, "eagle.fc", qcfg)?;
-        let input_norm = take_tensor(&mut raw, "eagle.input_norm.weight")?;
-        let q_proj = MlxLinear::load(&mut raw, "eagle.q_proj", qcfg)?;
-        let k_proj = MlxLinear::load(&mut raw, "eagle.k_proj", qcfg)?;
-        let v_proj = MlxLinear::load(&mut raw, "eagle.v_proj", qcfg)?;
-        let qkv_proj = MlxLinear::concat_outputs(&[&q_proj, &k_proj, &v_proj])?;
-        let q_norm = take_tensor(&mut raw, "eagle.q_norm.weight")?;
-        let k_norm = take_tensor(&mut raw, "eagle.k_norm.weight")?;
-        let o_proj = MlxLinear::load(&mut raw, "eagle.o_proj", qcfg)?;
-        let post_norm = take_tensor(&mut raw, "eagle.post_norm.weight")?;
-        let gate_proj = MlxLinear::load(&mut raw, "eagle.gate_proj", qcfg)?;
-        let up_proj = MlxLinear::load(&mut raw, "eagle.up_proj", qcfg)?;
-        let gate_up_proj = MlxLinear::concat_outputs(&[&gate_proj, &up_proj])?;
-        let down_proj = MlxLinear::load(&mut raw, "eagle.down_proj", qcfg)?;
-        let out_norm = take_tensor(&mut raw, "eagle.out_norm.weight")?;
-        eval([&input_norm, &q_norm, &k_norm, &post_norm, &out_norm]).map_err(mlx_err)?;
-
-        Ok(Self {
-            fc,
-            input_norm,
-            qkv_proj,
-            q_norm,
-            k_norm,
-            o_proj,
-            post_norm,
-            gate_up_proj,
-            down_proj,
-            out_norm,
-            n_heads: base_cfg.num_attention_heads as i32,
-            n_kv: base_cfg.num_key_value_heads as i32,
-            head_dim: base_cfg.effective_head_dim() as i32,
-            inter_size: ecfg.inter_size as i32,
-            eps: base_cfg.rms_norm_eps,
+        let backbone = EagleBackboneShape {
+            num_attention_heads: base_cfg.num_attention_heads,
+            num_key_value_heads: base_cfg.num_key_value_heads,
+            head_dim: base_cfg.effective_head_dim(),
+            rms_norm_eps: base_cfg.rms_norm_eps,
             rope_theta: base_cfg.rope_theta,
-        })
+        };
+        let head = EagleDraftHead::load(
+            &st_path,
+            cfg_path.is_file().then_some(cfg_path.as_path()),
+            backbone,
+        )?;
+        Ok(Self { head })
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn step_draft(&self, h_hist: &Array, tok_emb_hist: &Array) -> Result<Array, NeuralError> {
-        let seq_len = h_hist.shape()[1];
-        let tok_cast = if tok_emb_hist.dtype() == h_hist.dtype() {
-            tok_emb_hist.clone()
-        } else {
-            tok_emb_hist.as_dtype(h_hist.dtype()).map_err(mlx_err)?
-        };
-        let fused_in = concatenate(&[h_hist, &tok_cast], -1).map_err(mlx_err)?;
-        let x = self.fc.forward(&fused_in)?;
-        let h = rms_norm(&x, Some(&self.input_norm), self.eps).map_err(mlx_err)?;
-
-        let q_out = self.n_heads * self.head_dim;
-        let kv_out = self.n_kv * self.head_dim;
-        let qkv = self.qkv_proj.forward(&h)?;
-        let q_raw = qkv
-            .try_index((.., .., ..q_out))
-            .map_err(mlx_err)?
-            .reshape(&[1, seq_len, self.n_heads, self.head_dim])
-            .map_err(mlx_err)?;
-        let k_raw = qkv
-            .try_index((.., .., q_out..(q_out + kv_out)))
-            .map_err(mlx_err)?
-            .reshape(&[1, seq_len, self.n_kv, self.head_dim])
-            .map_err(mlx_err)?;
-        let v_heads = qkv
-            .try_index((.., .., (q_out + kv_out)..(q_out + kv_out * 2)))
-            .map_err(mlx_err)?
-            .reshape(&[1, seq_len, self.n_kv, self.head_dim])
-            .map_err(mlx_err)?
-            .transpose_axes(&[0, 2, 1, 3])
-            .map_err(mlx_err)?;
-
-        let q_normed = rms_norm(&q_raw, Some(&self.q_norm), self.eps)
-            .map_err(mlx_err)?
-            .transpose_axes(&[0, 2, 1, 3])
-            .map_err(mlx_err)?;
-        let k_normed = rms_norm(&k_raw, Some(&self.k_norm), self.eps)
-            .map_err(mlx_err)?
-            .transpose_axes(&[0, 2, 1, 3])
-            .map_err(mlx_err)?;
-        let q_rope = rope(
-            &q_normed,
-            self.head_dim,
-            false,
-            self.rope_theta,
-            1.0,
-            0,
-            None,
-        )
-        .map_err(mlx_err)?;
-        let k_rope = rope(
-            &k_normed,
-            self.head_dim,
-            false,
-            self.rope_theta,
-            1.0,
-            0,
-            None,
-        )
-        .map_err(mlx_err)?;
-
-        let scale = 1.0_f32 / f32::from(u16::try_from(self.head_dim).unwrap_or(128)).sqrt();
-        let mask = (seq_len > 1).then_some(ScaledDotProductAttentionMask::Causal);
-        let attn = scaled_dot_product_attention(&q_rope, &k_rope, &v_heads, scale, mask, None)
-            .map_err(mlx_err)?
-            .transpose_axes(&[0, 2, 1, 3])
-            .map_err(mlx_err)?
-            .reshape(&[1, seq_len, q_out])
-            .map_err(mlx_err)?;
-        let after_attn = x.add(&self.o_proj.forward(&attn)?).map_err(mlx_err)?;
-
-        let h2 = rms_norm(&after_attn, Some(&self.post_norm), self.eps).map_err(mlx_err)?;
-        let gu = self.gate_up_proj.forward(&h2)?;
-        let gate =
-            silu(&gu.try_index((.., .., ..self.inter_size)).map_err(mlx_err)?).map_err(mlx_err)?;
-        let up = gu
-            .try_index((.., .., self.inter_size..(self.inter_size * 2)))
-            .map_err(mlx_err)?;
-        let mlp = self
-            .down_proj
-            .forward(&gate.multiply(&up).map_err(mlx_err)?)?;
-        let out = rms_norm(
-            &after_attn.add(&mlp).map_err(mlx_err)?,
-            Some(&self.out_norm),
-            self.eps,
-        )
-        .map_err(mlx_err)?;
-        out.try_index((.., (seq_len - 1)..seq_len, ..))
-            .map_err(mlx_err)
+    /// Returns the number of transformer layers in this Ghost-Tab head (`1` or `2`).
+    #[must_use]
+    pub fn num_layers(&self) -> usize {
+        self.head.num_layers()
     }
 
     /// Drafts a high-confidence, anti-repetition `2..=10` char Chinese continuation phrase off
-    /// `h_seq` (`[1, L, D]`), returning `None` whenever confidence or fluency is below threshold.
+    /// `h_seq` (`[1, L, D]`) using incremental per-layer [`chime_mlx::EagleKvState`] (`O(L)`
+    /// prefill
+    /// + `O(1)` token steps), returning `None` whenever confidence or fluency is below threshold.
     ///
     /// # Errors
     ///
@@ -2423,17 +2182,18 @@ impl EagleGhostHead {
         let mut out = first_piece.clone();
         let mut prob_sum = p0;
 
-        let mut cur_h_hist = h_seq.clone();
-        let mut cur_tok_hist: Vec<u32> = Vec::with_capacity(prompt_ids.len() + MAX_EXTRA_STEPS);
-        cur_tok_hist.extend_from_slice(&prompt_ids[1..]);
-        cur_tok_hist.push(first_tid);
+        let mut kv = self.head.new_kv_state();
+        let mut init_toks: Vec<u32> = Vec::with_capacity(prompt_ids.len());
+        init_toks.extend_from_slice(&prompt_ids[1..]);
+        init_toks.push(first_tid);
+        let mut pending_h = h_seq.clone();
+        let mut pending_emb = backbone.embed_sequence(&init_toks)?;
 
         for _ in 0..MAX_EXTRA_STEPS {
             if out.chars().count() >= MAX_CHARS {
                 break;
             }
-            let tok_emb = backbone.embed_sequence(&cur_tok_hist)?;
-            let h_new = self.step_draft(&cur_h_hist, &tok_emb)?;
+            let h_new = self.head.step_draft(&pending_h, &pending_emb, &mut kv)?;
             let (nxt_tid, p_step) = backbone.lm_head_top1(&h_new)?;
             if p_step < MIN_STEP_PROB || drafted_ids.contains(&nxt_tid) {
                 break;
@@ -2450,8 +2210,8 @@ impl EagleGhostHead {
             out.push_str(piece);
             drafted_ids.push(nxt_tid);
             prob_sum += p_step;
-            cur_h_hist = concatenate(&[&cur_h_hist, &h_new], 1).map_err(mlx_err)?;
-            cur_tok_hist.push(nxt_tid);
+            pending_h = h_new;
+            pending_emb = backbone.embed_sequence(&[nxt_tid])?;
         }
 
         let avg_prob = prob_sum / f32::from(u16::try_from(drafted_ids.len()).unwrap_or(1));
@@ -2503,15 +2263,6 @@ fn is_clean_ghost_piece(piece: &str) -> bool {
                 | ')'
         )
     })
-}
-
-fn take_tensor(map: &mut HashMap<String, Array>, name: &str) -> Result<Array, NeuralError> {
-    map.remove(name)
-        .ok_or_else(|| NeuralError::Safetensors(format!("missing tensor {name}")))
-}
-
-fn transpose_2d(arr: &Array) -> Result<Array, NeuralError> {
-    arr.transpose_axes(&[1, 0]).map_err(mlx_err)
 }
 
 fn mlx_err(e: impl std::fmt::Display) -> NeuralError {

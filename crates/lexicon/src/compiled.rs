@@ -427,8 +427,8 @@ impl CompiledDict {
             return;
         }
         let buf = self.backing.as_ref();
-        let mut lo = 0usize;
-        let mut hi = self.pinyin_group_count;
+        let (mut lo, mut hi) = self.pinyin_bucket_bounds(query[0]);
+        let bucket_end = hi;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let grp_off = self.pinyin_groups_off + mid * 16;
@@ -443,7 +443,7 @@ impl CompiledDict {
 
         let mut matches = Vec::new();
         let mut idx = lo;
-        while idx < self.pinyin_group_count && matches.len() < 32 {
+        while idx < bucket_end && matches.len() < 32 {
             let grp_off = self.pinyin_groups_off + idx * 16;
             let syl_idx = read_u32(buf, grp_off) as usize;
             let syl_len = usize::from(read_u16(buf, grp_off + 4));
@@ -476,24 +476,12 @@ impl CompiledDict {
     ) {
         let query = [first_syl];
         let buf = self.backing.as_ref();
-        let mut lo = 0usize;
-        let mut hi = self.pinyin_group_count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let grp_off = self.pinyin_groups_off + mid * 16;
-            let syl_idx = read_u32(buf, grp_off) as usize;
-            let syl_len = usize::from(read_u16(buf, grp_off + 4));
-            if self.cmp_syllables(syl_idx, syl_len, &query) == Ordering::Less {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
+        let (lo, bucket_end) = self.pinyin_bucket_bounds(first_syl);
 
         let mut matches = Vec::new();
         let mut idx = lo;
         let mut scanned = 0usize;
-        while idx < self.pinyin_group_count && scanned < 512 {
+        while idx < bucket_end && scanned < 512 {
             let grp_off = self.pinyin_groups_off + idx * 16;
             let syl_idx = read_u32(buf, grp_off) as usize;
             let syl_len = usize::from(read_u16(buf, grp_off + 4));
@@ -542,8 +530,10 @@ impl CompiledDict {
             return;
         }
         let buf = self.backing.as_ref();
-        let mut lo = 0usize;
-        let mut hi = self.english_count;
+        let (mut lo, mut hi) = match lower_prefix.as_bytes().first().copied() {
+            Some(b @ b'a'..=b'z') => self.english_byte_ranges[usize::from(b - b'a')],
+            _ => (0, self.english_count),
+        };
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let rec_off = self.english_off + mid * 16;
@@ -718,10 +708,10 @@ impl CompiledDictBuilder {
         for (k, v) in &lexicon.english_casing {
             builder.english.insert(k.clone(), v.clone());
         }
-        for ((prev, next), &bonus) in &lexicon.bigram_boosts {
+        for (crate::PairKey(prev, next), &bonus) in &lexicon.bigram_boosts {
             builder.bigrams.insert(hash_bigram_pair(prev, next), bonus);
         }
-        for ((w1, w2, w3), &bonus) in &lexicon.trigram_boosts {
+        for (crate::TripleKey(w1, w2, w3), &bonus) in &lexicon.trigram_boosts {
             builder
                 .trigrams
                 .insert(hash_trigram_triple(w1, w2, w3), bonus);
@@ -978,29 +968,32 @@ fn hash_trigram_triple(w1: &str, w2: &str, w3: &str) -> u64 {
     h
 }
 
+#[inline]
 fn read_u16(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
+    buf.get(off..off + 2)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u16::from_le_bytes)
 }
 
+#[inline]
 fn read_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    buf.get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
+#[inline]
 fn read_u64(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
+    buf.get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u64::from_le_bytes)
 }
 
+#[inline]
 fn read_f32(buf: &[u8], off: usize) -> f32 {
-    f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    buf.get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0.0, f32::from_le_bytes)
 }
 
 #[cfg(test)]

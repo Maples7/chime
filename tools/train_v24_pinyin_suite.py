@@ -242,13 +242,13 @@ def main() -> None:
     qat_start = int(args.dpo_steps * 0.60)
     beta = 0.12
 
-    def pol_fwd(inp: torch.Tensor) -> torch.Tensor:
+    def pol_fwd(inp: torch.Tensor, qat_on: bool = False) -> torch.Tensor:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            h = policy(inp, cos, sin)
+            h = policy(inp, cos, sin, qat=qat_on)
             return F.linear(h, policy.embed_weight.to(h.dtype))
 
     @torch.no_grad()
-    def eval_dpo() -> Tuple[float, float]:
+    def eval_dpo(qat_on: bool = False) -> Tuple[float, float]:
         policy.eval()
         wins = 0
         for st in range(0, len(val_pairs), 64):
@@ -257,24 +257,23 @@ def main() -> None:
             for yw, yl, cl, _ in sub:
                 seqs.extend([yw, yl])
                 cls.extend([cl, cl])
-            sc, _ = seq_candidate_logprobs(pol_fwd, seqs, cls, 0, device)
+            sc, _ = seq_candidate_logprobs(lambda x: pol_fwd(x, qat_on=qat_on), seqs, cls, 0, device)
             sc = sc.view(len(sub), 2)
             wins += int((sc[:, 0] > sc[:, 1]).sum().item())
         # Measure SNLM logZ std on val_blocks
         xb = val_blocks[:32].to(device)
-        lg = pol_fwd(xb[:, :-1]).float()
+        lg = pol_fwd(xb[:, :-1], qat_on=qat_on).float()
         lz_std = float(torch.logsumexp(lg, dim=-1).std().item())
         policy.train()
         return 100.0 * wins / max(1, len(val_pairs)), lz_std
 
-    base_acc, base_lz = eval_dpo()
+    base_acc, base_lz = eval_dpo(qat_on=False)
     print(f"[Tier-1 v18 Baseline] val_pair_acc={base_acc:.2f}% logZ_std={base_lz:.4f}", flush=True)
 
     t1 = time.perf_counter()
     policy.train()
     for step in range(1, args.dpo_steps + 1):
         in_qat = step >= qat_start
-        policy.set_qat(in_qat)
         if step == qat_start:
             print(f"=== Switching ON Group-64 4-bit STE QAT at step {step}/{args.dpo_steps} ===", flush=True)
         prog = (step - 1) / max(1, args.dpo_steps - 1)
@@ -289,7 +288,7 @@ def main() -> None:
             seqs.extend([yw, yl])
             cls.extend([cl, cl])
             rdiffs.append(rd)
-        psc, _ = seq_candidate_logprobs(pol_fwd, seqs, cls, 0, device)
+        psc, _ = seq_candidate_logprobs(lambda x: pol_fwd(x, qat_on=in_qat), seqs, cls, 0, device)
         psc = psc.view(len(sub), 2)
         p_diff = psc[:, 0] - psc[:, 1]
         r_diff = torch.tensor(rdiffs, dtype=torch.float32, device=device)
@@ -298,7 +297,7 @@ def main() -> None:
         # 2. General-corpus KL anchor + strong SNLM self-normalization
         b_idx = torch.randint(0, len(train_blocks), (16,))
         xb = train_blocks[b_idx].to(device)
-        p_lg = pol_fwd(xb[:, :-1]).float()
+        p_lg = pol_fwd(xb[:, :-1], qat_on=in_qat).float()
         with torch.no_grad():
             r_lg = ref_fwd(xb[:, :-1]).float()
             r_prob = F.softmax(r_lg, dim=-1)
@@ -314,7 +313,7 @@ def main() -> None:
         opt.step()
 
         if step % 200 == 0 or step == args.dpo_steps:
-            va, lz = eval_dpo()
+            va, lz = eval_dpo(qat_on=in_qat)
             print(
                 f"[Tier1-v18 {step:4d}/{args.dpo_steps}] {'QAT' if in_qat else 'BF16'} "
                 f"dpo={loss_dpo.item():.4f} kl={loss_kl.item():.4f} snlm={loss_snlm.item():.4f} "
@@ -324,8 +323,7 @@ def main() -> None:
 
     t1_out = args.out_dir / "tier1_v18"
     t1_out.mkdir(parents=True, exist_ok=True)
-    policy.set_qat(True)
-    final_acc, final_lz = eval_dpo()
+    final_acc, final_lz = eval_dpo(qat_on=True)
     policy.export_safetensors(t1_out / "student_fp16.safetensors")
     cfg_v18 = dict(cfg)
     cfg_v18["v18_beam_dpo_meta"] = {

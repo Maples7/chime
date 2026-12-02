@@ -2,6 +2,7 @@
 //! sidecar adapters, communicating strictly via `flume` channels.
 
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -193,7 +194,6 @@ impl AsyncRerankHandle {
     /// # Errors
     ///
     /// Returns [`NeuralError`] if loading the base model fails.
-    #[allow(clippy::too_many_lines)]
     pub fn spawn_from_dir_with_loras(
         model_dir: &Path,
         loras: Vec<LoraMountSpec>,
@@ -230,7 +230,7 @@ impl AsyncRerankHandle {
             let idle_limit = Duration::from_mins(5);
             let mut tier2_saved_spec: Option<(PathBuf, Tier2Config)> = None;
             let mut tier2_last_used = Instant::now();
-            let mut pending_cmd: Option<ActorCmd> = None;
+            let mut queue: VecDeque<ActorCmd> = VecDeque::with_capacity(16);
             loop {
                 struct BusyGuard<'a>(&'a AtomicBool);
                 impl Drop for BusyGuard<'_> {
@@ -238,437 +238,40 @@ impl AsyncRerankHandle {
                         self.0.store(false, Ordering::Release);
                     }
                 }
-                let cmd = if let Some(c) = pending_cmd.take() {
-                    c
-                } else if reranker.has_tier2() {
-                    let elapsed = tier2_last_used.elapsed();
-                    if elapsed >= idle_limit {
-                        reranker.detach_tier2();
-                        continue;
-                    }
-                    match cmd_rx.recv_timeout(idle_limit.saturating_sub(elapsed)) {
-                        Ok(c) => c,
-                        Err(flume::RecvTimeoutError::Timeout) => {
-                            // Auto-unload optional Tier-2 after 5 min typing idle to return 1-2.3
-                            // GB of unified memory; lazily re-attached on the next paused
-                            // escalation!
-                            reranker.detach_tier2();
-                            continue;
-                        }
-                        Err(flume::RecvTimeoutError::Disconnected) => break,
-                    }
-                } else if let Ok(c) = cmd_rx.recv() {
-                    c
-                } else {
-                    break;
+                if queue.is_empty() {
+                    let Some(next) =
+                        recv_next_cmd(&mut reranker, &cmd_rx, idle_limit, tier2_last_used)
+                    else {
+                        break;
+                    };
+                    queue.push_back(next);
+                }
+                // Drain all queued commands and coalesce superseded burst keystrokes in one pass
+                // so no unrelated command (`Sync`, `ConfigureTier2`, `RouteATimedOrAsync`, etc.)
+                // can ever be silently dropped!
+                while let Ok(more) = cmd_rx.try_recv() {
+                    queue.push_back(more);
+                }
+                coalesce_pending_cmds(&mut queue);
+                let Some(cmd) = queue.pop_front() else {
+                    continue;
                 };
+
                 busy_flag.store(true, Ordering::Release);
                 let _busy_guard = BusyGuard(&busy_flag);
                 let step_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match cmd {
-                        ActorCmd::Async(mut job) => {
-                            // Coalesce burst async keystrokes to the newest queued job!
-                            while let Ok(ActorCmd::Async(newer)) = cmd_rx.try_recv() {
-                                job = newer;
-                            }
-                            let bonuses = reranker.score_candidates_with_scoring_mode(
-                                &job.left_context,
-                                &job.app_bundle_id,
-                                &job.candidate_texts,
-                                job.scoring_mode,
-                            );
-                            let elapsed_ms = u64::try_from(job.dispatched_at.elapsed().as_millis())
-                                .unwrap_or(u64::MAX);
-                            let _ = result_tx.try_send(RerankResult {
-                                session_id: job.session_id,
-                                generation_id: job.generation_id,
-                                bonus_scores: bonuses,
-                                elapsed_ms,
-                            });
-                        }
-                        ActorCmd::TimedOrAsync {
-                            mut job,
-                            mut sync_reply_tx,
-                        } => {
-                            // Coalesce burst keystrokes in `TimedOrAsync` mode: if newer keystrokes
-                            // are already queued, skip superseded jobs so the Metal GPU thread
-                            // never builds a FIFO backlog that causes the final keystroke to miss
-                            // its frame budget!
-                            while let Ok(next_cmd) = cmd_rx.try_recv() {
-                                match next_cmd {
-                                    ActorCmd::TimedOrAsync {
-                                        job: newer_job,
-                                        sync_reply_tx: newer_tx,
-                                    } => {
-                                        job = newer_job;
-                                        sync_reply_tx = newer_tx;
-                                    }
-                                    ActorCmd::Async(newer_job) => {
-                                        job = newer_job;
-                                        let (dead_tx, _) = flume::bounded(0);
-                                        sync_reply_tx = dead_tx;
-                                    }
-                                    ActorCmd::Sync {
-                                        left_context,
-                                        app_bundle_id,
-                                        candidate_texts,
-                                        scoring_mode,
-                                        reply_tx,
-                                    } => {
-                                        let bonuses = reranker.score_candidates_with_scoring_mode(
-                                            &left_context,
-                                            &app_bundle_id,
-                                            &candidate_texts,
-                                            scoring_mode,
-                                        );
-                                        let _ = reply_tx.send(bonuses);
-                                    }
-                                    ActorCmd::MeanCharLogProb {
-                                        left_context,
-                                        candidate_texts,
-                                        reply_tx,
-                                    } => {
-                                        let scores = reranker.score_mean_char_logprob(
-                                            &left_context,
-                                            &candidate_texts,
-                                        );
-                                        let _ = reply_tx.send(scores);
-                                    }
-                                    ActorCmd::RouteADecode { req, reply_tx } => {
-                                        let out = run_route_a_request(&mut reranker, &req);
-                                        let _ = reply_tx.send(out);
-                                    }
-                                    ActorCmd::RouteATimedOrAsync {
-                                        session_id,
-                                        generation_id,
-                                        dispatched_at,
-                                        req,
-                                        sync_reply_tx: ra_tx,
-                                    } => {
-                                        let out = run_route_a_request(&mut reranker, &req);
-                                        if ra_tx.send(out.clone()).is_err() {
-                                            let elapsed_ms =
-                                                u64::try_from(dispatched_at.elapsed().as_millis())
-                                                    .unwrap_or(u64::MAX);
-                                            let _ = route_a_result_tx.try_send(RouteAResult {
-                                                session_id,
-                                                generation_id,
-                                                candidates: out,
-                                                elapsed_ms,
-                                            });
-                                        }
-                                    }
-                                    ActorCmd::ConfigureTier2 {
-                                        model_dir,
-                                        config,
-                                        reply_tx,
-                                    } => {
-                                        apply_configure_tier2(
-                                            &mut reranker,
-                                            &tier2_flag,
-                                            &mut tier2_saved_spec,
-                                            &mut tier2_last_used,
-                                            model_dir.as_deref(),
-                                            config,
-                                            &reply_tx,
-                                        );
-                                    }
-                                    ActorCmd::Ghost(_) => {}
-                                }
-                            }
-                            let bonuses = reranker.score_candidates_with_scoring_mode(
-                                &job.left_context,
-                                &job.app_bundle_id,
-                                &job.candidate_texts,
-                                job.scoring_mode,
-                            );
-                            // Deliver synchronously if caller is still within its frame budget;
-                            // otherwise seamlessly fall back to async `result_tx`!
-                            if sync_reply_tx.send(bonuses.clone()).is_err() {
-                                let elapsed_ms =
-                                    u64::try_from(job.dispatched_at.elapsed().as_millis())
-                                        .unwrap_or(u64::MAX);
-                                let _ = result_tx.try_send(RerankResult {
-                                    session_id: job.session_id,
-                                    generation_id: job.generation_id,
-                                    bonus_scores: bonuses,
-                                    elapsed_ms,
-                                });
-                            }
-                        }
-                        ActorCmd::Sync {
-                            left_context,
-                            app_bundle_id,
-                            candidate_texts,
-                            scoring_mode,
-                            reply_tx,
-                        } => {
-                            let bonuses = reranker.score_candidates_with_scoring_mode(
-                                &left_context,
-                                &app_bundle_id,
-                                &candidate_texts,
-                                scoring_mode,
-                            );
-                            let _ = reply_tx.send(bonuses);
-                        }
-                        ActorCmd::MeanCharLogProb {
-                            left_context,
-                            candidate_texts,
-                            reply_tx,
-                        } => {
-                            let scores =
-                                reranker.score_mean_char_logprob(&left_context, &candidate_texts);
-                            let _ = reply_tx.send(scores);
-                        }
-                        ActorCmd::RouteADecode {
-                            mut req,
-                            mut reply_tx,
-                        } => {
-                            // Coalesce burst keystrokes in Route A mode so rapid typing always
-                            // evaluates the latest keystroke immediately with zero FIFO backlog!
-                            while let Ok(next_cmd) = cmd_rx.try_recv() {
-                                match next_cmd {
-                                    ActorCmd::RouteADecode {
-                                        req: newer_req,
-                                        reply_tx: newer_tx,
-                                    } => {
-                                        req = newer_req;
-                                        reply_tx = newer_tx;
-                                    }
-                                    ActorCmd::Sync {
-                                        left_context,
-                                        app_bundle_id,
-                                        candidate_texts,
-                                        scoring_mode,
-                                        reply_tx: s_tx,
-                                    } => {
-                                        let bonuses = reranker.score_candidates_with_scoring_mode(
-                                            &left_context,
-                                            &app_bundle_id,
-                                            &candidate_texts,
-                                            scoring_mode,
-                                        );
-                                        let _ = s_tx.send(bonuses);
-                                    }
-                                    ActorCmd::MeanCharLogProb {
-                                        left_context,
-                                        candidate_texts,
-                                        reply_tx: m_tx,
-                                    } => {
-                                        let scores = reranker.score_mean_char_logprob(
-                                            &left_context,
-                                            &candidate_texts,
-                                        );
-                                        let _ = m_tx.send(scores);
-                                    }
-                                    ActorCmd::ConfigureTier2 {
-                                        model_dir,
-                                        config,
-                                        reply_tx: t2_tx,
-                                    } => {
-                                        apply_configure_tier2(
-                                            &mut reranker,
-                                            &tier2_flag,
-                                            &mut tier2_saved_spec,
-                                            &mut tier2_last_used,
-                                            model_dir.as_deref(),
-                                            config,
-                                            &t2_tx,
-                                        );
-                                    }
-                                    ActorCmd::Async(_)
-                                    | ActorCmd::TimedOrAsync { .. }
-                                    | ActorCmd::RouteATimedOrAsync { .. }
-                                    | ActorCmd::Ghost(_) => {}
-                                }
-                            }
-                            let out = run_route_a_request(&mut reranker, &req);
-                            let _ = reply_tx.send(out);
-                        }
-                        ActorCmd::RouteATimedOrAsync {
-                            mut session_id,
-                            mut generation_id,
-                            mut dispatched_at,
-                            mut req,
-                            mut sync_reply_tx,
-                        } => {
-                            // Coalesce rapid keystrokes so burst typing NEVER queues stale Route A
-                            // GPU passes behind earlier keystrokes!
-                            while let Ok(next_cmd) = cmd_rx.try_recv() {
-                                match next_cmd {
-                                    ActorCmd::RouteATimedOrAsync {
-                                        session_id: next_session,
-                                        generation_id: next_gen,
-                                        dispatched_at: next_at,
-                                        req: next_req,
-                                        sync_reply_tx: next_tx,
-                                    } => {
-                                        session_id = next_session;
-                                        generation_id = next_gen;
-                                        dispatched_at = next_at;
-                                        req = next_req;
-                                        sync_reply_tx = next_tx;
-                                    }
-                                    ActorCmd::RouteADecode {
-                                        req: r_req,
-                                        reply_tx: r_tx,
-                                    } => {
-                                        let out = run_route_a_request(&mut reranker, &r_req);
-                                        let _ = r_tx.send(out);
-                                    }
-                                    ActorCmd::Sync {
-                                        left_context,
-                                        app_bundle_id,
-                                        candidate_texts,
-                                        scoring_mode,
-                                        reply_tx: s_tx,
-                                    } => {
-                                        let bonuses = reranker.score_candidates_with_scoring_mode(
-                                            &left_context,
-                                            &app_bundle_id,
-                                            &candidate_texts,
-                                            scoring_mode,
-                                        );
-                                        let _ = s_tx.send(bonuses);
-                                    }
-                                    ActorCmd::MeanCharLogProb {
-                                        left_context,
-                                        candidate_texts,
-                                        reply_tx: m_tx,
-                                    } => {
-                                        let scores = reranker.score_mean_char_logprob(
-                                            &left_context,
-                                            &candidate_texts,
-                                        );
-                                        let _ = m_tx.send(scores);
-                                    }
-                                    ActorCmd::ConfigureTier2 {
-                                        model_dir,
-                                        config,
-                                        reply_tx: t2_tx,
-                                    } => {
-                                        apply_configure_tier2(
-                                            &mut reranker,
-                                            &tier2_flag,
-                                            &mut tier2_saved_spec,
-                                            &mut tier2_last_used,
-                                            model_dir.as_deref(),
-                                            config,
-                                            &t2_tx,
-                                        );
-                                    }
-                                    ActorCmd::Async(_)
-                                    | ActorCmd::TimedOrAsync { .. }
-                                    | ActorCmd::Ghost(_) => {}
-                                }
-                            }
-                            // Phase 1: emit fast Tier-1 Route A candidates immediately (0 ms Tier-2
-                            // blocking while typing!).
-                            let mut out = run_route_a_tier1_only(&mut reranker, &req);
-                            if sync_reply_tx.send(out.clone()).is_err() {
-                                let elapsed_ms = u64::try_from(dispatched_at.elapsed().as_millis())
-                                    .unwrap_or(u64::MAX);
-                                let _ = route_a_result_tx.try_send(RouteAResult {
-                                    session_id,
-                                    generation_id,
-                                    candidates: out.clone(),
-                                    elapsed_ms,
-                                });
-                            }
-                            // Phase 2 (Two-Tier typing-pause debounce + lazy wake after idle
-                            // unload): if optional Tier-2 is configured and Tier-1 is uncertain,
-                            // wait briefly (80 ms) for a typing pause. If the user keeps typing,
-                            // skip Tier-2 on the stale prefix immediately!
-                            let can_tier2 = if reranker.has_tier2() {
-                                reranker.should_escalate_tier2(&out)
-                            } else if let Some((_, cfg)) = tier2_saved_spec.as_ref() {
-                                out.len() >= 2
-                                    && (out[0].score - out[1].score) < cfg.margin_threshold
-                            } else {
-                                false
-                            };
-                            if can_tier2 {
-                                match cmd_rx.recv_timeout(Duration::from_millis(80)) {
-                                    Ok(next_cmd) => {
-                                        pending_cmd = Some(next_cmd);
-                                    }
-                                    Err(flume::RecvTimeoutError::Timeout) => {
-                                        if !reranker.has_tier2()
-                                            && let Some((ref dir, cfg)) = tier2_saved_spec
-                                        {
-                                            let _ = reranker.attach_tier2(dir, cfg);
-                                        }
-                                        tier2_last_used = Instant::now();
-                                        let prev_top = out.first().map(|c| c.text.clone());
-                                        if reranker.rerank_with_tier2(
-                                            &req.left_context,
-                                            &req.raw_input,
-                                            req.scheme,
-                                            req.scoring_mode,
-                                            &mut out,
-                                        ) && out.first().map(|c| c.text.as_str())
-                                            != prev_top.as_deref()
-                                        {
-                                            let elapsed_ms =
-                                                u64::try_from(dispatched_at.elapsed().as_millis())
-                                                    .unwrap_or(u64::MAX);
-                                            let _ = route_a_result_tx.try_send(RouteAResult {
-                                                session_id,
-                                                generation_id,
-                                                candidates: out,
-                                                elapsed_ms,
-                                            });
-                                        }
-                                    }
-                                    Err(flume::RecvTimeoutError::Disconnected) => return true,
-                                }
-                            }
-                        }
-                        ActorCmd::Ghost(mut job) => {
-                            // Lowest-priority post-commit ghost prediction: coalesce to latest
-                            // Ghost job, and immediately yield to any real typing command!
-                            let mut preempted = false;
-                            while let Ok(next_cmd) = cmd_rx.try_recv() {
-                                match next_cmd {
-                                    ActorCmd::Ghost(newer) => job = newer,
-                                    other => {
-                                        pending_cmd = Some(other);
-                                        preempted = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !preempted
-                                && let Some(ghost_text) = reranker.predict_post_commit_ghost(
-                                    &job.left_context,
-                                    job.enable_eagle,
-                                    job.enable_smart_punct,
-                                )
-                            {
-                                let _ = ghost_result_tx.try_send(GhostResult {
-                                    session_id: job.session_id,
-                                    generation_id: job.generation_id,
-                                    ghost_text,
-                                });
-                            }
-                        }
-                        ActorCmd::ConfigureTier2 {
-                            model_dir,
-                            config,
-                            reply_tx,
-                        } => {
-                            apply_configure_tier2(
-                                &mut reranker,
-                                &tier2_flag,
-                                &mut tier2_saved_spec,
-                                &mut tier2_last_used,
-                                model_dir.as_deref(),
-                                config,
-                                &reply_tx,
-                            );
-                        }
-                    }
-                    false
+                    let mut ctx = ActorStepCtx {
+                        reranker: &mut reranker,
+                        cmd_rx: &cmd_rx,
+                        queue: &mut queue,
+                        result_tx: &result_tx,
+                        route_a_result_tx: &route_a_result_tx,
+                        ghost_result_tx: &ghost_result_tx,
+                        tier2_flag: &tier2_flag,
+                        tier2_saved_spec: &mut tier2_saved_spec,
+                        tier2_last_used: &mut tier2_last_used,
+                    };
+                    execute_actor_cmd(cmd, &mut ctx)
                 }));
                 match step_result {
                     Ok(true) => break,
@@ -1042,7 +645,6 @@ fn run_route_a_request(
     crate::apply_session_entity_bonus(&req.session_entities, &mut out);
     out
 }
-
 fn run_route_a_tier1_only(
     reranker: &mut SafetensorsReranker,
     req: &RouteADecodeRequest,
@@ -1062,4 +664,355 @@ fn run_route_a_tier1_only(
     );
     crate::apply_session_entity_bonus(&req.session_entities, &mut out);
     out
+}
+
+struct ActorStepCtx<'a> {
+    reranker: &'a mut SafetensorsReranker,
+    cmd_rx: &'a Receiver<ActorCmd>,
+    queue: &'a mut VecDeque<ActorCmd>,
+    result_tx: &'a Sender<RerankResult>,
+    route_a_result_tx: &'a Sender<RouteAResult>,
+    ghost_result_tx: &'a Sender<GhostResult>,
+    tier2_flag: &'a AtomicBool,
+    tier2_saved_spec: &'a mut Option<(PathBuf, Tier2Config)>,
+    tier2_last_used: &'a mut Instant,
+}
+
+/// Coalesces burst keystroke commands in `queue` without ever dropping unrelated command classes:
+/// - Keeps only the newest `Async`/`TimedOrAsync` rerank job (preserving relative order).
+/// - Keeps only the newest `RouteADecode` and newest `RouteATimedOrAsync`.
+/// - Keeps only the newest `Ghost` job, and drops `Ghost` completely if any higher-priority typing
+///   command is queued.
+/// - Preserves every `Sync`, `MeanCharLogProb`, and `ConfigureTier2` in arrival order.
+fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
+    if queue.len() <= 1 {
+        return;
+    }
+    let mut last_rerank: Option<usize> = None;
+    let mut last_route_a_sync: Option<usize> = None;
+    let mut last_route_a_timed: Option<usize> = None;
+    let mut last_ghost: Option<usize> = None;
+    let mut has_typing_cmd = false;
+
+    for (idx, cmd) in queue.iter().enumerate() {
+        match cmd {
+            ActorCmd::Async(_) | ActorCmd::TimedOrAsync { .. } => {
+                last_rerank = Some(idx);
+                has_typing_cmd = true;
+            }
+            ActorCmd::RouteADecode { .. } => {
+                last_route_a_sync = Some(idx);
+                has_typing_cmd = true;
+            }
+            ActorCmd::RouteATimedOrAsync { .. } => {
+                last_route_a_timed = Some(idx);
+                has_typing_cmd = true;
+            }
+            ActorCmd::Ghost(_) => {
+                last_ghost = Some(idx);
+            }
+            ActorCmd::Sync { .. }
+            | ActorCmd::MeanCharLogProb { .. }
+            | ActorCmd::ConfigureTier2 { .. } => {}
+        }
+    }
+
+    let mut keep_idx = 0usize;
+    queue.retain(|cmd| {
+        let idx = keep_idx;
+        keep_idx += 1;
+        match cmd {
+            ActorCmd::Async(_) | ActorCmd::TimedOrAsync { .. } => last_rerank == Some(idx),
+            ActorCmd::RouteADecode { .. } => last_route_a_sync == Some(idx),
+            ActorCmd::RouteATimedOrAsync { .. } => last_route_a_timed == Some(idx),
+            ActorCmd::Ghost(_) => !has_typing_cmd && last_ghost == Some(idx),
+            ActorCmd::Sync { .. }
+            | ActorCmd::MeanCharLogProb { .. }
+            | ActorCmd::ConfigureTier2 { .. } => true,
+        }
+    });
+}
+
+fn recv_next_cmd(
+    reranker: &mut SafetensorsReranker,
+    cmd_rx: &Receiver<ActorCmd>,
+    idle_limit: Duration,
+    tier2_last_used: Instant,
+) -> Option<ActorCmd> {
+    loop {
+        if reranker.has_tier2() {
+            let elapsed = tier2_last_used.elapsed();
+            if elapsed >= idle_limit {
+                reranker.detach_tier2();
+                continue;
+            }
+            match cmd_rx.recv_timeout(idle_limit.saturating_sub(elapsed)) {
+                Ok(c) => return Some(c),
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    // Auto-unload optional Tier-2 after 5 min idle to reclaim unified memory.
+                    reranker.detach_tier2();
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => return None,
+            }
+        } else {
+            return cmd_rx.recv().ok();
+        }
+    }
+}
+
+fn execute_route_a_timed(
+    session_id: u64,
+    generation_id: u64,
+    dispatched_at: Instant,
+    req: &RouteADecodeRequest,
+    sync_reply_tx: &Sender<Vec<NeuralBeamCandidate>>,
+    ctx: &mut ActorStepCtx<'_>,
+) -> bool {
+    // Phase 1: emit fast Tier-1 Route A candidates immediately (0 ms Tier-2 blocking!).
+    let mut out = run_route_a_tier1_only(ctx.reranker, req);
+    if sync_reply_tx.send(out.clone()).is_err() {
+        let elapsed_ms = u64::try_from(dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let _ = ctx.route_a_result_tx.try_send(RouteAResult {
+            session_id,
+            generation_id,
+            candidates: out.clone(),
+            elapsed_ms,
+        });
+    }
+    // Phase 2 (Two-Tier typing-pause debounce + lazy wake after idle unload): skip Tier-2
+    // immediately if another command is already queued or arrives within 80 ms!
+    let can_tier2 = ctx.queue.is_empty()
+        && if ctx.reranker.has_tier2() {
+            ctx.reranker.should_escalate_tier2(&out)
+        } else if let Some((_, cfg)) = ctx.tier2_saved_spec.as_ref() {
+            out.len() >= 2 && (out[0].score - out[1].score) < cfg.margin_threshold
+        } else {
+            false
+        };
+    if !can_tier2 {
+        return false;
+    }
+    match ctx.cmd_rx.recv_timeout(Duration::from_millis(80)) {
+        Ok(next_cmd) => {
+            ctx.queue.push_back(next_cmd);
+            false
+        }
+        Err(flume::RecvTimeoutError::Timeout) => {
+            if !ctx.reranker.has_tier2()
+                && let Some((ref dir, cfg)) = *ctx.tier2_saved_spec
+            {
+                let _ = ctx.reranker.attach_tier2(dir, cfg);
+            }
+            *ctx.tier2_last_used = Instant::now();
+            let prev_top = out.first().map(|c| c.text.clone());
+            if ctx.reranker.rerank_with_tier2(
+                &req.left_context,
+                &req.raw_input,
+                req.scheme,
+                req.scoring_mode,
+                &mut out,
+            ) && out.first().map(|c| c.text.as_str()) != prev_top.as_deref()
+            {
+                let elapsed_ms =
+                    u64::try_from(dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let _ = ctx.route_a_result_tx.try_send(RouteAResult {
+                    session_id,
+                    generation_id,
+                    candidates: out,
+                    elapsed_ms,
+                });
+            }
+            false
+        }
+        Err(flume::RecvTimeoutError::Disconnected) => true,
+    }
+}
+
+fn execute_rerank_job(
+    job: &RerankJob,
+    sync_reply_tx: Option<&Sender<Vec<f32>>>,
+    ctx: &mut ActorStepCtx<'_>,
+) {
+    let bonuses = ctx.reranker.score_candidates_with_scoring_mode(
+        &job.left_context,
+        &job.app_bundle_id,
+        &job.candidate_texts,
+        job.scoring_mode,
+    );
+    if let Some(tx) = sync_reply_tx
+        && tx.send(bonuses.clone()).is_ok()
+    {
+        return;
+    }
+    let elapsed_ms = u64::try_from(job.dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let _ = ctx.result_tx.try_send(RerankResult {
+        session_id: job.session_id,
+        generation_id: job.generation_id,
+        bonus_scores: bonuses,
+        elapsed_ms,
+    });
+}
+
+fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
+    match cmd {
+        ActorCmd::Async(job) => execute_rerank_job(&job, None, ctx),
+        ActorCmd::TimedOrAsync { job, sync_reply_tx } => {
+            execute_rerank_job(&job, Some(&sync_reply_tx), ctx);
+        }
+        ActorCmd::Sync {
+            left_context,
+            app_bundle_id,
+            candidate_texts,
+            scoring_mode,
+            reply_tx,
+        } => {
+            let bonuses = ctx.reranker.score_candidates_with_scoring_mode(
+                &left_context,
+                &app_bundle_id,
+                &candidate_texts,
+                scoring_mode,
+            );
+            let _ = reply_tx.send(bonuses);
+        }
+        ActorCmd::MeanCharLogProb {
+            left_context,
+            candidate_texts,
+            reply_tx,
+        } => {
+            let scores = ctx
+                .reranker
+                .score_mean_char_logprob(&left_context, &candidate_texts);
+            let _ = reply_tx.send(scores);
+        }
+        ActorCmd::RouteADecode { req, reply_tx } => {
+            let out = run_route_a_request(ctx.reranker, &req);
+            let _ = reply_tx.send(out);
+        }
+        ActorCmd::RouteATimedOrAsync {
+            session_id,
+            generation_id,
+            dispatched_at,
+            req,
+            sync_reply_tx,
+        } => {
+            return execute_route_a_timed(
+                session_id,
+                generation_id,
+                dispatched_at,
+                &req,
+                &sync_reply_tx,
+                ctx,
+            );
+        }
+        ActorCmd::Ghost(job) => {
+            if let Some(ghost_text) = ctx.reranker.predict_post_commit_ghost(
+                &job.left_context,
+                job.enable_eagle,
+                job.enable_smart_punct,
+            ) {
+                let _ = ctx.ghost_result_tx.try_send(GhostResult {
+                    session_id: job.session_id,
+                    generation_id: job.generation_id,
+                    ghost_text,
+                });
+            }
+        }
+        ActorCmd::ConfigureTier2 {
+            model_dir,
+            config,
+            reply_tx,
+        } => {
+            apply_configure_tier2(
+                ctx.reranker,
+                ctx.tier2_flag,
+                ctx.tier2_saved_spec,
+                ctx.tier2_last_used,
+                model_dir.as_deref(),
+                config,
+                &reply_tx,
+            );
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_job(gen_id: u64) -> RerankJob {
+        RerankJob {
+            session_id: 1,
+            generation_id: gen_id,
+            left_context: String::new(),
+            app_bundle_id: String::new(),
+            candidate_texts: Vec::new(),
+            scoring_mode: ScoringMode::ClosedSentence,
+            dispatched_at: Instant::now(),
+        }
+    }
+
+    fn dummy_route_a(input: &str) -> RouteADecodeRequest {
+        RouteADecodeRequest {
+            app_bundle_id: String::new(),
+            left_context: String::new(),
+            raw_input: input.to_string(),
+            scheme: ShuangpinScheme::Full,
+            fuzzy: FuzzyConfig::default(),
+            pangu_spacing: true,
+            scoring_mode: ScoringMode::ClosedSentence,
+            beam_width: 8,
+            extra_stage1_candidates: Vec::new(),
+            dynamic_entities: Vec::new(),
+            session_entities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn coalesce_preserves_distinct_classes_and_preempts_ghost() {
+        let (r_tx1, _r_rx1) = flume::bounded(1);
+        let (r_tx2, _r_rx2) = flume::bounded(1);
+        let (ra_tx, _ra_rx) = flume::bounded(1);
+        let mut q = VecDeque::from([
+            ActorCmd::Ghost(GhostJob {
+                session_id: 1,
+                generation_id: 1,
+                left_context: "a".into(),
+                enable_eagle: true,
+                enable_smart_punct: true,
+            }),
+            ActorCmd::RouteADecode {
+                req: dummy_route_a("ni"),
+                reply_tx: r_tx1,
+            },
+            ActorCmd::Async(dummy_job(10)),
+            ActorCmd::RouteADecode {
+                req: dummy_route_a("nihao"),
+                reply_tx: r_tx2,
+            },
+            ActorCmd::RouteATimedOrAsync {
+                session_id: 1,
+                generation_id: 20,
+                dispatched_at: Instant::now(),
+                req: dummy_route_a("nihaoma"),
+                sync_reply_tx: ra_tx,
+            },
+            ActorCmd::Async(dummy_job(11)),
+        ]);
+
+        coalesce_pending_cmds(&mut q);
+
+        // Ghost was preempted; newest RouteADecode ("nihao"), RouteATimedOrAsync (gen 20), and
+        // newest Async (gen 11) all survive with zero silent drops!
+        assert_eq!(q.len(), 3);
+        assert!(matches!(&q[0], ActorCmd::RouteADecode { req, .. } if req.raw_input == "nihao"));
+        assert!(matches!(
+            &q[1],
+            ActorCmd::RouteATimedOrAsync {
+                generation_id: 20,
+                ..
+            }
+        ));
+        assert!(matches!(&q[2], ActorCmd::Async(j) if j.generation_id == 11));
+    }
 }

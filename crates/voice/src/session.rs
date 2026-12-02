@@ -11,12 +11,12 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     thread,
     time::Duration,
 };
 
+use flume::{Receiver, Selector, Sender};
 use serde::Serialize;
 
 use crate::{
@@ -114,14 +114,10 @@ pub struct StartSessionRequest {
     pub output_style: VoiceOutputStyle,
 }
 
-enum OutboundCmd {
+enum ControlCmd {
     Start {
         req: StartSessionRequest,
         session_id: u64,
-    },
-    Pcm {
-        session_id: u64,
-        samples: Vec<f32>,
     },
     Flush {
         session_id: u64,
@@ -132,15 +128,17 @@ enum OutboundCmd {
     ShutdownWorker,
 }
 
+struct PcmCmd {
+    session_id: u64,
+    samples: Vec<f32>,
+}
+
 #[derive(Debug)]
 struct SharedState {
     session_id: u64,
     snapshot: VoiceSnapshot,
     samples_accepted: usize,
     sample_limit: usize,
-    /// Guarantees `Flush` delivery even if the bounded PCM channel was temporarily full when
-    /// `stop()` or `max_record_secs` triggered.
-    pending_flush_sid: u64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -151,7 +149,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// state.
 #[derive(Debug)]
 pub struct VoiceCoordinator {
-    tx: mpsc::SyncSender<OutboundCmd>,
+    /// Unbounded control channel (`Start`, `Flush`, `Cancel`, `ShutdownWorker`) so control signals
+    /// are never dropped under realtime PCM backpressure.
+    ctrl_tx: Sender<ControlCmd>,
+    /// Bounded lossy realtime PCM channel fed from `AVAudioEngine`'s audio tap.
+    pcm_tx: Sender<PcmCmd>,
     shared: Arc<Mutex<SharedState>>,
 }
 
@@ -166,19 +168,23 @@ impl VoiceCoordinator {
     /// the user actually begins a dictation).
     #[must_use]
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<OutboundCmd>(256);
+        let (ctrl_tx, ctrl_rx) = flume::unbounded::<ControlCmd>();
+        let (pcm_tx, pcm_rx) = flume::bounded::<PcmCmd>(256);
         let shared = Arc::new(Mutex::new(SharedState {
             session_id: 0,
             snapshot: VoiceSnapshot::default(),
             samples_accepted: 0,
             sample_limit: SAMPLE_RATE * 600,
-            pending_flush_sid: 0,
         }));
         let bg_shared = Arc::clone(&shared);
         let _ = thread::Builder::new()
             .name("chime-voice-host".into())
-            .spawn(move || supervisor_loop(&rx, &bg_shared));
-        Self { tx, shared }
+            .spawn(move || supervisor_loop(&ctrl_rx, &pcm_rx, &bg_shared));
+        Self {
+            ctrl_tx,
+            pcm_tx,
+            shared,
+        }
     }
 
     /// Starts a new hold-to-talk dictation session (cancelling any prior unfinished session).
@@ -212,7 +218,6 @@ impl VoiceCoordinator {
             g.session_id = g.session_id.wrapping_add(1).max(1);
             g.samples_accepted = 0;
             g.sample_limit = usize::try_from(max_secs).unwrap_or(600) * SAMPLE_RATE;
-            g.pending_flush_sid = 0;
             g.snapshot = VoiceSnapshot {
                 state: VoiceState::Recording,
                 text: String::new(),
@@ -230,7 +235,7 @@ impl VoiceCoordinator {
             g.session_id
         };
 
-        let _ = self.tx.try_send(OutboundCmd::Start {
+        let _ = self.ctrl_tx.send(ControlCmd::Start {
             req,
             session_id: sid,
         });
@@ -259,19 +264,18 @@ impl VoiceCoordinator {
                 g.snapshot.state = VoiceState::Finishing;
                 g.snapshot.busy = true;
                 g.snapshot.level = 0.0;
-                g.pending_flush_sid = g.session_id;
             }
             (g.session_id, take, hit_limit)
         };
 
         if take > 0 {
-            let _ = self.tx.try_send(OutboundCmd::Pcm {
+            let _ = self.pcm_tx.try_send(PcmCmd {
                 session_id: sid,
                 samples: samples[..take].to_vec(),
             });
         }
         if hit_limit {
-            let _ = self.tx.try_send(OutboundCmd::Flush { session_id: sid });
+            let _ = self.ctrl_tx.send(ControlCmd::Flush { session_id: sid });
         }
     }
 
@@ -285,10 +289,9 @@ impl VoiceCoordinator {
             g.snapshot.state = VoiceState::Finishing;
             g.snapshot.busy = true;
             g.snapshot.level = 0.0;
-            g.pending_flush_sid = g.session_id;
             g.session_id
         };
-        let _ = self.tx.try_send(OutboundCmd::Flush { session_id: sid });
+        let _ = self.ctrl_tx.send(ControlCmd::Flush { session_id: sid });
     }
 
     /// Cancels the active dictation and discards uncommitted text.
@@ -304,7 +307,7 @@ impl VoiceCoordinator {
             g.snapshot.level = 0.0;
             g.session_id
         };
-        let _ = self.tx.try_send(OutboundCmd::Cancel { session_id: sid });
+        let _ = self.ctrl_tx.send(ControlCmd::Cancel { session_id: sid });
     }
 
     /// Resets session snapshot back to `Idle` after commit without killing the warm worker.
@@ -317,7 +320,7 @@ impl VoiceCoordinator {
     /// voice input or deletes the local model pack so 100% of unified memory is reclaimed).
     pub fn shutdown_worker(&self) {
         self.cancel();
-        let _ = self.tx.try_send(OutboundCmd::ShutdownWorker);
+        let _ = self.ctrl_tx.send(ControlCmd::ShutdownWorker);
     }
 
     /// Returns the latest UI snapshot without draining pending `commit_chunks`.
@@ -339,7 +342,7 @@ impl VoiceCoordinator {
 
 impl Drop for VoiceCoordinator {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(OutboundCmd::ShutdownWorker);
+        let _ = self.ctrl_tx.send(ControlCmd::ShutdownWorker);
     }
 }
 
@@ -415,23 +418,28 @@ impl LiveWorker {
 }
 
 fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
+    let msg_sid = msg.session_id();
+    let mut g = lock(shared);
+    if msg_sid != 0 && msg_sid != g.session_id {
+        // Stale reply from an earlier cancelled/superseded dictation session: ignore cleanly.
+        return;
+    }
     match msg {
-        WorkerMsg::Ready { native_written } => {
-            let mut g = lock(shared);
+        WorkerMsg::Ready { native_written, .. } => {
             if g.snapshot.state == VoiceState::Recording {
                 g.snapshot.busy = false;
                 g.snapshot.native_written = native_written;
             }
         }
-        WorkerMsg::Partial { text, replace_prev } => {
-            let mut g = lock(shared);
+        WorkerMsg::Partial {
+            text, replace_prev, ..
+        } => {
             if g.snapshot.state == VoiceState::Recording {
                 g.snapshot.text = text;
                 g.snapshot.replace_prev = replace_prev;
             }
         }
-        WorkerMsg::CommitSegment { text } => {
-            let mut g = lock(shared);
+        WorkerMsg::CommitSegment { text, .. } => {
             if matches!(
                 g.snapshot.state,
                 VoiceState::Recording | VoiceState::Finishing
@@ -448,8 +456,8 @@ fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
             replace_prev,
             noop,
             debug,
+            ..
         } => {
-            let mut g = lock(shared);
             if matches!(
                 g.snapshot.state,
                 VoiceState::Recording | VoiceState::Finishing
@@ -463,8 +471,7 @@ fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
                 g.snapshot.level = 0.0;
             }
         }
-        WorkerMsg::Error { message } => {
-            let mut g = lock(shared);
+        WorkerMsg::Error { message, .. } => {
             if matches!(
                 g.snapshot.state,
                 VoiceState::Recording | VoiceState::Finishing
@@ -478,8 +485,87 @@ fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn supervisor_loop(rx: &mpsc::Receiver<OutboundCmd>, shared: &Arc<Mutex<SharedState>>) {
+fn mark_session_done(shared: &Mutex<SharedState>, session_id: u64, error: Option<String>) {
+    let mut g = lock(shared);
+    if g.session_id == session_id {
+        if let Some(err) = error {
+            g.snapshot.error = Some(err);
+        }
+        g.snapshot.state = VoiceState::Done;
+        g.snapshot.busy = false;
+        g.snapshot.level = 0.0;
+    }
+}
+
+fn teardown_worker(worker: &mut Option<LiveWorker>) {
+    if let Some(dead) = worker.take() {
+        dead.shutdown();
+    }
+}
+
+enum SupervisorEvent {
+    Ctrl(ControlCmd),
+    Pcm(PcmCmd),
+    Disconnected,
+}
+
+fn next_supervisor_event(
+    ctrl_rx: &Receiver<ControlCmd>,
+    pcm_rx: &Receiver<PcmCmd>,
+) -> Option<SupervisorEvent> {
+    if let Ok(c) = ctrl_rx.try_recv() {
+        return Some(SupervisorEvent::Ctrl(c));
+    }
+    Selector::new()
+        .recv(ctrl_rx, |r| {
+            r.map_or(SupervisorEvent::Disconnected, SupervisorEvent::Ctrl)
+        })
+        .recv(pcm_rx, |r| {
+            r.map_or(SupervisorEvent::Disconnected, SupervisorEvent::Pcm)
+        })
+        .wait_timeout(Duration::from_millis(250))
+        .ok()
+}
+
+fn handle_start_cmd(
+    worker: &mut Option<LiveWorker>,
+    shared: &Arc<Mutex<SharedState>>,
+    req: StartSessionRequest,
+    session_id: u64,
+) {
+    let alive = worker.as_mut().is_some_and(LiveWorker::is_alive);
+    if !alive {
+        teardown_worker(worker);
+        match LiveWorker::spawn(&req.executable_path, Arc::clone(shared)) {
+            Ok(w) => *worker = Some(w),
+            Err(e) => {
+                mark_session_done(shared, session_id, Some(format!("无法启动语音子进程：{e}")));
+                return;
+            }
+        }
+    }
+    if let Some(w) = worker.as_mut() {
+        let init_msg = HostMsg::Init {
+            session_id,
+            model_dir: req.model_dir.to_string_lossy().into_owned(),
+            system_prompt: req.system_prompt,
+            live_preview: req.live_preview,
+            max_record_secs: req.max_record_secs,
+            output_style: req.output_style,
+            prev_commit: req.prev_commit,
+        };
+        if let Err(e) = write_json_frame(&mut w.stdin, &init_msg) {
+            mark_session_done(shared, session_id, Some(format!("发送语音初始化失败：{e}")));
+            teardown_worker(worker);
+        }
+    }
+}
+
+fn supervisor_loop(
+    ctrl_rx: &Receiver<ControlCmd>,
+    pcm_rx: &Receiver<PcmCmd>,
+    shared: &Arc<Mutex<SharedState>>,
+) {
     let mut worker: Option<LiveWorker> = None;
     let mut active_sid: u64 = 0;
 
@@ -487,171 +573,129 @@ fn supervisor_loop(rx: &mpsc::Receiver<OutboundCmd>, shared: &Arc<Mutex<SharedSt
         if worker
             .as_ref()
             .is_some_and(|w| w.dead.load(Ordering::Acquire))
-            && let Some(dead) = worker.take()
         {
-            dead.shutdown();
+            teardown_worker(&mut worker);
         }
 
-        let cmd = match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(c) => c,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Guaranteed delivery for `Flush` if `try_send` raced with a full PCM queue!
-                let pending_flush = {
-                    let mut g = lock(shared);
-                    if g.pending_flush_sid != 0 && g.pending_flush_sid == active_sid {
-                        g.pending_flush_sid = 0;
-                        Some(active_sid)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(flush_sid) = pending_flush {
-                    if let Some(w) = worker.as_mut() {
-                        if write_json_frame(&mut w.stdin, &HostMsg::Flush).is_err() {
-                            if let Some(dead) = worker.take() {
-                                dead.shutdown();
-                            }
-                            let mut g = lock(shared);
-                            if g.session_id == flush_sid {
-                                g.snapshot.state = VoiceState::Done;
-                                g.snapshot.busy = false;
-                            }
-                        }
-                    } else {
-                        let mut g = lock(shared);
-                        if g.session_id == flush_sid {
-                            g.snapshot.state = VoiceState::Done;
-                            g.snapshot.busy = false;
-                        }
-                    }
-                    continue;
-                }
-                // Reap worker cleanly if it exited on its own after the 120s idle timeout.
-                if let Some(w) = worker.as_mut()
-                    && !w.is_alive()
-                    && let Some(dead) = worker.take()
-                {
-                    dead.shutdown();
-                }
-                continue;
+        let Some(event) = next_supervisor_event(ctrl_rx, pcm_rx) else {
+            // Reap worker cleanly if it exited on its own after the 120s idle timeout.
+            if worker.as_mut().is_some_and(|w| !w.is_alive()) {
+                teardown_worker(&mut worker);
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            continue;
         };
 
-        match cmd {
-            OutboundCmd::ShutdownWorker => {
-                if let Some(w) = worker.take() {
-                    w.shutdown();
-                }
+        match event {
+            SupervisorEvent::Disconnected => break,
+            SupervisorEvent::Ctrl(ControlCmd::ShutdownWorker) => {
+                teardown_worker(&mut worker);
                 active_sid = 0;
             }
-            OutboundCmd::Start { req, session_id } => {
+            SupervisorEvent::Ctrl(ControlCmd::Start { req, session_id }) => {
                 active_sid = session_id;
-                let alive = worker.as_mut().is_some_and(LiveWorker::is_alive);
-                if !alive {
-                    if let Some(old) = worker.take() {
-                        old.shutdown();
-                    }
-                    match LiveWorker::spawn(&req.executable_path, Arc::clone(shared)) {
-                        Ok(w) => worker = Some(w),
-                        Err(e) => {
-                            let mut g = lock(shared);
-                            if g.session_id == session_id {
-                                g.snapshot.error = Some(format!("无法启动语音子进程：{e}"));
-                                g.snapshot.state = VoiceState::Done;
-                                g.snapshot.busy = false;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                if let Some(w) = worker.as_mut() {
-                    let init_msg = HostMsg::Init {
-                        model_dir: req.model_dir.to_string_lossy().into_owned(),
-                        system_prompt: req.system_prompt,
-                        live_preview: req.live_preview,
-                        max_record_secs: req.max_record_secs,
-                        output_style: req.output_style,
-                        prev_commit: req.prev_commit,
-                    };
-                    if let Err(e) = write_json_frame(&mut w.stdin, &init_msg) {
-                        let mut g = lock(shared);
-                        if g.session_id == session_id {
-                            g.snapshot.error = Some(format!("发送语音初始化失败：{e}"));
-                            g.snapshot.state = VoiceState::Done;
-                            g.snapshot.busy = false;
-                        }
-                        if let Some(dead) = worker.take() {
-                            dead.shutdown();
-                        }
-                    }
-                }
+                handle_start_cmd(&mut worker, shared, req, session_id);
             }
-            OutboundCmd::Pcm {
+            SupervisorEvent::Pcm(PcmCmd {
                 session_id,
                 samples,
-            } => {
+            }) => {
                 if session_id != active_sid {
                     continue;
                 }
                 if let Some(w) = worker.as_mut()
                     && write_pcm_frame(&mut w.stdin, &samples).is_err()
                 {
-                    if let Some(dead) = worker.take() {
-                        dead.shutdown();
-                    }
+                    teardown_worker(&mut worker);
                     let mut g = lock(shared);
                     if g.session_id == session_id && g.snapshot.state == VoiceState::Recording {
                         g.snapshot.error = Some("语音音频通道中断，请重试".into());
                         g.snapshot.state = VoiceState::Done;
                         g.snapshot.busy = false;
+                        g.snapshot.level = 0.0;
                     }
                 }
             }
-            OutboundCmd::Flush { session_id } => {
+            SupervisorEvent::Ctrl(ControlCmd::Flush { session_id }) => {
                 if session_id != active_sid {
                     continue;
                 }
-                {
-                    let mut g = lock(shared);
-                    if g.pending_flush_sid == session_id {
-                        g.pending_flush_sid = 0;
+                // Drain any remaining queued PCM for this session before sending `Flush` so the
+                // tail audio spoken right before key-up is never cut off!
+                while let Ok(pcm) = pcm_rx.try_recv() {
+                    if pcm.session_id == session_id
+                        && let Some(w) = worker.as_mut()
+                        && write_pcm_frame(&mut w.stdin, &pcm.samples).is_err()
+                    {
+                        teardown_worker(&mut worker);
+                        break;
                     }
                 }
                 if let Some(w) = worker.as_mut() {
                     if write_json_frame(&mut w.stdin, &HostMsg::Flush).is_err() {
-                        if let Some(dead) = worker.take() {
-                            dead.shutdown();
-                        }
-                        let mut g = lock(shared);
-                        if g.session_id == session_id {
-                            g.snapshot.state = VoiceState::Done;
-                            g.snapshot.busy = false;
-                        }
+                        teardown_worker(&mut worker);
+                        mark_session_done(shared, session_id, None);
                     }
                 } else {
-                    let mut g = lock(shared);
-                    if g.session_id == session_id {
-                        g.snapshot.state = VoiceState::Done;
-                        g.snapshot.busy = false;
-                    }
+                    mark_session_done(shared, session_id, None);
                 }
             }
-            OutboundCmd::Cancel { session_id } => {
+            SupervisorEvent::Ctrl(ControlCmd::Cancel { session_id }) => {
                 if session_id != active_sid {
                     continue;
                 }
                 if let Some(w) = worker.as_mut()
                     && write_json_frame(&mut w.stdin, &HostMsg::Cancel).is_err()
-                    && let Some(dead) = worker.take()
                 {
-                    dead.shutdown();
+                    teardown_worker(&mut worker);
                 }
             }
         }
     }
 
-    if let Some(w) = worker.take() {
-        w.shutdown();
+    teardown_worker(&mut worker);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_worker_final_cannot_corrupt_newer_session() {
+        let shared = Mutex::new(SharedState {
+            session_id: 2,
+            snapshot: VoiceSnapshot {
+                state: VoiceState::Recording,
+                busy: true,
+                ..VoiceSnapshot::default()
+            },
+            samples_accepted: 0,
+            sample_limit: SAMPLE_RATE * 60,
+        });
+
+        apply_worker_msg(
+            WorkerMsg::Final {
+                session_id: 1,
+                text: "old session text".into(),
+                replace_prev: false,
+                noop: false,
+                debug: None,
+            },
+            &shared,
+        );
+
+        let snap = lock(&shared).snapshot.clone();
+        assert_eq!(snap.state, VoiceState::Recording);
+        assert_eq!(snap.text, "");
+
+        apply_worker_msg(
+            WorkerMsg::Ready {
+                session_id: 2,
+                native_written: true,
+            },
+            &shared,
+        );
+        let snap2 = lock(&shared).snapshot.clone();
+        assert!(!snap2.busy);
+        assert!(snap2.native_written);
     }
 }
