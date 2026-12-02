@@ -49,7 +49,7 @@ else \
 fi
 endef
 
-.PHONY: build test lint fmt gate build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
+.PHONY: build test lint fmt gate gate-fast release-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
 
 build:
 	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --workspace --all-targets
@@ -66,6 +66,22 @@ fmt:
 
 gate:
 	@python3 tools/local_regression_gate.py --with-rust-tests --max-wavs 8
+
+gate-fast:
+	@python3 tools/release_gate.py --mode fast
+
+release-gate:
+	@python3 tools/release_gate.py --mode full
+
+freeze-golden-voice:
+	@python3 tools/freeze_golden_voice.py
+
+verify-manifest:
+	@python3 tools/verify_release_manifest.py
+
+swift-test:
+	@MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_OSX_DEPLOYMENT_TARGET=14.0 MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --release -p chime-ffi
+	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift test -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w
 
 build-models:
 	@if [ ! -f "$(BASE_NEURAL_DIR)/model.safetensors" ] || [ ! -f "$(NGRAMS_TSV)" ] || [ ! -f "$(MULTI_LEX_TSV)" ]; then \

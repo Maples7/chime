@@ -28,6 +28,7 @@ import os
 import re
 import struct
 import subprocess
+import time
 import sys
 import wave
 from pathlib import Path
@@ -171,6 +172,22 @@ def find_voice_model_dir(explicit: Optional[str]) -> Path:
     )
 
 
+def find_all_voice_model_dirs(explicit: Optional[str], all_packs: bool) -> List[Path]:
+    if explicit:
+        return [find_voice_model_dir(explicit)]
+    if not all_packs:
+        return [find_voice_model_dir(None)]
+    base = Path.home() / "Library/Application Support/Chime/voice-models"
+    found: List[Path] = []
+    if base.is_dir():
+        for child in sorted(base.iterdir()):
+            if (child / "model.safetensors").is_file() and (child / "voice_config.json").is_file():
+                found.append(child)
+    if not found:
+        return [find_voice_model_dir(None)]
+    return found
+
+
 class WorkerClient:
     def __init__(self, chime_bin: Path) -> None:
         self.proc = subprocess.Popen(
@@ -188,6 +205,7 @@ class WorkerClient:
         system_prompt: str = "",
         prev_commit: str = "",
         output_style: str = "written_polish",
+        live_preview: bool = False,
     ) -> Dict[str, Any]:
         self._sid += 1
         sid = self._sid
@@ -199,7 +217,7 @@ class WorkerClient:
                 "session_id": sid,
                 "model_dir": str(model_dir),
                 "system_prompt": system_prompt,
-                "live_preview": False,
+                "live_preview": bool(live_preview),
                 "max_record_secs": 45,
                 "output_style": output_style,
                 "prev_commit": prev_commit,
@@ -219,6 +237,9 @@ class WorkerClient:
         chunk = 8000  # 0.5 s chunks
         for i in range(0, len(samples), chunk):
             write_pcm_frame(self.proc.stdin, samples[i : i + chunk])
+            if live_preview:
+                # Pace streaming chunks gently so PreviewVerifyDrafter + 22s rolling window execute.
+                time.sleep(0.05)
         write_json_frame(self.proc.stdin, {"type": "flush"})
 
         segments: List[str] = []
@@ -254,11 +275,18 @@ def main() -> int:
     ap.add_argument("--chime-bin", help="Path to Chime executable")
     ap.add_argument("--model-dir", help="Path to installed voice model pack")
     ap.add_argument(
+        "--golden-dir",
+        default=str(Path.home() / "Library/Application Support/Chime/voice-golden"),
+        help="Private local frozen golden WAV suite directory (preferred over --wav-dir when present)",
+    )
+    ap.add_argument("--require-golden", action="store_true", help="Fail if frozen golden manifest is missing")
+    ap.add_argument("--all-packs", action="store_true", help="Run voice gate against every installed pack (0.6B + Pro 1.7B)")
+    ap.add_argument(
         "--wav-dir",
         default=str(Path.home() / "Library/Application Support/Chime/voice-debug"),
-        help="Directory of real voice-debug WAV recordings",
+        help="Fallback directory of recent voice-debug WAV recordings",
     )
-    ap.add_argument("--max-wavs", type=int, default=8, help="Max recent real WAVs to replay")
+    ap.add_argument("--max-wavs", type=int, default=8, help="Max recent real WAVs when falling back to --wav-dir")
     ap.add_argument("--with-rust-tests", action="store_true", help="Run cargo test --workspace --lib first")
     ap.add_argument("--with-keyboard", action="store_true", help="Also run make bench-test keyboard holdout")
     ap.add_argument("--save-baseline", help="Save replay results to a JSON baseline file")
@@ -276,122 +304,190 @@ def main() -> int:
             return 1
 
     chime_bin = find_chime_binary(args.chime_bin)
-    model_dir = find_voice_model_dir(args.model_dir)
-    print(f"[Gate 2/3] Voice Worker 6-Gate Replay", flush=True)
-    print(f"  binary : {chime_bin}", flush=True)
-    print(f"  pack   : {model_dir}", flush=True)
+    model_dirs = find_all_voice_model_dirs(args.model_dir, args.all_packs)
+    golden_dir = Path(args.golden_dir)
+    golden_manifest = golden_dir / "manifest.json"
+    use_golden = golden_manifest.is_file()
+    if args.require_golden and not use_golden:
+        print(f"ERROR: --require-golden set but {golden_manifest} does not exist. Run tools/freeze_golden_voice.py first.", file=sys.stderr)
+        return 1
 
-    worker = WorkerClient(chime_bin)
+    golden_cases: List[Dict[str, Any]] = []
+    if use_golden:
+        golden_cases = json.loads(golden_manifest.read_text(encoding="utf-8")).get("cases", [])
+
     results: Dict[str, Any] = {
         "binary": str(chime_bin),
-        "model_dir": str(model_dir),
+        "packs": [str(m) for m in model_dirs],
         "anti_echo": [],
         "real_wavs": [],
     }
-    try:
-        # 2A. Pure digital silence + realistic 1/f pink room silence with distractor bias terms
-        for label, pcm in [
-            ("digital_silence_2s", [0.0] * 32000),
-            ("pink_room_silence_2s", synth_pink_silence(2.0, peak=0.004)),
-        ]:
-            reply = worker.run_utterance(model_dir, pcm, system_prompt=DISTRACTOR_PROMPT)
-            txt = (reply.get("text") or "").strip()
-            dbg = reply.get("debug") or {}
-            ok = (txt == "") and not is_bias_echo(dbg.get("pass1_draft", ""))
-            status = "PASS" if ok else "FAIL"
-            print(
-                f"  [{status}] {label:22s} | final={txt!r} | pass1={dbg.get('pass1_draft', '')!r}",
-                flush=True,
-            )
-            results["anti_echo"].append({"name": label, "ok": ok, "final": txt, "pass1": dbg.get("pass1_draft", "")})
-            if not ok:
-                failures.append(f"anti-echo failed on {label}: final={txt!r}")
 
-        # 2B. Real flight-recorder WAV replay (pick up to max_wavs recent >= 40 KB recordings)
-        wav_dir = Path(args.wav_dir)
-        wavs = sorted(
-            [p for p in wav_dir.glob("*.wav") if p.stat().st_size >= 40_000],
-            key=lambda p: p.stat().st_mtime,
-        )[-args.max_wavs :] if wav_dir.is_dir() else []
+    for model_dir in model_dirs:
+        pack_name = model_dir.name
+        is_pro_pack = "1.7b" in pack_name.lower() or "pro" in pack_name.lower()
+        print(f"[Gate 2/3] Voice Worker 6-Gate Replay ({pack_name})", flush=True)
+        print(f"  binary : {chime_bin}", flush=True)
+        print(f"  pack   : {model_dir}", flush=True)
+        print(f"  suite  : {'frozen golden (' + str(len(golden_cases)) + ' cases)' if use_golden else 'recent voice-debug'}", flush=True)
 
-        if not wavs:
-            print(f"  [WARN] No real WAVs >= 40 KB found in {wav_dir}; skipping real-WAV replay.", flush=True)
-        else:
-            p2_latencies: List[int] = []
-            for idx, wp in enumerate(wavs):
-                pcm, dur_ms = load_wav_16k_f32(wp)
-                # Alternate distractor bias prompt on odd WAVs to verify defense-in-depth anti-echo!
-                sys_prompt = DISTRACTOR_PROMPT if (idx % 2 == 1) else ""
-                reply = worker.run_utterance(model_dir, pcm, system_prompt=sys_prompt)
-                seg_text = "".join(reply.get("segments", []))
-                final_text = (seg_text + (reply.get("text") or "")).strip()
+        worker = WorkerClient(chime_bin)
+        try:
+            # 2A. Pure digital silence + realistic 1/f pink room silence with distractor bias terms
+            for label, pcm in [
+                ("digital_silence_2s", [0.0] * 32000),
+                ("pink_room_silence_2s", synth_pink_silence(2.0, peak=0.004)),
+            ]:
+                reply = worker.run_utterance(model_dir, pcm, system_prompt=DISTRACTOR_PROMPT)
+                txt = (reply.get("text") or "").strip()
                 dbg = reply.get("debug") or {}
-                p1_draft = (dbg.get("pass1_draft") or "").strip()
-                p1_ms = int(dbg.get("pass1_ms", 0))
-                p2_ms = int(dbg.get("pass2_ms", 0))
-                if p2_ms > 0:
-                    p2_latencies.append(p2_ms)
-
-                echo_bad = bool(sys_prompt) and (is_bias_echo(p1_draft) or is_bias_echo(final_text))
-                cancel_like = any(c in p1_draft for c in CANCEL_CUES)
-                swallow_bad = (len(p1_draft) >= 6) and (not cancel_like) and (not final_text) and not reply.get("noop")
-                # Guard against BidirEditTagger punctuation skew (`继，续，吧。` / terminal `。` dropped or -> `，`)
-                p1_end = p1_draft[-1:] if p1_draft else ""
-                fin_end = final_text[-1:] if final_text else ""
-                terminal_downgrade = (p1_end in "。？！") and (not cancel_like) and (fin_end not in "。？！.?!")
-                p1_commas = p1_draft.count("，") + p1_draft.count(",")
-                fin_commas = final_text.count("，") + final_text.count(",")
-                short_comma_spam = (len(p1_draft) <= 6) and (p1_commas == 0) and (fin_commas > 0)
-                # Universal invariant: zero consecutive sentence/clause punctuation (`？，`, `。，`, `，，`, `，。`, `？。`)
-                punct_set = set("，。？！、；：,?!;:")
-                consecutive_punct = any(
-                    a in punct_set and b in punct_set
-                    for a, b in zip(final_text, final_text[1:])
-                )
-                ok = (
-                    (not echo_bad)
-                    and (not swallow_bad)
-                    and (not terminal_downgrade)
-                    and (not short_comma_spam)
-                    and (not consecutive_punct)
-                )
-                tag = "PASS" if ok else "FAIL"
-                prompt_tag = "+distractor" if sys_prompt else "clean      "
+                ok = (txt == "") and not is_bias_echo(dbg.get("pass1_draft", ""))
+                status = "PASS" if ok else "FAIL"
                 print(
-                    f"  [{tag}] {wp.name} ({dur_ms:4d}ms, {prompt_tag}) "
-                    f"P1={p1_ms:3d}ms P2={p2_ms:2d}ms | {p1_draft!r} -> {final_text!r}",
+                    f"  [{status}] {label:26s} | final={txt!r} | pass1={dbg.get('pass1_draft', '')!r}",
                     flush=True,
                 )
-                results["real_wavs"].append(
-                    {
-                        "wav": wp.name,
-                        "dur_ms": dur_ms,
-                        "distractor": bool(sys_prompt),
-                        "pass1_ms": p1_ms,
-                        "pass2_ms": p2_ms,
-                        "model_version": dbg.get("model_version", ""),
-                        "pass1_draft": p1_draft,
-                        "final_text": final_text,
-                        "ok": ok,
-                    }
-                )
-                if echo_bad:
-                    failures.append(f"bias echo on {wp.name}: p1={p1_draft!r} final={final_text!r}")
-                if swallow_bad:
-                    failures.append(f"destructive swallow on {wp.name}: p1={p1_draft!r}")
-                if terminal_downgrade:
-                    failures.append(f"terminal punct downgraded on {wp.name}: {p1_draft!r} -> {final_text!r}")
-                if short_comma_spam:
-                    failures.append(f"short utterance comma spam on {wp.name}: {p1_draft!r} -> {final_text!r}")
-                if consecutive_punct:
-                    failures.append(f"consecutive punctuation on {wp.name}: {p1_draft!r} -> {final_text!r}")
+                results["anti_echo"].append({"pack": pack_name, "name": label, "ok": ok, "final": txt, "pass1": dbg.get("pass1_draft", "")})
+                if not ok:
+                    failures.append(f"[{pack_name}] anti-echo failed on {label}: final={txt!r}")
 
-            if p2_latencies:
-                p2_sorted = sorted(p2_latencies)
-                p50 = p2_sorted[len(p2_sorted) // 2]
-                print(f"  [INFO] Real-WAV Pass 2 latency p50={p50} ms (samples={p2_sorted})", flush=True)
-    finally:
-        worker.close()
+            # 2B. Replay either Frozen Golden Suite (preferred) or recent voice-debug WAVs
+            replay_specs: List[Dict[str, Any]] = []
+            if use_golden:
+                for gc in golden_cases:
+                    wp = golden_dir / gc["wav"]
+                    if wp.is_file():
+                        replay_specs.append({**gc, "path": wp})
+            else:
+                wav_dir = Path(args.wav_dir)
+                wavs = sorted(
+                    [p for p in wav_dir.glob("*.wav") if p.stat().st_size >= 40_000],
+                    key=lambda p: p.stat().st_mtime,
+                )[-args.max_wavs :] if wav_dir.is_dir() else []
+                for idx, wp in enumerate(wavs):
+                    replay_specs.append(
+                        {
+                            "id": wp.name,
+                            "wav": wp.name,
+                            "path": wp,
+                            "live_preview": False,
+                            "distractor": (idx % 2 == 1),
+                            "expected_substrings": [],
+                            "forbidden_substrings": [],
+                            "max_p1_ms": 0,
+                        }
+                    )
+
+            if not replay_specs:
+                print(f"  [WARN] No real WAVs found; skipping real-WAV replay.", flush=True)
+            else:
+                p2_latencies: List[int] = []
+                for spec in replay_specs:
+                    wp: Path = spec["path"]
+                    cid: str = spec["id"]
+                    live_prev = bool(spec.get("live_preview", False))
+                    sys_prompt = DISTRACTOR_PROMPT if spec.get("distractor") else ""
+                    pcm, dur_ms = load_wav_16k_f32(wp)
+                    reply = worker.run_utterance(
+                        model_dir,
+                        pcm,
+                        system_prompt=sys_prompt,
+                        live_preview=live_prev,
+                    )
+                    seg_text = "".join(reply.get("segments", []))
+                    final_text = (seg_text + (reply.get("text") or "")).strip()
+                    dbg = reply.get("debug") or {}
+                    p1_draft = (dbg.get("pass1_draft") or "").strip()
+                    p1_ms = int(dbg.get("pass1_ms", 0))
+                    p2_ms = int(dbg.get("pass2_ms", 0))
+                    if p2_ms > 0:
+                        p2_latencies.append(p2_ms)
+
+                    echo_bad = bool(sys_prompt) and (is_bias_echo(p1_draft) or is_bias_echo(final_text))
+                    cancel_like = any(c in p1_draft for c in CANCEL_CUES)
+                    swallow_bad = (len(p1_draft) >= 6) and (not cancel_like) and (not final_text) and not reply.get("noop")
+                    p1_end = p1_draft[-1:] if p1_draft else ""
+                    fin_end = final_text[-1:] if final_text else ""
+                    terminal_downgrade = (p1_end in "。？！") and (not cancel_like) and (fin_end not in "。？！.?!")
+                    p1_commas = p1_draft.count("，") + p1_draft.count(",")
+                    fin_commas = final_text.count("，") + final_text.count(",")
+                    short_comma_spam = (len(p1_draft) <= 6) and (p1_commas == 0) and (fin_commas > 0)
+                    punct_set = set("，。？！、；：,?!;:")
+                    consecutive_punct = any(
+                        a in punct_set and b in punct_set
+                        for a, b in zip(final_text, final_text[1:])
+                    )
+                    missing_expected = [
+                        sub for sub in spec.get("expected_substrings", [])
+                        if sub.lower() not in final_text.lower()
+                    ]
+                    hit_forbidden = [
+                        sub for sub in spec.get("forbidden_substrings", [])
+                        if sub in final_text
+                    ]
+                    raw_max_p1 = int(spec.get("max_p1_ms", 0) or 0)
+                    # Pro 1.7B has ~2.2x parameter count vs 0.6B; scale latency budget cleanly.
+                    eff_max_p1 = int(raw_max_p1 * 2.2) if (raw_max_p1 > 0 and is_pro_pack) else raw_max_p1
+                    p1_slow = eff_max_p1 > 0 and p1_ms > eff_max_p1
+
+                    ok = (
+                        (not echo_bad)
+                        and (not swallow_bad)
+                        and (not terminal_downgrade)
+                        and (not short_comma_spam)
+                        and (not consecutive_punct)
+                        and (not missing_expected)
+                        and (not hit_forbidden)
+                        and (not p1_slow)
+                    )
+                    tag = "PASS" if ok else "FAIL"
+                    mode_tag = "stream" if live_prev else "batch "
+                    prompt_tag = "+dist" if sys_prompt else "clean"
+                    print(
+                        f"  [{tag}] {cid:26s} ({dur_ms:5d}ms {mode_tag} {prompt_tag}) "
+                        f"P1={p1_ms:3d}ms P2={p2_ms:2d}ms | {final_text!r}",
+                        flush=True,
+                    )
+                    results["real_wavs"].append(
+                        {
+                            "pack": pack_name,
+                            "wav": cid,
+                            "dur_ms": dur_ms,
+                            "live_preview": live_prev,
+                            "distractor": bool(sys_prompt),
+                            "pass1_ms": p1_ms,
+                            "pass2_ms": p2_ms,
+                            "model_version": dbg.get("model_version", ""),
+                            "pass1_draft": p1_draft,
+                            "final_text": final_text,
+                            "ok": ok,
+                        }
+                    )
+                    if echo_bad:
+                        failures.append(f"[{pack_name}] bias echo on {cid}: final={final_text!r}")
+                    if swallow_bad:
+                        failures.append(f"[{pack_name}] destructive swallow on {cid}: p1={p1_draft!r}")
+                    if terminal_downgrade:
+                        failures.append(f"[{pack_name}] terminal punct downgraded on {cid}: {p1_draft!r} -> {final_text!r}")
+                    if short_comma_spam:
+                        failures.append(f"[{pack_name}] short comma spam on {cid}: {p1_draft!r} -> {final_text!r}")
+                    if consecutive_punct:
+                        failures.append(f"[{pack_name}] consecutive punctuation on {cid}: {final_text!r}")
+                    if missing_expected:
+                        failures.append(f"[{pack_name}] missing expected {missing_expected} on {cid}: {final_text!r}")
+                    if hit_forbidden:
+                        failures.append(f"[{pack_name}] hit forbidden {hit_forbidden} on {cid}: {final_text!r}")
+                    if p1_slow:
+                        failures.append(f"[{pack_name}] Pass-1 latency regression on {cid}: {p1_ms}ms > {eff_max_p1}ms")
+
+                if p2_latencies:
+                    p2_sorted = sorted(p2_latencies)
+                    p50 = p2_sorted[len(p2_sorted) // 2]
+                    print(f"  [INFO] [{pack_name}] Pass 2 latency p50={p50} ms (samples={p2_sorted})", flush=True)
+                    if p50 > 25:
+                        failures.append(f"[{pack_name}] Pass-2 p50 latency regression: {p50}ms > 25ms")
+        finally:
+            worker.close()
 
     if args.save_baseline:
         Path(args.save_baseline).write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
