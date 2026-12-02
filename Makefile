@@ -49,7 +49,7 @@ else \
 fi
 endef
 
-.PHONY: build test lint fmt build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos paper paper-arxiv clean
+.PHONY: build test lint fmt gate build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos paper paper-arxiv homebrew-cask clean
 
 build:
 	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --workspace --all-targets
@@ -63,6 +63,9 @@ lint:
 
 fmt:
 	@cargo +nightly fmt --all
+
+gate:
+	@python3 tools/local_regression_gate.py --with-rust-tests --max-wavs 8
 
 build-models:
 	@if [ ! -f "$(BASE_NEURAL_DIR)/model.safetensors" ] || [ ! -f "$(NGRAMS_TSV)" ] || [ ! -f "$(MULTI_LEX_TSV)" ]; then \
@@ -376,6 +379,10 @@ paper-arxiv: paper
 	@rm -f paper/_export_fig1.typ paper/_export_fig2.typ paper/_export_fig3.typ paper/_export_fig4.typ paper/_export_fig5.typ
 	@cd paper/arxiv && COPYFILE_DISABLE=1 tar -czf chime-arxiv-source.tar.gz 00README.json main.tex main.bbl fig1_architecture.pdf fig2_scaling.pdf fig3_qat_heads.pdf fig4_evolution.pdf fig5_voice_deliver.pdf
 	@echo "Packaged paper/arxiv/chime-arxiv-source.tar.gz"
+
+homebrew-cask:
+	@python3 tools/generate_homebrew_cask.py
+	@echo "Generated packaging/homebrew/Casks/chime.rb"
 
 clean:
 	@cargo clean

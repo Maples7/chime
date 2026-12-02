@@ -1935,9 +1935,11 @@ fn finish_utterance_inner<W: io::Write>(
     // - Utterances < 8.0 s have zero cached full windows, so leading + trailing dead air and
     //   internal > 900 ms pauses are trimmed cleanly while retaining `prev_out_ids` for lossless
     //   speculative verification.
+    let mut vad_stats: Option<crate::vad::VadTrimStats> = None;
     let mut final_pcm = if let Some(vad) = neural_vad {
         let preserve_leading = utt.active_pcm.len() >= SAMPLE_RATE * 8;
         let (trimmed, stats) = vad.trim_and_compress_pcm(&utt.active_pcm, preserve_leading);
+        vad_stats = Some(stats);
         if stats.applied && has_speech_energy(&trimmed) {
             if !preserve_leading && (stats.saved_leading_ms > 0 || stats.saved_internal_ms > 0) {
                 utt.stream_cache.reset_audio_keep_draft();
@@ -1977,6 +1979,7 @@ fn finish_utterance_inner<W: io::Write>(
             edit_tagger,
             utt,
             &final_pcm,
+            vad_stats,
             allow_replace,
             audio_ms,
             wav_path,
@@ -2001,6 +2004,7 @@ fn finish_two_pass_deliver<W: io::Write>(
     edit_tagger: Option<&BidirEditTagger>,
     utt: &mut ActiveUtterance,
     final_pcm: &[f32],
+    vad_stats: Option<crate::vad::VadTrimStats>,
     allow_replace: bool,
     audio_ms: u64,
     wav_path: Option<String>,
@@ -2040,6 +2044,16 @@ fn finish_two_pass_deliver<W: io::Write>(
                 "post_guard": p2.post_guard_text,
                 "post_scaffold": p2.text,
                 "scaffold_changed": scaffold_changed,
+                "vad": vad_stats.map(|s| serde_json::json!({
+                    "orig_ms": s.orig_ms,
+                    "trimmed_ms": s.trimmed_ms,
+                    "saved_leading_ms": s.saved_leading_ms,
+                    "saved_trailing_ms": s.saved_trailing_ms,
+                    "saved_internal_ms": s.saved_internal_ms,
+                    "tail_eou": s.tail_eou_prob,
+                    "infer_us": s.vad_infer_us,
+                    "applied": s.applied,
+                })),
             })
             .to_string();
             write_json_frame(

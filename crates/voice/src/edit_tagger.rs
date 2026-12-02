@@ -29,7 +29,101 @@ use serde::Deserialize;
 use crate::{VoiceError, phonetic_rag::PhoneticMemoryIndex};
 
 const PUNCT_CHARS: [&str; 7] = ["", "，", "。", "？", "！", "、", "；"];
+/// Default `train_v29_bidir_edit_tagger.py` `punct_head` training class weights that were NOT
+/// baked into the `v0.25.0` safetensors bias (`bayes_action_prior_weights` was baked, while
+/// `punct_head` kept its `5.14x` comma-over-NONE odds skew). Subtracting `ln(w)` restores exact
+/// Bayes posteriors at zero extra download cost.
+const LEGACY_V25_PUNCT_PRIOR_WEIGHTS: [f32; 7] = [0.35, 1.8, 2.0, 2.5, 2.5, 2.2, 2.2];
+/// Minimum logit margin `logit(DEL) - logit(KEEP)` required to delete a known spoken hesitation
+/// filler (`呃`/`嗯`/`啊`/`额`/`um`/`uh`).
+const FILLER_DEL_MIN_MARGIN: f32 = 0.60;
+/// Minimum logit margin `logit(DEL) - logit(KEEP)` required to delete an ordinary non-filler
+/// content atom (`P(DEL) >= 90%`). Because non-autoregressive tagging scores each character
+/// independently, moderate-confidence `DEL` near a filler (`"希望呃，就是"` -> `"希"`, `"看一下呃"`
+/// -> `"看一"`) rips two-character words in half unless content deletions require high confidence.
+const CONTENT_DEL_MIN_MARGIN: f32 = 2.20;
 const ACT_KEEP: i32 = 0;
+
+fn is_spoken_hesitation_atom(atom: &str) -> bool {
+    matches!(
+        atom.to_ascii_lowercase().as_str(),
+        "呃" | "嗯" | "啊" | "额" | "唉" | "唔" | "哦" | "um" | "uh" | "er" | "erm"
+    )
+}
+
+fn has_explicit_self_correction_cue(draft: &str) -> bool {
+    const CUES: [&str; 10] = [
+        "不对",
+        "说错",
+        "重说",
+        "不是",
+        "等等",
+        "改成",
+        "换成",
+        "算了",
+        "scratch that",
+        "actually no",
+    ];
+    let low = draft.to_ascii_lowercase();
+    CUES.iter().any(|cue| low.contains(cue))
+}
+
+/// Prevents non-autoregressive `DEL` runs from silently wiping multi-atom non-filler content spans
+/// (e.g. `"UI的话，我"` before `"呃，就是"`) when the utterance contains neither an explicit
+/// self-correction cue (`不对`/`说错`/`重说`) nor an immediate stutter repetition of the next span.
+fn guard_non_filler_content_deletions(draft: &str, atoms: &[String], acts: &mut [i32]) {
+    if has_explicit_self_correction_cue(draft) {
+        return;
+    }
+    let n = atoms.len().min(acts.len());
+    let mut i = 0;
+    while i < n {
+        if acts[i] != ACT_DEL {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && acts[i] == ACT_DEL {
+            i += 1;
+        }
+        let end = i;
+        let non_filler_indices: Vec<usize> = (start..end)
+            .filter(|&k| {
+                let a = atoms[k].as_str();
+                let is_p = a.chars().count() == 1 && a.chars().next().is_some_and(is_punct_char);
+                !is_p && !is_spoken_hesitation_atom(a)
+            })
+            .collect();
+        if non_filler_indices.len() < 2 {
+            continue;
+        }
+        // Allow genuine stutter deletions where the deleted non-filler span repeats immediately
+        // after `end` (e.g. `这个 这个` or `然后 然后`).
+        let del_seq: Vec<&str> = non_filler_indices
+            .iter()
+            .map(|&k| atoms[k].as_str())
+            .collect();
+        let next_seq: Vec<&str> = (end..n)
+            .filter(|&k| acts[k] != ACT_DEL)
+            .map(|k| atoms[k].as_str())
+            .filter(|a| {
+                let is_p = a.chars().count() == 1 && a.chars().next().is_some_and(is_punct_char);
+                !is_p && !is_spoken_hesitation_atom(a)
+            })
+            .take(del_seq.len())
+            .collect();
+        if del_seq == next_seq {
+            continue;
+        }
+        // Restore every non-filler content atom (and any internal punctuation inside the span),
+        // while still keeping hesitation fillers inside the run deleted.
+        for k in start..end {
+            if !is_spoken_hesitation_atom(&atoms[k]) {
+                acts[k] = ACT_KEEP;
+            }
+        }
+    }
+}
 const ACT_DEL: i32 = 1;
 const ACT_SUB_B: i32 = 2;
 const ACT_SUB_I: i32 = 3;
@@ -75,6 +169,12 @@ struct EditTaggerConfig {
     rope_theta: f32,
     #[serde(default)]
     quantization: Option<EditTaggerQuantConfig>,
+    /// Present when `action_head.2.bias` already had `-ln(w)` baked during export (`v0.25.0+`).
+    #[serde(default)]
+    bayes_action_prior_weights: Option<Vec<f32>>,
+    /// Present when `punct_head.2.bias` already had `-ln(w)` baked during export (`v2+`).
+    #[serde(default)]
+    bayes_punct_prior_weights: Option<Vec<f32>>,
 }
 
 const fn default_rms_eps() -> f32 {
@@ -200,6 +300,7 @@ impl BidirEditTagger {
     /// # Errors
     ///
     /// Returns [`VoiceError`] if any weight, config, or tokenizer file is missing or malformed.
+    #[allow(clippy::too_many_lines)]
     pub fn load_from_dir(dir: &Path) -> Result<Self, VoiceError> {
         configure_metallib(dir);
         let cfg_bytes = fs::read(dir.join("config.json"))?;
@@ -267,7 +368,22 @@ impl BidirEditTagger {
         }
 
         let action_head = MlpHead::load(&mut raw, "action_head")?;
-        let punct_head = MlpHead::load(&mut raw, "punct_head")?;
+        let mut punct_head = MlpHead::load(&mut raw, "punct_head")?;
+        // Legacy `v0.25.0` exports baked `-ln(w)` into `action_head.2.bias` (indicated by
+        // `bayes_action_prior_weights`) but omitted `-ln(w)` on `punct_head.2.bias`, inflating
+        // comma odds `5.14x` over `NONE` and injecting stray commas into short utterances
+        // (`"继续吧。"` -> `"继，续，吧。"`). Apply exact Bayes prior correction at load time
+        // whenever `bayes_punct_prior_weights` is not already baked.
+        if cfg.bayes_action_prior_weights.is_some() && cfg.bayes_punct_prior_weights.is_none() {
+            let neg_log_w: Vec<f32> = LEGACY_V25_PUNCT_PRIOR_WEIGHTS
+                .iter()
+                .map(|w| -w.ln())
+                .collect();
+            let adj = Array::from_slice(&neg_log_w, &[7]);
+            punct_head.b2 = punct_head.b2.add(&adj).map_err(|e| {
+                VoiceError::Mlx(format!("punct_head Bayes prior shift failed: {e}"))
+            })?;
+        }
         let ent_q = DenseLinearF32::load(&mut raw, "ent_q")?;
         let ent_k = DenseLinearF32::load(&mut raw, "ent_k")?;
         let utt_head = MlpHead::load(&mut raw, "utt_head")?;
@@ -314,7 +430,11 @@ impl BidirEditTagger {
     /// # Errors
     ///
     /// Returns [`VoiceError::Mlx`] if Metal execution fails.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
+    )]
     pub fn edit_draft(
         &self,
         draft: &str,
@@ -387,10 +507,11 @@ impl BidirEditTagger {
         };
 
         if let Some(ref pp) = ptr_pred {
-            eval([&act_pred, &pnc_pred, &utt_pred, pp])
+            eval([&act_lg, &act_pred, &pnc_pred, &utt_pred, pp])
                 .map_err(|e| VoiceError::Mlx(e.to_string()))?;
         } else {
-            eval([&act_pred, &pnc_pred, &utt_pred]).map_err(|e| VoiceError::Mlx(e.to_string()))?;
+            eval([&act_lg, &act_pred, &pnc_pred, &utt_pred])
+                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
         }
 
         let utt_cls = utt_pred.as_slice::<u32>()[0].cast_signed();
@@ -401,11 +522,35 @@ impl BidirEditTagger {
             return Ok(EditTagDecision::RewritePrev);
         }
 
-        let acts: Vec<i32> = act_pred
+        let act_logits = act_lg.as_slice::<f32>();
+        let mut acts: Vec<i32> = act_pred
             .as_slice::<u32>()
             .iter()
-            .map(|&v| v.cast_signed())
+            .enumerate()
+            .map(|(i, &v)| {
+                let act = v.cast_signed();
+                if act == ACT_DEL {
+                    let atom_str = atoms.get(i).map_or("", String::as_str);
+                    let is_punct = atom_str.chars().count() == 1
+                        && atom_str.chars().next().is_some_and(is_punct_char);
+                    if !is_punct
+                        && let (Some(&k_lg), Some(&d_lg)) =
+                            (act_logits.get(i * 4), act_logits.get(i * 4 + 1))
+                    {
+                        let min_margin = if is_spoken_hesitation_atom(atom_str) {
+                            FILLER_DEL_MIN_MARGIN
+                        } else {
+                            CONTENT_DEL_MIN_MARGIN
+                        };
+                        if d_lg - k_lg < min_margin {
+                            return ACT_KEEP;
+                        }
+                    }
+                }
+                act
+            })
             .collect();
+        guard_non_filler_content_deletions(draft, &atoms, &mut acts);
         let pncs: Vec<i32> = pnc_pred
             .as_slice::<u32>()
             .iter()
@@ -419,7 +564,11 @@ impl BidirEditTagger {
                 .collect(),
             None => vec![0; acts.len()],
         };
-        let reconstructed = reconstruct_from_tags(&atoms, &acts, &pncs, &ptrs, capped_ents);
+        let reconstructed = apply_structural_post_invariants(
+            draft,
+            &atoms,
+            reconstruct_from_tags(&atoms, &acts, &pncs, &ptrs, capped_ents),
+        );
         Ok(EditTagDecision::Append(reconstructed))
     }
 
@@ -756,6 +905,68 @@ pub fn reconstruct_from_tags(
     out.concat()
 }
 
+/// Applies structural punctuation & tail-integrity invariants after tag reconstruction:
+/// 1. Preserves terminal sentence punctuation (`。`/`？`/`！`) when the Pass-1 acoustic draft
+///    already ended with one and the tagger downgraded it to a dangling trailing comma
+///    (`，`/`、`/`；`).
+/// 2. Guards ultra-short utterances (`<= 4` content atoms with no internal punctuation in the
+///    original draft) from stray mid-word comma injection.
+fn apply_structural_post_invariants(
+    draft: &str,
+    atoms: &[String],
+    reconstructed: String,
+) -> String {
+    let mut text = reconstructed;
+    let draft_trim = draft.trim();
+    let draft_terminal = draft_trim
+        .chars()
+        .last()
+        .filter(|&c| matches!(c, '。' | '？' | '！' | '.' | '?' | '!'));
+
+    // Guard 1: preserve terminal sentence punctuation (`。`/`？`/`！`) when the Pass-1 acoustic
+    // draft already ended with one — never downgrade it to a dangling comma or silently drop it.
+    if let Some(term) = draft_terminal
+        && !text.is_empty()
+    {
+        match text.chars().last() {
+            Some('，' | ',' | '、' | '；' | ';') => {
+                text.pop();
+                text.push(term);
+            }
+            Some(c) if !matches!(c, '。' | '？' | '！' | '.' | '?' | '!') => {
+                text.push(term);
+            }
+            _ => {}
+        }
+    }
+
+    // Guard 2: ultra-short utterance (`<= 4` non-punct atoms, no internal punct in draft) must not
+    // have internal commas injected between adjacent characters (e.g. `"继续吧。"` ->
+    // `"继，续，吧。"`).
+    let content_atoms = atoms
+        .iter()
+        .filter(|a| !(a.chars().count() == 1 && a.chars().next().is_some_and(is_punct_char)))
+        .count();
+    let draft_body = draft_terminal.map_or(draft_trim, |t| {
+        draft_trim.strip_suffix(t).unwrap_or(draft_trim)
+    });
+    let draft_has_internal_punct = draft_body.chars().any(is_punct_char);
+    if content_atoms <= 4 && !draft_has_internal_punct {
+        let mut cleaned = String::with_capacity(text.len());
+        let chars: Vec<char> = text.chars().collect();
+        for (idx, &ch) in chars.iter().enumerate() {
+            let is_last = idx + 1 == chars.len();
+            if !is_last && matches!(ch, '，' | ',' | '、' | '；' | ';') {
+                continue;
+            }
+            cleaned.push(ch);
+        }
+        text = cleaned;
+    }
+
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,5 +1015,54 @@ mod tests {
         let ents = vec!["A100".to_string(), "postmortem".to_string()];
         let out = reconstruct_from_tags(&atoms, &acts, &pncs, &ptrs, &ents);
         assert_eq!(out, "A100，如果要用postmortem写到clade里面。");
+    }
+
+    #[test]
+    fn post_invariants_prevent_short_comma_spam_and_terminal_downgrade() {
+        let draft1 = "继续吧。";
+        let atoms1 = split_edit_atoms(draft1);
+        assert_eq!(
+            apply_structural_post_invariants(draft1, &atoms1, "继，续，吧。".to_string()),
+            "继续吧。"
+        );
+
+        let draft2 = "比如这个。";
+        let atoms2 = split_edit_atoms(draft2);
+        assert_eq!(
+            apply_structural_post_invariants(draft2, &atoms2, "比如这，个，".to_string()),
+            "比如这个。"
+        );
+
+        let draft3 = "我在输一些短字的时候，它会加太多的标点。";
+        let atoms3 = split_edit_atoms(draft3);
+        assert_eq!(
+            apply_structural_post_invariants(
+                draft3,
+                &atoms3,
+                "我在输一些短字的时候，它会加太多的标点，".to_string()
+            ),
+            "我在输一些短字的时候，它会加太多的标点。"
+        );
+        assert_eq!(
+            apply_structural_post_invariants(
+                draft3,
+                &atoms3,
+                "我在输一些短字的时候，它会加太多的标点".to_string()
+            ),
+            "我在输一些短字的时候，它会加太多的标点。"
+        );
+
+        let draft4 = "UI的话，我希望呃，就是content的部分应该铺满整个screen。";
+        let atoms4 = split_edit_atoms(draft4);
+        let mut acts4 = vec![ACT_KEEP; atoms4.len()];
+        // Simulate bogus DEL across "UI的话，我" and "呃"
+        for a in acts4.iter_mut().take(5) {
+            *a = ACT_DEL;
+        }
+        acts4[7] = ACT_DEL; // 呃
+        guard_non_filler_content_deletions(draft4, &atoms4, &mut acts4);
+        assert_eq!(acts4[0], ACT_KEEP);
+        assert_eq!(acts4[4], ACT_KEEP);
+        assert_eq!(acts4[7], ACT_DEL);
     }
 }

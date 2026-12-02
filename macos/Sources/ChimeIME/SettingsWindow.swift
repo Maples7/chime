@@ -854,6 +854,42 @@ struct ChimeSettingsView: View {
                             .controlSize(.small)
                         }
                     }
+
+                    HStack(spacing: 10) {
+                        if voiceModels.personalAdapterInstalled {
+                            let sizeStr = VoiceModelPack.formatByteCount(voiceModels.personalAdapterBytes)
+                            Text(
+                                voiceModels.personalAdapterEnabled
+                                    ? "个人声学 LoRA：已挂载（99_personal，\(sizeStr)，冻结底座零遗忘）"
+                                    : "个人声学 LoRA：已停用（\(sizeStr)，可随时重新挂载）"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(voiceModels.personalAdapterEnabled ? .green : .secondary)
+                        } else if voiceModels.activeExternalAdapterCount > 0 {
+                            Text("外部语音适配卡：已挂载 \(voiceModels.activeExternalAdapterCount) 个（冻结底座热插拔）")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("个人声学 / 方言 LoRA：未挂载（放入 adapters/*.safetensors 即自动热加载）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if voiceModels.personalAdapterInstalled {
+                            Button(voiceModels.personalAdapterEnabled ? "停用" : "启用") {
+                                voiceModels.togglePersonalAdapter()
+                            }
+                            .controlSize(.small)
+                            Button("移除", role: .destructive) {
+                                voiceModels.removePersonalAdapter()
+                            }
+                            .controlSize(.small)
+                        }
+                        Button("适配卡目录") {
+                            voiceModels.openAdaptersFolder()
+                        }
+                        .controlSize(.small)
+                    }
                 }
 
                 if let err = voiceModels.errorMessage {

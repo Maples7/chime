@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 
@@ -283,6 +284,70 @@ public struct VoiceModelPack: Sendable {
     public func writeEditTaggerVersion(_ version: String) {
         if let data = try? JSONEncoder().encode(VersionMeta(version: version, tier: "edit_tagger")) {
             try? data.write(to: editTaggerDirectory.appendingPathComponent("version.json"), options: .atomic)
+        }
+    }
+
+    public var adaptersDirectory: URL {
+        packDirectory.appendingPathComponent("adapters", isDirectory: true)
+    }
+
+    public var personalAdapterEnabledURL: URL {
+        adaptersDirectory.appendingPathComponent("99_personal.safetensors")
+    }
+
+    public var personalAdapterDisabledURL: URL {
+        adaptersDirectory.appendingPathComponent("99_personal.safetensors.disabled")
+    }
+
+    /// Number of active `.safetensors` adapters mounted on top of the frozen voice base pack.
+    public var activeExternalAdapterCount: Int {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: adaptersDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        return entries.filter { $0.pathExtension == "safetensors" }.count
+    }
+
+    public var personalAdapterState: (installed: Bool, enabled: Bool, bytes: UInt64) {
+        let fm = FileManager.default
+        if let vals = try? personalAdapterEnabledURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+           vals.isRegularFile == true
+        {
+            return (true, true, UInt64(max(0, vals.fileSize ?? 0)))
+        }
+        if let vals = try? personalAdapterDisabledURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+           vals.isRegularFile == true
+        {
+            return (true, false, UInt64(max(0, vals.fileSize ?? 0)))
+        }
+        _ = fm
+        return (false, false, 0)
+    }
+
+    public func togglePersonalAdapter() throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: personalAdapterEnabledURL.path) {
+            try? fm.removeItem(at: personalAdapterDisabledURL)
+            try fm.moveItem(at: personalAdapterEnabledURL, to: personalAdapterDisabledURL)
+        } else if fm.fileExists(atPath: personalAdapterDisabledURL.path) {
+            try? fm.removeItem(at: personalAdapterEnabledURL)
+            try fm.moveItem(at: personalAdapterDisabledURL, to: personalAdapterEnabledURL)
+        }
+    }
+
+    public func removePersonalAdapter() throws {
+        let fm = FileManager.default
+        for url in [
+            personalAdapterEnabledURL,
+            personalAdapterDisabledURL,
+            adaptersDirectory.appendingPathComponent("99_personal.json"),
+        ] {
+            if fm.fileExists(atPath: url.path) {
+                try fm.removeItem(at: url)
+            }
         }
     }
 
@@ -608,6 +673,10 @@ public final class VoiceModelManager: ObservableObject {
     @Published public private(set) var installedTier: VoiceModelTier
     @Published public private(set) var editTaggerInstalled: Bool
     @Published public private(set) var editTaggerVersion: String?
+    @Published public private(set) var personalAdapterInstalled: Bool
+    @Published public private(set) var personalAdapterEnabled: Bool
+    @Published public private(set) var personalAdapterBytes: UInt64
+    @Published public private(set) var activeExternalAdapterCount: Int
     @Published public private(set) var diskUsageBytes: UInt64
     @Published public private(set) var progressMessage: String?
     @Published public private(set) var downloadFraction: Double?
@@ -629,6 +698,11 @@ public final class VoiceModelManager: ObservableObject {
         self.installedTier = pack.installedTier
         self.editTaggerInstalled = pack.isEditTaggerInstalled
         self.editTaggerVersion = pack.editTaggerInstalledVersion
+        let pa = pack.personalAdapterState
+        self.personalAdapterInstalled = pa.installed
+        self.personalAdapterEnabled = pa.enabled
+        self.personalAdapterBytes = pa.bytes
+        self.activeExternalAdapterCount = pack.activeExternalAdapterCount
         self.diskUsageBytes = pack.totalDiskUsageBytes
     }
 
@@ -666,7 +740,38 @@ public final class VoiceModelManager: ObservableObject {
         installedTier = pack.installedTier
         editTaggerInstalled = pack.isEditTaggerInstalled
         editTaggerVersion = pack.editTaggerInstalledVersion
+        let pa = pack.personalAdapterState
+        personalAdapterInstalled = pa.installed
+        personalAdapterEnabled = pa.enabled
+        personalAdapterBytes = pa.bytes
+        activeExternalAdapterCount = pack.activeExternalAdapterCount
         diskUsageBytes = pack.totalDiskUsageBytes
+    }
+
+    public func togglePersonalAdapter() {
+        errorMessage = nil
+        do {
+            try pack.togglePersonalAdapter()
+            refresh()
+        } catch {
+            errorMessage = "切换个人声学 LoRA 失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func removePersonalAdapter() {
+        errorMessage = nil
+        do {
+            try pack.removePersonalAdapter()
+            refresh()
+        } catch {
+            errorMessage = "移除个人声学 LoRA 失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func openAdaptersFolder() {
+        let dir = pack.adaptersDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
     }
 
     public func downloadOfficialEditTagger() {
