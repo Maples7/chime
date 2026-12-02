@@ -1,16 +1,16 @@
 {
-  "version": "0.23.0",
-  "app_zip_url": "https://github.com/tyrchen/chime/releases/download/v0.23.0/Chime-app-v0.23.0-macos-arm64.zip",
-  "app_zip_sha256": "809f423d0ae49a4c9d17cea1717e282db8acebbec2e0b8ded1d21b01b207b89a",
-  "app_zip_bytes": 17321120,
+  "version": "0.25.0",
+  "app_zip_url": "https://github.com/tyrchen/chime/releases/download/v0.25.0/Chime-app-v0.25.0-macos-arm64.zip",
+  "app_zip_sha256": "f64dc13f323831dac496d82220bd469f19ab136de647a5f8da2edc1abf7f69ff",
+  "app_zip_bytes": 17483467,
   "base_model_version": "0.17.1",
   "base_model_url": "https://github.com/tyrchen/chime/releases/download/v0.19.2/chime-base-model-v0.17.1.zip",
   "base_model_sha256": "c7650720d57af1e1dbc5247748af73954e31623a0a8da7294135a6cf3e9e78dd",
   "base_model_bytes": 145354290,
   "packs_version": "0.17.1",
   "packs_release_tag": "v0.17.1",
-  "pkg_sha256": "49e8c5c036f11074192e16a34dd5b49cb0a0b87cd5d4b62e2366ab3abf4864f4",
-  "zip_sha256": "99827a365657e970ec79e9fa26365adf317cab87498727b1811c9d3fdde170ce",
+  "pkg_sha256": "aa016753ea0ad0055b48264a8baf24562eefa27d14359a2e116c5be7db6c268e",
+  "zip_sha256": "3e1d99a38ee3e6cbc95028a69a23574c669bcb295403924609f701a88d904c8a",
   "classics_sha256": "4f33b2f59ee06f719f9e52e18d8fce7ad90acd2c351bffb9153601e8d5d61441",
   "tech_sha256": "2a468e87f38930c90bcea4be0635e0e4beea26e94528dc4995f52582b6b3f5c1",
   "voice_model_version": "0.23.0",
@@ -19,5 +19,9 @@
   "voice_pack_bytes": 477704253,
   "voice_pro_pack_url": "https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-pro-1.7b-a4e8d4-g64.zip",
   "voice_pro_pack_sha256": "6f9db818734378614163db5062065ebcc288636ee08e3c70a366a3f1c191ad90",
-  "voice_pro_pack_bytes": 845706386
+  "voice_pro_pack_bytes": 845706386,
+  "voice_edit_tagger_version": "0.25.0",
+  "voice_edit_tagger_url": "https://github.com/tyrchen/chime/releases/download/v0.25.0/chime-voice-edit-tagger-v0.25.0.zip",
+  "voice_edit_tagger_sha256": "407de59a6a1200a9908cc2dd246cbbd4274aff1756903f22458bede80b069272",
+  "voice_edit_tagger_bytes": 77985093
 }
