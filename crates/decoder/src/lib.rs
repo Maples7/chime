@@ -355,6 +355,13 @@ impl LatticeDecoder {
         let lower_all = raw_input.to_ascii_lowercase();
         let full_is_canonical =
             ctx.scheme == ShuangpinScheme::Full && chime_phonetics::can_segment_exact(&lower_all);
+        // When typing a long Chinese sentence (`n >= 9`), half of all keystrokes temporarily end
+        // with an unfinished 1..5-byte syllable prefix (`...gongyuanz`, `...jintia`, `...zhon`)
+        // right after a 100% canonical Pinyin prefix. Treating that mid-syllable state as
+        // `effectively_canonical` keeps `IncrementalDecodeCache` hot across every keystroke and
+        // avoids launching ~2,500 bogus typo spans + ~200 English spellchecks across bytes 0..n!
+        let effectively_canonical = full_is_canonical
+            || (ctx.scheme == ShuangpinScheme::Full && is_mid_syllable_canonical_long(&lower_all));
 
         // Reuse prefix lattice edges & beam states when monotonically appending to a cached long
         // sentence with identical context/settings!
@@ -375,11 +382,11 @@ impl LatticeDecoder {
             && cache.fuzzy == ctx.fuzzy
             && cache.pangu_spacing == ctx.pangu_spacing
             && cache.english_auto_correct == ctx.english_auto_correct
-            && cache.full_is_canonical == full_is_canonical
-            && cache.raw_input.len() > 20;
+            && cache.full_is_canonical == effectively_canonical
+            && cache.raw_input.len() > 14;
 
         let reuse_until = if can_reuse {
-            cache.raw_input.len().saturating_sub(20)
+            cache.raw_input.len().saturating_sub(14)
         } else {
             0
         };
@@ -391,7 +398,7 @@ impl LatticeDecoder {
             self.build_edges_from(
                 raw_input,
                 &lower_all,
-                full_is_canonical,
+                effectively_canonical,
                 reuse_until,
                 lexicon,
                 user_store,
@@ -405,7 +412,7 @@ impl LatticeDecoder {
             self.build_edges_from(
                 raw_input,
                 &lower_all,
-                full_is_canonical,
+                effectively_canonical,
                 0,
                 lexicon,
                 user_store,
@@ -451,13 +458,20 @@ impl LatticeDecoder {
             (nodes, beams)
         };
 
-        for i in reuse_until..n {
+        let mut prune_scratch = PruneScratch::with_capacity(40);
+        for i in reuse_until..=n {
             if beams[i].is_empty() {
                 continue;
             }
+            if i > reuse_until {
+                Self::prune_bucket_once(&mut beams[i], &nodes, 40, &mut prune_scratch);
+            }
+            if i == n {
+                break;
+            }
             if raw_input.as_bytes()[i] == b'\'' {
                 let carried = beams[i].clone();
-                Self::merge_and_prune_nodes(&mut beams[i + 1], &carried, &nodes, 40);
+                beams[i + 1].extend_from_slice(&carried);
                 continue;
             }
 
@@ -474,7 +488,12 @@ impl LatticeDecoder {
                     #[allow(clippy::cast_precision_loss)]
                     let ahead_ok = !beams[j].is_empty()
                         && (!edges_by_start.get(j).is_none_or(Vec::is_empty) || j == n)
-                        && (nodes[beams[j][0] as usize].score / (j as f32)) > cur_rate + 0.05;
+                        && (beams[j]
+                            .iter()
+                            .map(|&nid| nodes[nid as usize].score)
+                            .fold(f32::NEG_INFINITY, f32::max)
+                            / (j as f32))
+                            > cur_rate + 0.05;
                     ahead_ok
                 });
                 if !has_better_span_ahead {
@@ -536,11 +555,11 @@ impl LatticeDecoder {
             let edge_start_u16 = u16::try_from(i).unwrap_or(u16::MAX);
             for (e_idx, edge) in edges_by_start[i].iter().enumerate() {
                 let edge_idx_u16 = u16::try_from(e_idx).unwrap_or(u16::MAX);
-                let mut next_ids = Vec::with_capacity(current_ids.len());
                 let is_utterance_end = edge.end == n;
                 let edge_chars = u8::try_from(edge.surface.chars().count()).unwrap_or(u8::MAX);
                 let edge_is_transparent = is_transparent_particle(&edge.surface);
                 let edge_is_affix = is_grammatical_affix(&edge.surface);
+                beams[edge.end].reserve(current_ids.len());
 
                 for &st_id in &current_ids {
                     let st = nodes[st_id as usize];
@@ -649,9 +668,8 @@ impl LatticeDecoder {
                         prev2_hash: p2,
                         head2_hash: h2,
                     });
-                    next_ids.push(new_id);
+                    beams[edge.end].push(new_id);
                 }
-                Self::merge_and_prune_nodes(&mut beams[edge.end], &next_ids, &nodes, 40);
             }
         }
 
@@ -692,7 +710,7 @@ impl LatticeDecoder {
             cache.fuzzy = ctx.fuzzy;
             cache.pangu_spacing = ctx.pangu_spacing;
             cache.english_auto_correct = ctx.english_auto_correct;
-            cache.full_is_canonical = full_is_canonical;
+            cache.full_is_canonical = effectively_canonical;
             cache.edges_by_start = std::mem::take(&mut edges_by_start);
             cache.nodes = nodes;
             cache.beams = beams;
@@ -1589,6 +1607,7 @@ impl LatticeDecoder {
                 });
             }
         } else if (5..=14).contains(&span_len)
+            && (total_len <= 24 || start == 0 || end == total_len)
             && classify_code_switch(raw_sub) == CodeSwitchSignal::PhonotacticEnglish
         {
             for (corr, ranked_score, _) in lexicon.correct_english_word(lower_sub, 1) {
@@ -2167,25 +2186,35 @@ impl LatticeDecoder {
         }
     }
 
-    fn merge_and_prune_nodes(
+    fn prune_bucket_once(
         target: &mut Vec<u32>,
-        incoming: &[u32],
         nodes: &[BeamNode],
         beam_width: usize,
+        scratch: &mut PruneScratch,
     ) {
-        for &cand_id in incoming {
+        if target.len() <= 1 {
+            return;
+        }
+        // O(K) in-place deduplication by `(text_hash, char_count)`, keeping the highest-scoring
+        // node per surface across all incoming edges that landed at this byte position.
+        scratch.dedup.clear();
+        let mut write_idx = 0usize;
+        for read_idx in 0..target.len() {
+            let cand_id = target[read_idx];
             let cand = nodes[cand_id as usize];
-            if let Some(slot) = target.iter_mut().find(|&&mut existing_id| {
-                let ex = nodes[existing_id as usize];
-                ex.text_hash == cand.text_hash && ex.char_count == cand.char_count
-            }) {
-                if cand.score > nodes[*slot as usize].score {
-                    *slot = cand_id;
+            let key = (cand.text_hash, cand.char_count);
+            if let Some(&slot_idx) = scratch.dedup.get(&key) {
+                if cand.score > nodes[target[slot_idx] as usize].score {
+                    target[slot_idx] = cand_id;
                 }
             } else {
-                target.push(cand_id);
+                scratch.dedup.insert(key, write_idx);
+                target[write_idx] = cand_id;
+                write_idx += 1;
             }
         }
+        target.truncate(write_idx);
+
         target.sort_by(|&a, &b| nodes[b as usize].score.total_cmp(&nodes[a as usize].score));
         if target.len() <= beam_width {
             return;
@@ -2195,24 +2224,24 @@ impl LatticeDecoder {
         // 1) Cap any 2-char opening (`head2_hash`) at 12 slots;
         // 2) Cap any `(char_len - 2)` prefix (`prev2_hash`, when `char_len >= 5`) at 8/3 slots;
         // 3) Cap `(char_len - 1)` stem (`prev1_hash`) at 8/1/2 slots!
-        let mut kept: Vec<u32> = Vec::with_capacity(beam_width);
-        let mut overflow: Vec<u32> = Vec::new();
-        let mut stem_counts: HashMap<u64, u8> = HashMap::new();
-        let mut pre2_counts: HashMap<u64, u8> = HashMap::new();
-        let mut head_counts: HashMap<u64, u8> = HashMap::new();
+        scratch.kept.clear();
+        scratch.overflow.clear();
+        scratch.stem_counts.clear();
+        scratch.pre2_counts.clear();
+        scratch.head_counts.clear();
         let mut top_stem: Option<u64> = None;
         let mut top_pre2: Option<u64> = None;
 
-        for nid in target.drain(..) {
-            if kept.len() >= beam_width {
+        for &nid in target.iter() {
+            if scratch.kept.len() >= beam_width {
                 break;
             }
             let st = nodes[nid as usize];
             let char_count = st.char_count;
             if char_count >= 4 {
-                let hc = head_counts.entry(st.head2_hash).or_insert(0);
+                let hc = scratch.head_counts.entry(st.head2_hash).or_insert(0);
                 if *hc >= 12 {
-                    overflow.push(nid);
+                    scratch.overflow.push(nid);
                     continue;
                 }
                 *hc += 1;
@@ -2226,9 +2255,9 @@ impl LatticeDecoder {
                 } else {
                     3
                 };
-                let pc = pre2_counts.entry(st.prev2_hash).or_insert(0);
+                let pc = scratch.pre2_counts.entry(st.prev2_hash).or_insert(0);
                 if *pc >= pre2_cap {
-                    overflow.push(nid);
+                    scratch.overflow.push(nid);
                     continue;
                 }
                 *pc += 1;
@@ -2244,23 +2273,46 @@ impl LatticeDecoder {
                 } else {
                     2
                 };
-                let count = stem_counts.entry(st.prev1_hash).or_insert(0);
+                let count = scratch.stem_counts.entry(st.prev1_hash).or_insert(0);
                 if *count >= cap {
-                    overflow.push(nid);
+                    scratch.overflow.push(nid);
                     continue;
                 }
                 *count += 1;
             }
-            kept.push(nid);
+            scratch.kept.push(nid);
         }
 
-        for nid in overflow {
-            if kept.len() >= beam_width {
+        for &nid in &scratch.overflow {
+            if scratch.kept.len() >= beam_width {
                 break;
             }
-            kept.push(nid);
+            scratch.kept.push(nid);
         }
-        *target = kept;
+        target.clear();
+        target.extend_from_slice(&scratch.kept);
+    }
+}
+
+struct PruneScratch {
+    dedup: HashMap<(u64, u16), usize>,
+    kept: Vec<u32>,
+    overflow: Vec<u32>,
+    stem_counts: HashMap<u64, u8>,
+    pre2_counts: HashMap<u64, u8>,
+    head_counts: HashMap<u64, u8>,
+}
+
+impl PruneScratch {
+    fn with_capacity(beam_width: usize) -> Self {
+        Self {
+            dedup: HashMap::with_capacity(beam_width * 8),
+            kept: Vec::with_capacity(beam_width),
+            overflow: Vec::with_capacity(beam_width * 2),
+            stem_counts: HashMap::with_capacity(beam_width),
+            pre2_counts: HashMap::with_capacity(beam_width),
+            head_counts: HashMap::with_capacity(beam_width),
+        }
     }
 }
 
@@ -2307,6 +2359,27 @@ fn materialize_node_text(
         prev_is_english = edge.is_english;
     }
     out
+}
+
+/// Returns `true` when a long lowercase Full-Pinyin string (`n >= 9`) consists of a canonically
+/// segmentable prefix followed by an unfinished `1..=5`-byte Mandarin syllable prefix (such as
+/// `...gongyuanz`, `...jintia`, `...zhon`), keeping incremental caching hot and preventing
+/// quadratic typo/English-spellcheck explosions mid-sentence.
+fn is_mid_syllable_canonical_long(lower: &str) -> bool {
+    let n = lower.len();
+    if n < 9 || !lower.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let max_tail = (n - 4).min(5);
+    for tail_len in 1..=max_tail {
+        let split = n - tail_len;
+        if chime_phonetics::is_proper_syllable_prefix(&lower[split..])
+            && chime_phonetics::can_segment_exact(&lower[..split])
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -156,6 +156,9 @@ enum ActorCmd {
         req: RouteADecodeRequest,
         sync_reply_tx: Sender<Vec<NeuralBeamCandidate>>,
     },
+    /// Wakes a pending `RouteATimedOrAsync` out of its burst-typing coalesce sleep immediately
+    /// when the user commits with Space or punctuation right after typing the last letter.
+    FlushRouteA,
     Ghost(GhostJob),
     ConfigureTier2 {
         model_dir: Option<PathBuf>,
@@ -477,6 +480,41 @@ impl AsyncRerankHandle {
         self.route_a_result_rx.try_iter().collect()
     }
 
+    /// Wakes any coalescing Route-A decode immediately (e.g. when the user hits Space or
+    /// punctuation immediately after typing the last letter) and waits up to `timeout` for the
+    /// matching `(session_id, generation_id)` result.
+    #[must_use]
+    pub fn flush_and_wait_route_a(
+        &self,
+        session_id: u64,
+        generation_id: u64,
+        timeout: Duration,
+    ) -> Option<RouteAResult> {
+        if !self.has_constrained_decoder {
+            return None;
+        }
+        let _ = self.cmd_tx.try_send(ActorCmd::FlushRouteA);
+        let deadline = Instant::now() + timeout;
+        loop {
+            while let Ok(res) = self.route_a_result_rx.try_recv() {
+                if res.session_id == session_id && res.generation_id == generation_id {
+                    return Some(res);
+                }
+            }
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            if rem.is_zero() {
+                return None;
+            }
+            match self.route_a_result_rx.recv_timeout(rem) {
+                Ok(res) if res.session_id == session_id && res.generation_id == generation_id => {
+                    return Some(res);
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// Returns the loaded model hyperparameters.
     #[must_use]
     pub const fn config(&self) -> &ModelConfig {
@@ -739,6 +777,7 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
     let mut last_rerank: Option<usize> = None;
     let mut last_route_a_sync: Option<usize> = None;
     let mut last_route_a_timed: Option<usize> = None;
+    let mut last_flush: Option<usize> = None;
     let mut last_ghost: Option<usize> = None;
     let mut has_typing_cmd = false;
 
@@ -756,6 +795,9 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
                 last_route_a_timed = Some(idx);
                 has_typing_cmd = true;
             }
+            ActorCmd::FlushRouteA => {
+                last_flush = Some(idx);
+            }
             ActorCmd::Ghost(_) => {
                 last_ghost = Some(idx);
             }
@@ -763,6 +805,16 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             | ActorCmd::MeanCharLogProb { .. }
             | ActorCmd::ConfigureTier2 { .. } => {}
         }
+    }
+
+    let flush_newest_route_a = last_route_a_timed
+        .zip(last_flush)
+        .is_some_and(|(ra_idx, fl_idx)| fl_idx > ra_idx);
+    if flush_newest_route_a
+        && let Some(ra_idx) = last_route_a_timed
+        && let Some(ActorCmd::RouteATimedOrAsync { coalesce, .. }) = queue.get_mut(ra_idx)
+    {
+        *coalesce = Duration::ZERO;
     }
 
     let mut keep_idx = 0usize;
@@ -773,6 +825,7 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             ActorCmd::Async(_) | ActorCmd::TimedOrAsync { .. } => last_rerank == Some(idx),
             ActorCmd::RouteADecode { .. } => last_route_a_sync == Some(idx),
             ActorCmd::RouteATimedOrAsync { .. } => last_route_a_timed == Some(idx),
+            ActorCmd::FlushRouteA => false,
             ActorCmd::Ghost(_) => !has_typing_cmd && last_ghost == Some(idx),
             ActorCmd::Sync { .. }
             | ActorCmd::MeanCharLogProb { .. }
@@ -833,13 +886,13 @@ fn execute_route_a_timed(
                 break;
             }
             match ctx.cmd_rx.recv_timeout(remaining) {
+                Ok(ActorCmd::FlushRouteA) | Err(flume::RecvTimeoutError::Timeout) => break,
                 Ok(next_cmd) => {
                     ctx.queue.push_back(next_cmd);
                     if cancel.is_cancelled() {
                         return false;
                     }
                 }
-                Err(flume::RecvTimeoutError::Timeout) => break,
                 Err(flume::RecvTimeoutError::Disconnected) => return true,
             }
         }
@@ -992,6 +1045,7 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
                 ctx,
             );
         }
+        ActorCmd::FlushRouteA => {}
         ActorCmd::Ghost(job) => {
             // Brief 60 ms pause debounce before firing lowest-priority post-commit ghost inference
             // so continuous multi-sentence typing skips wasted MLX work whenever the user begins

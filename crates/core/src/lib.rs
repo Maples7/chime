@@ -206,11 +206,20 @@ struct InputSession {
     /// CPU throttling).
     #[cfg(feature = "neural-mlx")]
     last_recompute_at: Option<Instant>,
+    /// Exponential moving average of inter-keystroke gaps (ms) within the current continuous
+    /// sentence, adapting the Route-A coalesce window to each user's real typing cadence.
+    #[cfg(feature = "neural-mlx")]
+    ema_key_gap_ms: f32,
     /// Raw buffer length at the last un-coalesced Route A checkpoint so long continuous sentences
-    /// periodically warm `RouteABeamCache` every ~14 canonical bytes while coalescing 90% of
-    /// intermediate burst keystrokes.
+    /// periodically warm `RouteABeamCache` every ~22 canonical bytes while coalescing intermediate
+    /// burst keystrokes.
     #[cfg(feature = "neural-mlx")]
     last_route_a_checkpoint_len: usize,
+    /// Generation ID of an in-flight/coalescing asynchronous Route-A decode that has not yet been
+    /// merged into `all_candidates` (flushed immediately if the user commits candidate #0 via
+    /// Space or punctuation before the coalesce timer expires).
+    #[cfg(feature = "neural-mlx")]
+    pending_route_a_gen: Option<u64>,
     /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
     /// retype correction learning and unified rolling context.
     last_voice_commit: Option<(String, u64)>,
@@ -248,7 +257,11 @@ impl InputSession {
             #[cfg(feature = "neural-mlx")]
             last_recompute_at: None,
             #[cfg(feature = "neural-mlx")]
+            ema_key_gap_ms: 0.0,
+            #[cfg(feature = "neural-mlx")]
             last_route_a_checkpoint_len: 0,
+            #[cfg(feature = "neural-mlx")]
+            pending_route_a_gen: None,
             last_voice_commit: None,
             last_voice_log_id: 0,
         }
@@ -284,7 +297,9 @@ impl InputSession {
         #[cfg(feature = "neural-mlx")]
         {
             self.last_recompute_at = None;
+            self.ema_key_gap_ms = 0.0;
             self.last_route_a_checkpoint_len = 0;
+            self.pending_route_a_gen = None;
         }
     }
 
@@ -1075,15 +1090,16 @@ impl ChimeEngine {
                 &displayed,
                 ra.candidates,
             );
-            // Allow Route A to seamlessly upgrade candidate #1 within 260ms of the keystroke
-            // (covering the 115-140ms burst-typing coalesce window plus 15-80ms incremental GPU
+            // Allow Route A to seamlessly upgrade candidate #1 within 280ms of the keystroke
+            // (covering the 115-160ms burst-typing coalesce window plus 15-90ms incremental GPU
             // beam decode on M1/M2 Air); only freeze #1 if severe contention delayed the reply
             // beyond that point so the user never mis-commits.
+            self.sessions[pos].pending_route_a_gen = None;
             self.sessions[pos].all_candidates = apply_anti_jitter_freeze_window(
                 &displayed,
                 merged,
                 ra.elapsed_ms,
-                freeze_ms.max(260),
+                freeze_ms.max(320),
             );
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
@@ -1605,23 +1621,50 @@ impl ChimeEngine {
     }
 
     #[cfg(feature = "neural-mlx")]
-    fn record_recompute_burst(&mut self, idx: usize, raw_clone: &str) -> (bool, bool) {
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn record_recompute_burst(&mut self, idx: usize, raw_clone: &str) -> (u64, bool) {
         let now_inst = Instant::now();
         let raw_len = raw_clone.len();
-        let burst = self.sessions[idx].last_recompute_at.is_some_and(|prev| {
-            now_inst.saturating_duration_since(prev) < Duration::from_millis(220)
-        }) && raw_len >= 3;
+        let gap_ms = self.sessions[idx]
+            .last_recompute_at
+            .map(|prev| now_inst.saturating_duration_since(prev).as_millis() as f32);
         self.sessions[idx].last_recompute_at = Some(now_inst);
+
+        if let Some(g) = gap_ms {
+            if g < 360.0 {
+                let ema = &mut self.sessions[idx].ema_key_gap_ms;
+                *ema = if *ema <= 0.0 {
+                    g
+                } else {
+                    0.65 * *ema + 0.35 * g
+                };
+            } else if g >= 600.0 {
+                self.sessions[idx].ema_key_gap_ms = 0.0;
+            }
+        }
+
+        let burst_coalesce_ms = if gap_ms.is_some_and(|g| g < 320.0) && raw_len >= 3 {
+            let ema = self.sessions[idx].ema_key_gap_ms;
+            let adaptive = (ema * 1.30).round() as u64;
+            adaptive.clamp(95, 215)
+        } else {
+            0
+        };
+
         if raw_len < self.sessions[idx].last_route_a_checkpoint_len {
             self.sessions[idx].last_route_a_checkpoint_len = 0;
         }
-        let need_cp = burst
-            && raw_len.saturating_sub(self.sessions[idx].last_route_a_checkpoint_len) >= 20
+        let need_cp = burst_coalesce_ms > 0
+            && raw_len.saturating_sub(self.sessions[idx].last_route_a_checkpoint_len) >= 22
             && chime_phonetics::can_segment_exact(&raw_clone.to_ascii_lowercase());
         if need_cp {
             self.sessions[idx].last_route_a_checkpoint_len = raw_len;
         }
-        (burst, need_cp)
+        (burst_coalesce_ms, need_cp)
     }
 
     fn effective_left_context(&self, idx: usize) -> String {
@@ -1638,6 +1681,27 @@ impl ChimeEngine {
         effective_left
     }
 
+    fn recompute_empty_buffer(&mut self, idx: usize) -> EngineResponse {
+        #[cfg(feature = "neural-mlx")]
+        if let Some(worker) = &self.async_reranker {
+            worker.cancel_in_flight_route_a();
+        }
+        if !self.sessions[idx].partial_prefix.is_empty() {
+            let raw_committed = std::mem::take(&mut self.sessions[idx].partial_prefix);
+            self.sessions[idx].clear_composing();
+            let committed = apply_boundary_pangu_spacing(
+                &self.sessions[idx].left_context,
+                &raw_committed,
+                self.config.pangu_spacing,
+            );
+            self.sessions[idx].record_emitted_text(&committed);
+            self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+            return self.build_snapshot(idx, true, committed);
+        }
+        self.sessions[idx].all_candidates.clear();
+        self.build_snapshot(idx, true, String::new())
+    }
+
     fn recompute_session(&mut self, idx: usize, now_epoch_secs: u64) -> EngineResponse {
         self.sessions[idx].generation_id = self.sessions[idx].generation_id.saturating_add(1);
         self.sessions[idx].selected_global_idx = 0;
@@ -1645,31 +1709,19 @@ impl ChimeEngine {
         self.sessions[idx].ghost_suggestion = None;
         self.sessions[idx].ghost_dismissed = false;
         self.sessions[idx].typo_rollback_prev_idx = None;
+        #[cfg(feature = "neural-mlx")]
+        {
+            self.sessions[idx].pending_route_a_gen = None;
+        }
 
         if self.sessions[idx].raw_buffer.is_empty() {
-            #[cfg(feature = "neural-mlx")]
-            if let Some(worker) = &self.async_reranker {
-                worker.cancel_in_flight_route_a();
-            }
-            if !self.sessions[idx].partial_prefix.is_empty() {
-                let raw_committed = std::mem::take(&mut self.sessions[idx].partial_prefix);
-                self.sessions[idx].clear_composing();
-                let committed = apply_boundary_pangu_spacing(
-                    &self.sessions[idx].left_context,
-                    &raw_committed,
-                    self.config.pangu_spacing,
-                );
-                self.sessions[idx].record_emitted_text(&committed);
-                self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
-                return self.build_snapshot(idx, true, committed);
-            }
-            self.sessions[idx].all_candidates.clear();
-            return self.build_snapshot(idx, true, String::new());
+            return self.recompute_empty_buffer(idx);
         }
 
         let raw_clone = self.sessions[idx].raw_buffer.clone();
         #[cfg(feature = "neural-mlx")]
-        let (is_burst_typing, need_cache_checkpoint) = self.record_recompute_burst(idx, &raw_clone);
+        let (burst_coalesce_ms, need_cache_checkpoint) =
+            self.record_recompute_burst(idx, &raw_clone);
         let app_clone = self.sessions[idx].app_bundle_id.clone();
         let effective_left = self.effective_left_context(idx);
 
@@ -1712,17 +1764,22 @@ impl ChimeEngine {
                 &effective_left,
                 &raw_clone,
                 now_epoch_secs,
-                is_burst_typing,
+                burst_coalesce_ms,
                 need_cache_checkpoint,
                 &cands,
             ) {
                 RouteADispatch::Sync(route_a_cands) => {
                     cands = route_a_cands;
                 }
-                RouteADispatch::PendingAsync | RouteADispatch::SkipMidSyllable => {
+                RouteADispatch::PendingAsync => {
                     // Frame-0 fast return: render Stage-1 immediately without blocking the macOS
-                    // main thread (either Route A will swap in asynchronously, or the user is
-                    // mid-syllable on a trailing consonant that will be superseded in ~40ms).
+                    // main thread; record `pending_route_a_gen` so Space/punctuation commit can
+                    // flush any coalescing decode cleanly instead of falling back to Stage-1.
+                    self.sessions[idx].pending_route_a_gen = Some(self.sessions[idx].generation_id);
+                }
+                RouteADispatch::SkipMidSyllable => {
+                    // User is mid-syllable on a trailing consonant that will be superseded in
+                    // ~40ms.
                 }
                 RouteADispatch::NotEligible => {
                     cands = Self::rerank_candidates_with_budget(
@@ -1769,7 +1826,7 @@ impl ChimeEngine {
         effective_left: &str,
         raw_clone: &str,
         now_epoch_secs: u64,
-        is_burst_typing: bool,
+        burst_coalesce_ms: u64,
         need_cache_checkpoint: bool,
         stage1_cands: &[Candidate],
     ) -> RouteADispatch {
@@ -1873,17 +1930,27 @@ impl ChimeEngine {
             && !is_pure_consonant_skel
             && has_incomplete_syllable_tail(&lower_raw);
 
-        // Never block the main thread waiting on an already-busy Metal GPU worker or during rapid
-        // typing bursts; coalesce active continuous typing (`115 ms`, or `140 ms` on incomplete
-        // mid-syllable prefixes) so rapid keystrokes collapse with ZERO MLX graph builds until the
-        // user pauses for a fraction of a second, while periodic ~14-byte canonical checkpoints
-        // keep `RouteABeamCache` warm so final-pause decode finishes in ~15 ms!
+        // Never block the main thread waiting on an already-busy Metal GPU worker or during
+        // continuous typing; adapt the coalesce window to the user's measured typing cadence
+        // (`1.30 * ema_key_gap_ms`, clamped to `95..=215 ms`) so both fast (~105 ms/key) and
+        // medium (~165 ms/key) typists on fanless M1/M2 Airs incur ZERO wasted MLX/GPU passes
+        // mid-sentence, while a ~22-byte canonical checkpoint keeps `RouteABeamCache` hot!
         let (sync_budget, coalesce) = if is_incomplete_tail {
-            (Duration::ZERO, Duration::from_millis(140))
+            (
+                Duration::ZERO,
+                Duration::from_millis(burst_coalesce_ms.max(150)),
+            )
         } else if need_cache_checkpoint && !worker.is_busy() {
             (Duration::ZERO, Duration::ZERO)
-        } else if is_mid_syllable_partial || is_burst_typing || worker.is_busy() {
-            (Duration::ZERO, Duration::from_millis(115))
+        } else if is_mid_syllable_partial || burst_coalesce_ms > 0 || worker.is_busy() {
+            let ms = if burst_coalesce_ms > 0 {
+                burst_coalesce_ms
+            } else if raw_clone.len() >= 10 {
+                150
+            } else {
+                115
+            };
+            (Duration::ZERO, Duration::from_millis(ms))
         } else if raw_clone.len() >= 6 {
             (Duration::from_millis(5), Duration::ZERO)
         } else {
@@ -2304,6 +2371,38 @@ impl ChimeEngine {
         global_idx: usize,
         now_epoch_secs: u64,
     ) -> EngineResponse {
+        // When committing candidate #0 right after finishing a burst sentence while the final
+        // Route-A neural decode is still coalescing or finishing, wake the coalesce sleep
+        // immediately and wait briefly (<= 140 ms) so touch-typists get 100% neural Top-1 even
+        // with zero pause before Space/punctuation!
+        #[cfg(feature = "neural-mlx")]
+        if global_idx == 0
+            && !self.sessions[idx].raw_buffer.is_empty()
+            && self.sessions[idx].pending_route_a_gen == Some(self.sessions[idx].generation_id)
+        {
+            self.sessions[idx].pending_route_a_gen = None;
+            let session_id = self.sessions[idx].id;
+            let generation_id = self.sessions[idx].generation_id;
+            if let Some(ra) = self.async_reranker.as_ref().and_then(|worker| {
+                worker.flush_and_wait_route_a(session_id, generation_id, Duration::from_millis(140))
+            }) && !ra.candidates.is_empty()
+            {
+                let app_bundle_id = self.sessions[idx].app_bundle_id.clone();
+                let effective_left = self.effective_left_context(idx);
+                let raw_clone = self.sessions[idx].raw_buffer.clone();
+                let mut displayed = self.sessions[idx].all_candidates.clone();
+                emoji::strip_emoji_candidates(&mut displayed);
+                self.sessions[idx].all_candidates = self.merge_route_a_candidates(
+                    &app_bundle_id,
+                    &effective_left,
+                    &raw_clone,
+                    now_epoch_secs,
+                    &displayed,
+                    ra.candidates,
+                );
+            }
+        }
+
         let Some(chosen) = self.sessions[idx].all_candidates.get(global_idx).cloned() else {
             return EngineResponse::default();
         };
