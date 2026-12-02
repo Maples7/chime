@@ -13,8 +13,8 @@ use smallvec::SmallVec;
 pub use crate::{
     shuangpin::{ShuangpinScheme, expand_shuangpin_initial, expand_shuangpin_pair},
     syllables::{
-        SyllableId, canonical_syllable, is_pinyin_initial, is_valid_syllable, lookup_syllable,
-        syllables_for_initial, unicode_chars_for_syllable,
+        SyllableId, canonical_syllable, is_pinyin_initial, is_proper_syllable_prefix,
+        is_valid_syllable, lookup_syllable, syllables_for_initial, unicode_chars_for_syllable,
     },
     typo::{TypoEdit, generate_typo_variants, keyboard_substitution_cost},
 };

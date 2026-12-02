@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -15,8 +15,8 @@ use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 use flume::{Receiver, Sender, TrySendError};
 
 use crate::{
-    LoraMountSpec, ModelConfig, NeuralBeamCandidate, NeuralError, SafetensorsReranker, ScoringMode,
-    Tier2Config,
+    BeamCancelToken, LoraMountSpec, ModelConfig, NeuralBeamCandidate, NeuralError,
+    SafetensorsReranker, ScoringMode, Tier2Config,
 };
 
 /// Request for Route A (Pinyin-constrained autoregressive neural beam search + exact-lexicon
@@ -150,6 +150,8 @@ enum ActorCmd {
     RouteATimedOrAsync {
         session_id: u64,
         generation_id: u64,
+        seq: u64,
+        coalesce: Duration,
         dispatched_at: Instant,
         req: RouteADecodeRequest,
         sync_reply_tx: Sender<Vec<NeuralBeamCandidate>>,
@@ -175,6 +177,7 @@ pub struct AsyncRerankHandle {
     has_neural_ghost: bool,
     tier2_active: Arc<AtomicBool>,
     worker_busy: Arc<AtomicBool>,
+    route_a_seq: Arc<AtomicU64>,
 }
 
 impl AsyncRerankHandle {
@@ -209,6 +212,8 @@ impl AsyncRerankHandle {
         let tier2_flag = Arc::clone(&tier2_active);
         let worker_busy = Arc::new(AtomicBool::new(false));
         let busy_flag = Arc::clone(&worker_busy);
+        let route_a_seq = Arc::new(AtomicU64::new(0));
+        let worker_route_a_seq = Arc::clone(&route_a_seq);
 
         std::thread::spawn(move || {
             let mut reranker = match SafetensorsReranker::load_dir_with_loras(&dir_owned, &loras) {
@@ -270,6 +275,7 @@ impl AsyncRerankHandle {
                         tier2_flag: &tier2_flag,
                         tier2_saved_spec: &mut tier2_saved_spec,
                         tier2_last_used: &mut tier2_last_used,
+                        route_a_seq: &worker_route_a_seq,
                     };
                     execute_actor_cmd(cmd, &mut ctx)
                 }));
@@ -298,7 +304,14 @@ impl AsyncRerankHandle {
             has_neural_ghost,
             tier2_active,
             worker_busy,
+            route_a_seq,
         })
+    }
+
+    /// Preempts any in-flight asynchronous Route A beam search immediately (called on commit,
+    /// cancel, session reset, or mid-syllable skip) so superseded keystrokes stop burning CPU/GPU.
+    pub fn cancel_in_flight_route_a(&self) {
+        self.route_a_seq.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns `true` while the dedicated Metal GPU worker thread is actively executing a command.
@@ -410,14 +423,40 @@ impl AsyncRerankHandle {
         req: RouteADecodeRequest,
         budget: Duration,
     ) -> Option<Vec<NeuralBeamCandidate>> {
+        self.decode_route_a_timed_or_async_with_coalesce(
+            session_id,
+            generation_id,
+            req,
+            budget,
+            Duration::ZERO,
+        )
+    }
+
+    /// Variant of [`Self::decode_route_a_timed_or_async`] that also passes a burst-typing
+    /// `coalesce` window: when `coalesce > 0`, the worker briefly waits before launching MLX graph
+    /// construction so rapid consecutive keystrokes collapse into a single decode with zero wasted
+    /// CPU/GPU work. Every call atomically advances `route_a_seq` to preempt any older in-flight
+    /// beam search.
+    #[must_use]
+    pub fn decode_route_a_timed_or_async_with_coalesce(
+        &self,
+        session_id: u64,
+        generation_id: u64,
+        req: RouteADecodeRequest,
+        budget: Duration,
+        coalesce: Duration,
+    ) -> Option<Vec<NeuralBeamCandidate>> {
         if !self.has_constrained_decoder {
             return None;
         }
+        let seq = self.route_a_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let (sync_reply_tx, sync_reply_rx) = flume::bounded(1);
         if matches!(
             self.cmd_tx.try_send(ActorCmd::RouteATimedOrAsync {
                 session_id,
                 generation_id,
+                seq,
+                coalesce,
                 dispatched_at: Instant::now(),
                 req,
                 sync_reply_tx,
@@ -645,12 +684,16 @@ fn run_route_a_request(
     crate::apply_session_entity_bonus(&req.session_entities, &mut out);
     out
 }
-fn run_route_a_tier1_only(
+fn run_route_a_tier1_only_cancellable(
     reranker: &mut SafetensorsReranker,
     req: &RouteADecodeRequest,
+    cancel: Option<BeamCancelToken<'_>>,
 ) -> Vec<NeuralBeamCandidate> {
+    if cancel.is_some_and(BeamCancelToken::is_cancelled) {
+        return Vec::new();
+    }
     let dyn_ents = reranker.prepare_dynamic_entities(&req.dynamic_entities);
-    let mut out = reranker.decode_constrained_with_proposals_and_entities_tier1_only(
+    let mut out = reranker.decode_constrained_with_proposals_and_entities_tier1_only_cancellable(
         &req.left_context,
         &req.app_bundle_id,
         &req.raw_input,
@@ -661,7 +704,11 @@ fn run_route_a_tier1_only(
         req.beam_width,
         &req.extra_stage1_candidates,
         &dyn_ents,
+        cancel,
     );
+    if cancel.is_some_and(BeamCancelToken::is_cancelled) {
+        return Vec::new();
+    }
     crate::apply_session_entity_bonus(&req.session_entities, &mut out);
     out
 }
@@ -676,6 +723,7 @@ struct ActorStepCtx<'a> {
     tier2_flag: &'a AtomicBool,
     tier2_saved_spec: &'a mut Option<(PathBuf, Tier2Config)>,
     tier2_last_used: &'a mut Instant,
+    route_a_seq: &'a AtomicU64,
 }
 
 /// Coalesces burst keystroke commands in `queue` without ever dropping unrelated command classes:
@@ -760,16 +808,52 @@ fn recv_next_cmd(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_route_a_timed(
     session_id: u64,
     generation_id: u64,
+    seq: u64,
+    coalesce: Duration,
     dispatched_at: Instant,
     req: &RouteADecodeRequest,
     sync_reply_tx: &Sender<Vec<NeuralBeamCandidate>>,
     ctx: &mut ActorStepCtx<'_>,
 ) -> bool {
-    // Phase 1: emit fast Tier-1 Route A candidates immediately (0 ms Tier-2 blocking!).
-    let mut out = run_route_a_tier1_only(ctx.reranker, req);
+    let cancel = BeamCancelToken::new(ctx.route_a_seq, seq);
+    if cancel.is_cancelled() {
+        return false;
+    }
+
+    // Optional burst-typing coalesce window: wait briefly before building any MLX graph so rapid
+    // consecutive keystrokes or incomplete mid-syllable states collapse with ZERO CPU/GPU work.
+    if !coalesce.is_zero() {
+        let deadline = dispatched_at + coalesce;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            match ctx.cmd_rx.recv_timeout(remaining) {
+                Ok(next_cmd) => {
+                    ctx.queue.push_back(next_cmd);
+                    if cancel.is_cancelled() {
+                        return false;
+                    }
+                }
+                Err(flume::RecvTimeoutError::Timeout) => break,
+                Err(flume::RecvTimeoutError::Disconnected) => return true,
+            }
+        }
+        if cancel.is_cancelled() {
+            return false;
+        }
+    }
+
+    // Phase 1: emit fast Tier-1 Route A candidates immediately (0 ms Tier-2 blocking!) with
+    // lock-free mid-beam preemption whenever a newer keystroke arrives.
+    let mut out = run_route_a_tier1_only_cancellable(ctx.reranker, req, Some(cancel));
+    if cancel.is_cancelled() {
+        return false;
+    }
     if sync_reply_tx.send(out.clone()).is_err() {
         let elapsed_ms = u64::try_from(dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let _ = ctx.route_a_result_tx.try_send(RouteAResult {
@@ -891,6 +975,8 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
         ActorCmd::RouteATimedOrAsync {
             session_id,
             generation_id,
+            seq,
+            coalesce,
             dispatched_at,
             req,
             sync_reply_tx,
@@ -898,6 +984,8 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
             return execute_route_a_timed(
                 session_id,
                 generation_id,
+                seq,
+                coalesce,
                 dispatched_at,
                 &req,
                 &sync_reply_tx,
@@ -993,6 +1081,8 @@ mod tests {
             ActorCmd::RouteATimedOrAsync {
                 session_id: 1,
                 generation_id: 20,
+                seq: 1,
+                coalesce: Duration::ZERO,
                 dispatched_at: Instant::now(),
                 req: dummy_route_a("nihaoma"),
                 sync_reply_tx: ra_tx,
@@ -1014,5 +1104,14 @@ mod tests {
             }
         ));
         assert!(matches!(&q[2], ActorCmd::Async(j) if j.generation_id == 11));
+    }
+
+    #[test]
+    fn cancel_token_preempts_when_sequence_advances() {
+        let seq = AtomicU64::new(7);
+        let tok = BeamCancelToken::new(&seq, 7);
+        assert!(!tok.is_cancelled());
+        seq.fetch_add(1, Ordering::AcqRel);
+        assert!(tok.is_cancelled());
     }
 }

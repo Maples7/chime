@@ -8,7 +8,10 @@
 //! - Exact BPE marginalization (`logaddexp`) across distinct tokenizations of the same surface,
 //! - Optional right-boundary punctuation closure in `ClosedSentence` mode.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 
@@ -17,6 +20,32 @@ use crate::{
     mlx_backend::{MlxBeamKv, MlxPrefixCache, MlxTransformer},
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
 };
+
+/// Cooperative lock-free preemption token checked between Route A beam steps and rescue passes so
+/// superseded burst keystrokes abort immediately without burning CPU/GPU cycles.
+#[derive(Debug, Clone, Copy)]
+pub struct BeamCancelToken<'a> {
+    latest_seq: &'a AtomicU64,
+    expected_seq: u64,
+}
+
+impl<'a> BeamCancelToken<'a> {
+    /// Creates a new cancellation token bound to `expected_seq`.
+    #[must_use]
+    pub const fn new(latest_seq: &'a AtomicU64, expected_seq: u64) -> Self {
+        Self {
+            latest_seq,
+            expected_seq,
+        }
+    }
+
+    /// Returns `true` as soon as a newer keystroke or commit has superseded `expected_seq`.
+    #[inline]
+    #[must_use]
+    pub fn is_cancelled(self) -> bool {
+        self.latest_seq.load(Ordering::Acquire) != self.expected_seq
+    }
+}
 
 /// A dynamically injected personal or session-recent entity (colleague name, internal project
 /// codename, user-coined phrase) that receives a guaranteed multi-token span edge directly inside
@@ -218,6 +247,14 @@ struct BeamDecodeEnv<'a> {
     is_pinyin_conditioned: bool,
     bcfg: BeamSearchConfig,
     dynamic_entities: &'a [DynamicEntity],
+    cancel: Option<BeamCancelToken<'a>>,
+}
+
+impl BeamDecodeEnv<'_> {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(BeamCancelToken::is_cancelled)
+    }
 }
 
 /// Per-pass options varying between primary decode and on-demand rescue passes.
@@ -718,9 +755,15 @@ fn run_swap_repairs(
     spec: SwapRescueSpec,
 ) {
     for (swap_i, rep) in repairs {
+        if env.is_cancelled() {
+            return;
+        }
         let mut opts = PassOptions::rescue(rep, rep, spec.pass_beam);
         opts.reuse = make_resume_snapshot(primary_out, swap_i.saturating_sub(6), *swap_i);
         let rep_out = decode_constrained_beam_single(env, kv_cache, opts);
+        if env.is_cancelled() {
+            return;
+        }
         let adjusted: Vec<NeuralBeamCandidate> = rep_out
             .cands
             .into_iter()
@@ -754,6 +797,9 @@ fn run_escalation_and_garden_path(
     let bcfg = env.bcfg;
 
     // 1. Adaptive Beam Escalation (all schemes: Full + Xiaohe/Ziranma/Microsoft).
+    if env.is_cancelled() {
+        return;
+    }
     let close_race = primary_out.cands.len() < 2
         || (primary_out.cands[0].score - primary_out.cands[1].score) < 3.0;
     let needs_escalation = is_ppl_catastrophic(primary_out, bcfg)
@@ -765,10 +811,16 @@ fn run_escalation_and_garden_path(
     {
         let opts = PassOptions::rescue(raw_input, lower_input, bcfg.rescue_beam_width);
         let escalated = decode_constrained_beam_single(env, kv_cache, opts);
+        if env.is_cancelled() {
+            return;
+        }
         merge_rescue_out(env, beam_width, primary_out, escalated);
     }
 
     // 1b. Localized Spike-Window Garden-Path Re-Expansion.
+    if env.is_cancelled() {
+        return;
+    }
     if !env.is_pinyin_conditioned
         && (8..=36).contains(&n)
         && beam_width >= bcfg.rescue_beam_width
@@ -788,6 +840,9 @@ fn run_escalation_and_garden_path(
         opts.wide_beam_window = Some((lo, hi));
         opts.reuse = make_resume_snapshot(primary_out, lo, n);
         let escalated = decode_constrained_beam_single(env, kv_cache, opts);
+        if env.is_cancelled() {
+            return;
+        }
         merge_rescue_out(env, beam_width, primary_out, escalated);
     }
 }
@@ -816,8 +871,55 @@ pub fn decode_constrained_beam(
     beam_cache: Option<&mut RouteABeamCache>,
     dynamic_entities: &[DynamicEntity],
 ) -> Vec<NeuralBeamCandidate> {
+    decode_constrained_beam_cancellable(
+        mlx_model,
+        kv_cache,
+        pinyin_index,
+        left_context,
+        app_bundle_id,
+        prefix_ids,
+        lora_scales,
+        closure_token_ids,
+        closure_weight,
+        raw_input,
+        scheme,
+        fuzzy,
+        pangu_spacing,
+        mode,
+        beam_width,
+        is_pinyin_conditioned,
+        beam_cache,
+        dynamic_entities,
+        None,
+    )
+}
+
+/// Cancellable variant of [`decode_constrained_beam`] that checks `cancel` between every byte-step
+/// Metal GPU dispatch and rescue pass so superseded burst keystrokes abort immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_constrained_beam_cancellable(
+    mlx_model: &MlxTransformer,
+    kv_cache: &mut MlxPrefixCache,
+    pinyin_index: &TokenPinyinIndex,
+    left_context: &str,
+    app_bundle_id: &str,
+    prefix_ids: &[u32],
+    lora_scales: &[f32],
+    closure_token_ids: &[u32],
+    closure_weight: f32,
+    raw_input: &str,
+    scheme: ShuangpinScheme,
+    fuzzy: FuzzyConfig,
+    pangu_spacing: bool,
+    mode: ScoringMode,
+    beam_width: usize,
+    is_pinyin_conditioned: bool,
+    beam_cache: Option<&mut RouteABeamCache>,
+    dynamic_entities: &[DynamicEntity],
+    cancel: Option<BeamCancelToken<'_>>,
+) -> Vec<NeuralBeamCandidate> {
     let n = raw_input.len();
-    if n == 0 || beam_width == 0 {
+    if n == 0 || beam_width == 0 || cancel.is_some_and(BeamCancelToken::is_cancelled) {
         return Vec::new();
     }
 
@@ -844,6 +946,7 @@ pub fn decode_constrained_beam(
         is_pinyin_conditioned,
         bcfg,
         dynamic_entities,
+        cancel,
     };
 
     let primary_reuse = match beam_cache
@@ -865,6 +968,9 @@ pub fn decode_constrained_beam(
             reuse: primary_reuse,
         },
     );
+    if env.is_cancelled() {
+        return Vec::new();
+    }
 
     let is_strict_canonical = scheme == ShuangpinScheme::Full
         && n >= 4
@@ -880,6 +986,9 @@ pub fn decode_constrained_beam(
         beam_width,
         is_strict_canonical,
     );
+    if env.is_cancelled() {
+        return Vec::new();
+    }
     run_canonical_typo_rescue(
         &env,
         kv_cache,
@@ -889,6 +998,9 @@ pub fn decode_constrained_beam(
         beam_width,
         is_strict_canonical,
     );
+    if env.is_cancelled() {
+        return Vec::new();
+    }
 
     run_non_canonical_rescues(
         &env,
@@ -899,6 +1011,9 @@ pub fn decode_constrained_beam(
         beam_width,
         is_strict_canonical,
     );
+    if env.is_cancelled() {
+        return Vec::new();
+    }
 
     primary_out.cands
 }
@@ -940,6 +1055,9 @@ fn run_non_canonical_rescues(
     }
 
     // 4. Mixed Full-Pinyin + Jianpin (半简拼) Recovery.
+    if env.is_cancelled() {
+        return;
+    }
     let has_apostrophe_initial = raw_input.contains('\'')
         && lower_input
             .split('\'')
@@ -1040,9 +1158,12 @@ fn run_canonical_typo_rescue(
         make_resume_snapshot(primary_out, lo.saturating_sub(6), n)
     });
     let rescue_out = decode_constrained_beam_single(env, kv_cache, opts);
+    if env.is_cancelled() {
+        return;
+    }
     merge_rescue_out(env, beam_width, primary_out, rescue_out);
 
-    if is_strict_canonical && is_distressed(primary_out, bcfg) {
+    if !env.is_cancelled() && is_strict_canonical && is_distressed(primary_out, bcfg) {
         let (win_lo, win_hi) = neighbor_window.unwrap_or((0, n));
         let spike_lo = primary_out.top_spike1.start.max(win_lo);
         let spike_hi = primary_out.top_spike1.end.min(win_hi);
@@ -1087,6 +1208,7 @@ fn decode_constrained_beam_single(
         is_pinyin_conditioned,
         bcfg,
         dynamic_entities,
+        cancel,
     } = env;
     let PassOptions {
         raw_input,
@@ -1108,6 +1230,9 @@ fn decode_constrained_beam_single(
         saved_outgoing: None,
         saved_root_kv: None,
     };
+    if cancel.is_some_and(BeamCancelToken::is_cancelled) {
+        return empty_out();
+    }
     let n = raw_input.len();
 
     // Exact Bayesian Left-Boundary Token Healing (`P(B | A, C) = P(AB | C) / P(A | C)`):
@@ -1170,6 +1295,9 @@ fn decode_constrained_beam_single(
         (rkv, rlps.to_vec())
     };
     let root_lps: &[f32] = &root_lps_owned;
+    if cancel.is_some_and(BeamCancelToken::is_cancelled) {
+        return empty_out();
+    }
 
     let mut token_edges = pinyin_index.build_token_lattice_with_config(
         raw_input,
@@ -1534,6 +1662,9 @@ fn decode_constrained_beam_single(
     };
 
     for pos in start_pos..=n {
+        if cancel.is_some_and(BeamCancelToken::is_cancelled) {
+            return empty_out();
+        }
         if buckets[pos].is_empty() || !can_reach_end[pos] {
             continue;
         }
@@ -1602,6 +1733,9 @@ fn decode_constrained_beam_single(
         }
 
         if pos == n {
+            if cancel.is_some_and(BeamCancelToken::is_cancelled) {
+                return empty_out();
+            }
             let need_closure =
                 eff_closure_weight > 0.0 && !closure_token_ids.is_empty() && !active.is_empty();
             if need_closure {

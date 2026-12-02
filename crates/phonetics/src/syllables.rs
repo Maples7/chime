@@ -81,6 +81,25 @@ pub fn is_valid_syllable(s: &str) -> bool {
     lookup_syllable(s).is_some()
 }
 
+/// Returns `true` if `s` is a non-empty strict prefix of at least one canonical Mandarin Pinyin
+/// syllable (e.g. `"zh"`, `"zho"`, `"zhon"`, `"tia"`, `"xua"`, `"qion"`, `"g"`).
+#[must_use]
+pub fn is_proper_syllable_prefix(s: &str) -> bool {
+    if s.is_empty() || s.len() >= 6 {
+        return false;
+    }
+    let idx = CANONICAL_SYLLABLES.partition_point(|&syl| syl < s);
+    for &cand in CANONICAL_SYLLABLES.get(idx..).into_iter().flatten().take(2) {
+        if cand.len() > s.len() && cand.starts_with(s) {
+            return true;
+        }
+        if !cand.starts_with(s) {
+            break;
+        }
+    }
+    false
+}
+
 /// Resolves a [`SyllableId`] back to its canonical string slice.
 #[must_use]
 pub fn canonical_syllable(id: SyllableId) -> &'static str {
