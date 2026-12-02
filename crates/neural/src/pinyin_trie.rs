@@ -580,11 +580,13 @@ impl TokenPinyinIndex {
             scheme == ShuangpinScheme::Full && can_segment_strict_orthography(&lower);
 
         // Pre-mark byte spans covered by exact curated non-Pinyin tech/English words (`len >= 5`,
-        // plus 4-letter curated non-Pinyin terms without adjacent duplicate letters such as
-        // `qwen`, `rust`, `grpc`, `http`, `json`, `toml`, `yaml`, `cuda`, `llvm`, `wasm`) so
-        // motor-typo & mixed-jianpin CJK recovery never invents bogus Chinese (`q'wen -> 请问`,
-        // `ob -> bo -> 博士点`) directly over an exact non-Pinyin tech word, without blocking
-        // repeat typos inside Pinyin (`shuruffa` overlapping `ruff`).
+        // 4-letter curated non-Pinyin terms without adjacent duplicate letters such as `qwen`,
+        // `rust`, `grpc`, `http`, `json`, `toml`, `yaml`, `cuda`, `llvm`, `wasm`, and — ONLY when
+        // the full buffer is NOT canonical Pinyin — unambiguous 3-letter non-Pinyin tech terms
+        // such as `gpu`, `mlx`, `npm`, `vim`, `jwt`, `dns`, `aws`, `ram`, `bun`, `mac` on clean
+        // local boundaries) so motor-typo & mixed-jianpin CJK recovery never invents bogus Chinese
+        // (`gpu -> 狗`, `mlx -> 目录下`, `npm -> 屏幕`, `q'wen -> 请问`, `ob -> bo -> 博士点`)
+        // directly over an exact non-Pinyin tech word.
         let mut in_non_pinyin_en = vec![false; n];
         if scheme == ShuangpinScheme::Full {
             for s in 0..n {
@@ -603,6 +605,25 @@ impl TokenPinyinIndex {
                         && (self.en_multi.contains_key(sl)
                             || self.en_canonical_case.contains_key(sl))
                         && !can_segment_exact(sl)
+                    {
+                        for flag in &mut in_non_pinyin_en[s..e] {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+            if !full_is_canonical {
+                for s in 0..n.saturating_sub(2) {
+                    let e = s + 3;
+                    if !bytes[s..e].iter().all(u8::is_ascii_alphabetic) {
+                        continue;
+                    }
+                    let sl = &lower[s..e];
+                    if is_unambiguous_short_tech_english(sl)
+                        && !can_segment_exact(sl)
+                        && has_local_left_boundary(&lower, s, &in_non_pinyin_en)
+                        && has_local_right_boundary(&lower, e, &in_non_pinyin_en)
+                        && !straddles_canonical_pinyin(&lower, s, e)
                     {
                         for flag in &mut in_non_pinyin_en[s..e] {
                             *flag = true;
@@ -880,13 +901,15 @@ impl TokenPinyinIndex {
                     } else if let Some(tids) = self.en_exact.get(slice) {
                         let is_embedded_lower =
                             !(start == 0 && end == n) && &raw_input[start..end] == slice;
-                        let on_syl_boundary = start == 0
-                            || !bytes[start - 1].is_ascii_alphabetic()
-                            || can_segment_exact(&lower[..start]);
+                        let on_syl_boundary =
+                            has_local_left_boundary(&lower, start, &in_non_pinyin_en);
                         let is_short_tech = on_syl_boundary
                             && is_unambiguous_short_tech_english(slice)
-                            && !can_segment_exact(slice);
-                        let en_pen = if is_known_tech || is_short_tech {
+                            && !can_segment_exact(slice)
+                            && !straddles_canonical_pinyin(&lower, start, end);
+                        let en_pen = if is_short_tech && !full_is_canonical {
+                            0.85
+                        } else if is_known_tech || is_short_tech {
                             0.35
                         } else if slice.len() <= 2 && lookup_syllable(slice).is_some() {
                             -2.80
@@ -1257,6 +1280,62 @@ fn is_unambiguous_short_tech_english(slice: &str) -> bool {
             | "iam"
             | "kms"
     )
+}
+
+/// Returns `true` when byte offset `start` sits on a valid local syllable / word boundary (either
+/// start of input, after an apostrophe/non-letter, immediately after a protected non-Pinyin
+/// English span, or immediately preceded by a valid canonical Mandarin syllable).
+fn has_local_left_boundary(lower: &str, start: usize, in_non_pinyin_en: &[bool]) -> bool {
+    let bytes = lower.as_bytes();
+    if start == 0 || !bytes[start - 1].is_ascii_alphabetic() || in_non_pinyin_en[start - 1] {
+        return true;
+    }
+    let max_back = start.min(6);
+    for len in 1..=max_back {
+        if lookup_syllable(&lower[start - len..start]).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when byte offset `end` sits on a valid local syllable / word boundary (either
+/// end of input, before an apostrophe/non-letter, immediately before a protected non-Pinyin
+/// English span, or immediately followed by a valid canonical Mandarin syllable).
+fn has_local_right_boundary(lower: &str, end: usize, in_non_pinyin_en: &[bool]) -> bool {
+    let bytes = lower.as_bytes();
+    let n = bytes.len();
+    if end >= n || !bytes[end].is_ascii_alphabetic() || in_non_pinyin_en[end] {
+        return true;
+    }
+    let max_fwd = (n - end).min(6);
+    for len in 1..=max_fwd {
+        if lookup_syllable(&lower[end..end + len]).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `lower[s..e]` straddles a canonical Pinyin split across its right boundary
+/// (e.g., `bun` inside `buneng` = `bu + neng`, `mac` inside `mache` = `ma + che`) so 3-letter
+/// short-English protection never breaks valid Chinese Pinyin words.
+fn straddles_canonical_pinyin(lower: &str, s: usize, e: usize) -> bool {
+    let n = lower.len();
+    if e >= n {
+        return false;
+    }
+    for m in (s + 1)..e {
+        if lookup_syllable(&lower[s..m]).is_some() {
+            let max_fwd = (n - m).min(6);
+            for len in (e - m + 1)..=max_fwd {
+                if lookup_syllable(&lower[m..m + len]).is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

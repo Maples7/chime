@@ -7,8 +7,14 @@ domain_tech_words:
   - surface: "锁粒度"
     pinyin: "suo li du"
     beam_hint: true
+  - surface: "细粒度锁"
+    pinyin: "xi li du suo"
+    beam_hint: true
   - surface: "细粒度"
     pinyin: "xi li du"
+    beam_hint: true
+  - surface: "粗粒度锁"
+    pinyin: "cu li du suo"
     beam_hint: true
   - surface: "粗粒度"
     pinyin: "cu li du"
@@ -198,6 +204,8 @@ domain_tech_words:
     pinyin: "fu zai yin zi"
   - surface: "动态规划"
     pinyin: "dong tai gui hua"
+  - surface: "梅尔频率倒谱"
+    pinyin: "mei er pin lv dao pu"
   - surface: "梅尔频率"
     pinyin: "mei er pin lv"
   - surface: "声学模型"

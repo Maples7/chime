@@ -42,7 +42,93 @@ const FILLER_DEL_MIN_MARGIN: f32 = 0.60;
 /// independently, moderate-confidence `DEL` near a filler (`"希望呃，就是"` -> `"希"`, `"看一下呃"`
 /// -> `"看一"`) rips two-character words in half unless content deletions require high confidence.
 const CONTENT_DEL_MIN_MARGIN: f32 = 2.20;
+/// Minimum logit margin `logit(DEL) - logit(KEEP)` required for the weaker character of an
+/// adjacent 2-character spoken discourse filler (`就是`/`然后`/`那个`/`这个`) when the stronger
+/// character already clears [`CONTENT_DEL_MIN_MARGIN`], preventing non-autoregressive margin
+/// cliffs from tearing `"就是"` into `"" + "是"`.
+const DISCOURSE_PAIR_MIN_MARGIN: f32 = 1.20;
 const ACT_KEEP: i32 = 0;
+
+fn is_two_char_discourse_filler(a: &str, b: &str) -> bool {
+    matches!((a, b), ("就", "是") | ("然", "后") | ("那" | "这", "个"))
+}
+
+/// Converts raw per-atom `KEEP`/`DEL` logits into span-coherent deletion decisions:
+/// 1. Requires `FILLER_DEL_MIN_MARGIN` for single hesitation fillers (`呃`/`嗯`/…) and
+///    `CONTENT_DEL_MIN_MARGIN` for general content atoms.
+/// 2. Keeps 2-character spoken discourse fillers (`就是`/`然后`/`那个`/`这个`) atomic when both
+///    characters predict `DEL`, one clears `CONTENT_DEL_MIN_MARGIN`, and the other clears
+///    `DISCOURSE_PAIR_MIN_MARGIN` — preventing `"同时又不是，呃，就是很多"` ->
+///    `"同时又不是是很多"`.
+/// 3. Never rips a repeated 2-character unit `AB AB` (`一个一个`) into an orphaned `B` (`个长文`):
+///    if the first `AB` is deleted and the second `AB` has `[DEL, KEEP]`, restores the second `A`
+///    so the surviving unit stays intact (`一个长文`).
+fn apply_coherent_del_margins(atoms: &[String], raw_acts: &[i32], act_logits: &[f32]) -> Vec<i32> {
+    let n = atoms.len().min(raw_acts.len());
+    let mut acts: Vec<i32> = (0..n)
+        .map(|i| {
+            let act = raw_acts[i];
+            if act == ACT_DEL {
+                let atom_str = atoms[i].as_str();
+                let is_punct = atom_str.chars().count() == 1
+                    && atom_str.chars().next().is_some_and(is_punct_char);
+                if !is_punct
+                    && let (Some(&k_lg), Some(&d_lg)) =
+                        (act_logits.get(i * 4), act_logits.get(i * 4 + 1))
+                {
+                    let min_margin = if is_spoken_hesitation_atom(atom_str) {
+                        FILLER_DEL_MIN_MARGIN
+                    } else {
+                        CONTENT_DEL_MIN_MARGIN
+                    };
+                    if d_lg - k_lg < min_margin {
+                        return ACT_KEEP;
+                    }
+                }
+            }
+            act
+        })
+        .collect();
+
+    // Atomic 2-character discourse filler hysteresis (`就是` / `然后` / `那个` / `这个`).
+    for i in 0..n.saturating_sub(1) {
+        if raw_acts[i] == ACT_DEL
+            && raw_acts[i + 1] == ACT_DEL
+            && (acts[i] == ACT_DEL) != (acts[i + 1] == ACT_DEL)
+            && is_two_char_discourse_filler(&atoms[i], &atoms[i + 1])
+            && let (Some(&k0), Some(&d0), Some(&k1), Some(&d1)) = (
+                act_logits.get(i * 4),
+                act_logits.get(i * 4 + 1),
+                act_logits.get((i + 1) * 4),
+                act_logits.get((i + 1) * 4 + 1),
+            )
+        {
+            let m0 = d0 - k0;
+            let m1 = d1 - k1;
+            if m0.max(m1) >= CONTENT_DEL_MIN_MARGIN && m0.min(m1) >= DISCOURSE_PAIR_MIN_MARGIN {
+                acts[i] = ACT_DEL;
+                acts[i + 1] = ACT_DEL;
+            }
+        }
+    }
+
+    // Repeated 2-character unit integrity (`一个一个长文` -> `一个长文`, never `个长文`).
+    for i in 0..n.saturating_sub(3) {
+        if atoms[i] == atoms[i + 2]
+            && atoms[i + 1] == atoms[i + 3]
+            && atoms[i].chars().all(is_cjk)
+            && atoms[i + 1].chars().all(is_cjk)
+            && acts[i] == ACT_DEL
+            && acts[i + 1] == ACT_DEL
+            && acts[i + 2] == ACT_DEL
+            && acts[i + 3] == ACT_KEEP
+        {
+            acts[i + 2] = ACT_KEEP;
+        }
+    }
+
+    acts
+}
 
 fn is_spoken_hesitation_atom(atom: &str) -> bool {
     matches!(
@@ -528,33 +614,12 @@ impl BidirEditTagger {
             .iter()
             .map(|&v| v.cast_signed())
             .collect();
-        let mut acts: Vec<i32> = act_pred
+        let raw_acts: Vec<i32> = act_pred
             .as_slice::<u32>()
             .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                let act = v.cast_signed();
-                if act == ACT_DEL {
-                    let atom_str = atoms.get(i).map_or("", String::as_str);
-                    let is_punct = atom_str.chars().count() == 1
-                        && atom_str.chars().next().is_some_and(is_punct_char);
-                    if !is_punct
-                        && let (Some(&k_lg), Some(&d_lg)) =
-                            (act_logits.get(i * 4), act_logits.get(i * 4 + 1))
-                    {
-                        let min_margin = if is_spoken_hesitation_atom(atom_str) {
-                            FILLER_DEL_MIN_MARGIN
-                        } else {
-                            CONTENT_DEL_MIN_MARGIN
-                        };
-                        if d_lg - k_lg < min_margin {
-                            return ACT_KEEP;
-                        }
-                    }
-                }
-                act
-            })
+            .map(|&v| v.cast_signed())
             .collect();
+        let mut acts = apply_coherent_del_margins(&atoms, &raw_acts, act_logits);
         guard_non_filler_content_deletions(draft, &atoms, &mut acts);
         // Multi-modal prosody boundary invariant: Pass-1 ASR hears rising intonation & pauses,
         // whereas text-only `BidirEditTagger` does not. Deleting an acoustic sentence boundary
@@ -608,7 +673,7 @@ impl BidirEditTagger {
         let reconstructed = apply_structural_post_invariants(
             draft,
             &atoms,
-            reconstruct_from_tags(&atoms, &acts, &pncs, &ptrs, capped_ents),
+            &reconstruct_from_tags(&atoms, &acts, &pncs, &ptrs, capped_ents),
         );
         Ok(EditTagDecision::Append(reconstructed))
     }
@@ -811,22 +876,126 @@ fn needs_ascii_space(prev: &str, nxt: &str) -> bool {
     p_end.is_ascii_alphanumeric() && n_beg.is_ascii_alphanumeric()
 }
 
-/// General cross-script acoustic grounding invariant for `SUB_B..SUB_I` entity replacement:
-/// prevents a pure-CJK span (e.g. demonstrative `"那个"`) from being overwritten by an unrelated
-/// pure-ASCII entity (e.g. `"postmortem"`) unless the span actually shares cross-lingual phonetic
-/// grounding with that entity (e.g. `"卡购"` <-> `"cargo"`, `"可拉得"` <-> `"clade"`).
-fn is_sub_span_grounded(span_atoms: &[String], entity: &str) -> bool {
-    let span_has_ascii = span_atoms
-        .iter()
-        .any(|a| a.chars().any(|c| c.is_ascii_alphanumeric()));
-    let entity_has_cjk = entity.chars().any(is_cjk);
-    if span_has_ascii || entity_has_cjk {
-        return true;
+fn is_spoken_or_ascii_digit(c: char) -> bool {
+    c.is_ascii_digit()
+        || matches!(
+            c,
+            '零' | '〇'
+                | '一'
+                | '二'
+                | '两'
+                | '三'
+                | '四'
+                | '五'
+                | '六'
+                | '七'
+                | '八'
+                | '九'
+                | '十'
+                | '百'
+                | '千'
+        )
+}
+
+fn ascii_levenshtein(a: &[u8], b: &[u8]) -> usize {
+    let m = b.len();
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut curr = vec![0usize; m + 1];
+    for (i, &ac) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
     }
+    prev[m]
+}
+
+fn phonetic_initial_group(b: u8) -> u8 {
+    match b {
+        b'c' | b'k' | b'q' => b'k',
+        b's' | b'z' => b's',
+        b'f' | b'v' => b'f',
+        b'i' | b'y' => b'i',
+        other => other,
+    }
+}
+
+/// Universal acoustic & lexical grounding invariant for `SUB_B..SUB_I` entity replacement:
+/// 1. **Digit preservation**: if `span_atoms` contains spoken or Arabic digits (`idea三八`, `I D
+///    R三八零`, `a一百`), `entity` MUST contain an ASCII digit (`IDEA-380`, `A100`) — never
+///    overwrite a numeric identifier with a digit-less word (`Please`, `In`).
+/// 2. **Cross-script & ASCII grounding**: pure-CJK spans require phonetic match (`卡购` <->
+///    `cargo`, `可拉得` <-> `clade`); ASCII spans replaced by pure-ASCII entities require exact
+///    compacted equality (`post mortem` <-> `postmortem`, `ML Training`), phonetic RAG match
+///    (`a一百` <-> `A100`, `Laria` <-> `Lyria`), or high lexical similarity (`>= 0.55` with
+///    matching initial phonetic class) — structurally blocking `idea` -> `Please` and `I D R` ->
+///    `In`.
+fn is_sub_span_grounded(span_atoms: &[String], entity: &str) -> bool {
     let joined: String = span_atoms.iter().map(String::as_str).collect();
     if joined.is_empty() {
         return false;
     }
+    let entity_has_cjk = entity.chars().any(is_cjk);
+    // Invariant 1: never drop spoken or Arabic digits when replacing with a digit-less ASCII word.
+    let span_has_digit = joined.chars().any(is_spoken_or_ascii_digit);
+    let entity_has_digit = entity
+        .chars()
+        .any(|c| c.is_ascii_digit() || is_spoken_or_ascii_digit(c));
+    if span_has_digit && !entity_has_digit && !entity_has_cjk {
+        return false;
+    }
+    if entity_has_cjk {
+        return true;
+    }
+
+    let span_has_ascii = span_atoms
+        .iter()
+        .any(|a| a.chars().any(|c| c.is_ascii_alphanumeric()));
+    if span_has_ascii {
+        let span_alnum: String = joined
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let ent_alnum: String = entity
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if !span_alnum.is_empty() && span_alnum == ent_alnum {
+            return true;
+        }
+        if !PhoneticMemoryIndex::from_terms([entity])
+            .retrieve_for_draft(&joined, 1)
+            .is_empty()
+        {
+            return true;
+        }
+        if !span_alnum.is_empty() && !ent_alnum.is_empty() {
+            let a = span_alnum.as_bytes();
+            let b = ent_alnum.as_bytes();
+            let max_len = a.len().max(b.len());
+            let is_two_char_swap = a.len() == 2 && b.len() == 2 && a[0] == b[1] && a[1] == b[0];
+            if is_two_char_swap {
+                return true;
+            }
+            if max_len >= 3 {
+                let dist = ascii_levenshtein(a, b);
+                // High overall lexical similarity (`>= 75%`, e.g. `lmtraining` <-> `mltraining`),
+                // or moderate similarity (`>= 55%`) with matching initial phonetic group.
+                if dist * 4 <= max_len
+                    || (phonetic_initial_group(a[0]) == phonetic_initial_group(b[0])
+                        && dist * 20 <= max_len * 9)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     !PhoneticMemoryIndex::from_terms([entity])
         .retrieve_for_draft(&joined, 1)
         .is_empty()
@@ -973,18 +1142,361 @@ pub fn reconstruct_from_tags(
     out.concat()
 }
 
+fn is_sentence_boundary(c: char) -> bool {
+    matches!(c, '。' | '？' | '！' | '.' | '?' | '!')
+}
+
+fn is_clause_pause(c: char) -> bool {
+    matches!(c, '，' | ',' | '、' | '；' | ';')
+}
+
+/// Retracts structurally framed spoken parallel self-repairs that text-only 6-layer edit taggers
+/// miss when the repair cue is a high-frequency negation word (`不是，` / `不对，` / `说错了，`),
+/// such as:
+/// - `"在不同的输入法下面不是，不同的字体下面"` -> `"在不同的字体下面"` (shared prefix `"不同的"`
+///   + shared suffix `"下面"`)
+/// - `"在Mac上面不是，在iPhone上面"` -> `"在iPhone上面"` (shared prefix `"在"` + shared suffix
+///   `"上面"`)
+/// - `"输入法下面不是，字体下面"` -> `"字体下面"` (shared suffix `"下面"`, short 1..=4 char slot)
+/// - `"Python的不是Python，是Rust的"` / `"crime的不是crime，是Chime的"` -> `"Rust的"` / `"Chime的"`
+///   (explicit `X [的]? [，]? 不是 X [，]? 是 Y` self-correction frame)
+///
+/// Strictly requires a clause pause immediately after the repair marker (or explicit `X 不是 X 是`)
+/// AND a non-trivial shared structural frame so ordinary negations (`"我不是这么说的"`,
+/// `"同时又不是，就是很多..."`, `"他不是，我才是"`, `"这不是，这是另一个"`,
+/// `"重点不是这个，重点是那个"`) are never touched.
+#[allow(clippy::too_many_lines)]
+fn retract_parallel_self_repairs(input: &str) -> String {
+    const CUES: [&[char]; 6] = [
+        &['说', '错', '了'],
+        &['搞', '错', '了'],
+        &['说', '错'],
+        &['搞', '错'],
+        &['不', '对'],
+        &['不', '是'],
+    ];
+    let mut chars: Vec<char> = input.chars().collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let n = chars.len();
+        // Pass 1: explicit `X [的]? [，]? 不是 X [，]? 是 Y` spoken self-correction
+        // (`Python的不是Python，是Rust的`, `F1不是F1，是Fn`, `crime的不是crime，是Chime的`).
+        let mut p = 0;
+        while p + 4 < n {
+            if chars[p] == '不' && chars[p + 1] == '是' {
+                let mut left_end = p;
+                while left_end > 0 && is_clause_pause(chars[left_end - 1]) {
+                    left_end -= 1;
+                }
+                let left_core_end = if left_end > 0 && chars[left_end - 1] == '的' {
+                    left_end - 1
+                } else {
+                    left_end
+                };
+                let after_bushi = p + 2;
+                let max_x = left_core_end.min(10).min(n.saturating_sub(after_bushi + 1));
+                let mut matched_span: Option<(usize, usize)> = None;
+                for x_len in (1..=max_x).rev() {
+                    let x_start = left_core_end - x_len;
+                    let x_left = &chars[x_start..left_core_end];
+                    if x_left
+                        .iter()
+                        .any(|&c| is_clause_pause(c) || is_sentence_boundary(c))
+                    {
+                        continue;
+                    }
+                    // For single-char X, require ASCII or digit (avoid false hit on `这`/`那`).
+                    if x_len == 1 && !x_left[0].is_ascii_alphanumeric() {
+                        continue;
+                    }
+                    let x_right_end = after_bushi + x_len;
+                    if x_right_end < n
+                        && chars[after_bushi..x_right_end]
+                            .iter()
+                            .zip(x_left.iter())
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    {
+                        let mut shi_pos = x_right_end;
+                        while shi_pos < n && is_clause_pause(chars[shi_pos]) {
+                            shi_pos += 1;
+                        }
+                        if shi_pos + 1 < n && chars[shi_pos] == '是' {
+                            matched_span = Some((x_start, shi_pos + 1));
+                            break;
+                        }
+                    }
+                }
+                if let Some((start, end)) = matched_span {
+                    chars.drain(start..end);
+                    changed = true;
+                    break;
+                }
+            }
+            p += 1;
+        }
+        if changed {
+            continue;
+        }
+
+        let mut pos = 0;
+        while pos < n {
+            let matched_after = CUES.iter().find_map(|&cue| {
+                let cue_end = pos + cue.len();
+                if cue_end < n && chars[pos..cue_end] == *cue && is_clause_pause(chars[cue_end]) {
+                    Some(cue_end + 1)
+                } else {
+                    None
+                }
+            });
+            let Some(after_start) = matched_after else {
+                pos += 1;
+                continue;
+            };
+            // Skip any trailing pause right before the cue (and optional vocal cue prefix like
+            // `哦`/`哎` immediately before `不是`/`不对`).
+            let mut left_end = pos;
+            while left_end > 0 && is_clause_pause(chars[left_end - 1]) {
+                left_end -= 1;
+            }
+            if left_end > 0 && matches!(chars[left_end - 1], '哦' | '哎' | '啊' | '嗯' | '呃')
+            {
+                let before_interj = left_end - 1;
+                if before_interj == 0 || is_clause_pause(chars[before_interj - 1]) {
+                    left_end = before_interj;
+                    while left_end > 0 && is_clause_pause(chars[left_end - 1]) {
+                        left_end -= 1;
+                    }
+                }
+            }
+            let after_slice = &chars[after_start..];
+            if left_end == 0 || after_slice.is_empty() {
+                pos = after_start;
+                continue;
+            }
+            // Limit search strictly to the current sentence (never cross `。`/`？`/`！`) and a
+            // bounded retraction window (`<= 18` chars).
+            let sent_start = (0..left_end)
+                .rev()
+                .find(|&k| is_sentence_boundary(chars[k]))
+                .map_or(0, |k| k + 1);
+            let win_start = sent_start.max(left_end.saturating_sub(18));
+
+            let after_sent_end = after_slice
+                .iter()
+                .position(|&c| is_sentence_boundary(c))
+                .unwrap_or(after_slice.len());
+            let after_sent = &after_slice[..after_sent_end];
+
+            // Find the best retraction anchor `s in win_start..left_end` maximizing total shared
+            // structural frame length `(prefix_len + suffix_len)`, breaking ties by closest `s`.
+            let mut best: Option<(usize, usize)> = None; // (frame_score, start_idx)
+            for s in win_start..left_end {
+                let retracted = &chars[s..left_end];
+                if retracted.is_empty() || is_clause_pause(retracted[0]) {
+                    continue;
+                }
+                let prefix_len = retracted
+                    .iter()
+                    .zip(after_sent.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+
+                // Measure longest shared suffix `suf_len >= 1` between the end of `retracted` and
+                // a matching anchor inside `after_sent[prefix_len..]` after a non-empty replaced
+                // slot (`1..=8` chars).
+                let rem_left = &retracted[prefix_len..];
+                let mut best_suffix_len = 0usize;
+                if !rem_left.is_empty() {
+                    let max_suf = rem_left.len().saturating_sub(1).min(6);
+                    for suf_len in (1..=max_suf).rev() {
+                        let suf = &rem_left[rem_left.len() - suf_len..];
+                        if suf.iter().any(|&c| is_clause_pause(c)) {
+                            continue;
+                        }
+                        let left_slot_len = rem_left.len() - suf_len;
+                        if !(1..=8).contains(&left_slot_len) {
+                            continue;
+                        }
+                        let search_lo = prefix_len + 1;
+                        let search_hi =
+                            (prefix_len + 8).min(after_sent.len().saturating_sub(suf_len));
+                        let found_after = search_lo <= search_hi
+                            && (search_lo..=search_hi).any(|k| {
+                                let after_slot = &after_sent[prefix_len..k];
+                                !after_slot.iter().any(|&c| is_clause_pause(c))
+                                    && after_slot != &rem_left[..left_slot_len]
+                                    && &after_sent[k..k + suf_len] == suf
+                            });
+                        if found_after {
+                            best_suffix_len = suf_len;
+                            break;
+                        }
+                    }
+                }
+
+                let frame_score = prefix_len + best_suffix_len;
+                let has_internal_comma = retracted.iter().any(|&c| is_clause_pause(c));
+                let valid = if prefix_len >= 2 {
+                    // Strong shared prefix (`不同的输入法下面` / `不同的字体下面`, `明天下午三点`
+                    // / `明天下午四点半`).
+                    !has_internal_comma
+                        && (rem_left.is_empty()
+                            || after_sent.len() > prefix_len
+                                && &after_sent
+                                    [prefix_len..after_sent.len().min(prefix_len + rem_left.len())]
+                                    != rem_left)
+                } else if prefix_len == 1 && best_suffix_len >= 1 && frame_score >= 2 {
+                    // Shared prefix + suffix frame (`在Mac上面` / `在iPhone上面`, `把宽度改大` /
+                    // `把高度改大`).
+                    !has_internal_comma
+                } else if prefix_len == 0 && best_suffix_len >= 2 {
+                    // Pure shared suffix frame (`输入法下面不是，字体下面`): require starting on a
+                    // clause boundary (never chop a word like `输入|法下面` in half!), a short
+                    // `1..=4` char slot on the left, and no internal pause.
+                    let at_clause_start = s == sent_start || is_clause_pause(chars[s - 1]);
+                    let left_slot_len = retracted.len().saturating_sub(best_suffix_len);
+                    at_clause_start && !has_internal_comma && (1..=4).contains(&left_slot_len)
+                } else {
+                    false
+                };
+
+                if valid {
+                    let better = match best {
+                        None => true,
+                        Some((best_score, best_s)) => {
+                            frame_score > best_score || (frame_score == best_score && s > best_s)
+                        }
+                    };
+                    if better {
+                        best = Some((frame_score, s));
+                    }
+                }
+            }
+
+            if let Some((_, retract_start)) = best {
+                chars.drain(retract_start..after_start);
+                changed = true;
+                break;
+            }
+            pos = after_start;
+        }
+    }
+    chars.into_iter().collect()
+}
+
+/// Ensures script-consistent punctuation and standard English spacing:
+/// 1. In pure-Latin/English utterances (`0` CJK chars), maps all full-width CJK punctuation
+///    (`，。？！；：、“”‘’（）`) to ASCII so Chinese commas never leak into English prose
+///    (`clickhouse，for the work，they do so` -> `clickhouse, for the work, they do so`).
+/// 2. In mixed Chinese-English utterances, converts full-width `，`/`；`/`、` strictly inside
+///    multi-word ASCII-only English runs (`>= 3` ASCII words around it with zero CJK) to ASCII `, `
+///    while keeping Chinese punctuation around CJK text untouched.
+/// 3. Inserts a single space after ASCII `,`/`?`/`!`/`;` before an ASCII letter and after `.`
+///    following a multi-char word or closing quote/paren before a `TitleCase` sentence start
+///    (`"yes".Although` -> `"yes". Although`), preserving decimals, versions, filenames, domains,
+///    and acronyms (`v0.27`, `agents.md`, `core.imedict`, `U.S.`).
+#[must_use]
+pub(crate) fn normalize_script_punctuation_and_spacing(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let has_cjk = input.chars().any(is_cjk);
+    let mut chars: Vec<char> = input.chars().collect();
+
+    if has_cjk {
+        // Mixed CJK-English: normalize full-width `，`/`；`/`、` only when strictly flanked by
+        // ASCII words inside an English-only sub-clause (`>= 3` ASCII words, 0 CJK).
+        let n = chars.len();
+        for i in 1..n.saturating_sub(1) {
+            if !matches!(chars[i], '，' | '；' | '、') {
+                continue;
+            }
+            let prev_ascii =
+                chars[i - 1].is_ascii_alphanumeric() || matches!(chars[i - 1], '"' | '\'' | ')');
+            let next_ascii = chars[i + 1].is_ascii_alphabetic()
+                || (chars[i + 1] == ' ' && i + 2 < n && chars[i + 2].is_ascii_alphabetic());
+            if !prev_ascii || !next_ascii {
+                continue;
+            }
+            // Scan outward to nearest sentence boundary or CJK character.
+            let mut l = i;
+            while l > 0 && !is_cjk(chars[l - 1]) && !is_sentence_boundary(chars[l - 1]) {
+                l -= 1;
+            }
+            let mut r = i + 1;
+            while r < n && !is_cjk(chars[r]) && !is_sentence_boundary(chars[r]) {
+                r += 1;
+            }
+            let span: String = chars[l..r].iter().collect();
+            let ascii_words = span
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|w| !w.is_empty())
+                .count();
+            if ascii_words >= 3 {
+                chars[i] = if chars[i] == '；' { ';' } else { ',' };
+            }
+        }
+    } else {
+        for ch in &mut chars {
+            *ch = match *ch {
+                '，' | '、' => ',',
+                '。' => '.',
+                '？' => '?',
+                '！' => '!',
+                '；' => ';',
+                '：' => ':',
+                '“' | '”' => '"',
+                '‘' | '’' => '\'',
+                '（' => '(',
+                '）' => ')',
+                other => other,
+            };
+        }
+    }
+
+    // Standard English post-punctuation spacing.
+    let mut out = String::with_capacity(input.len() + 16);
+    let n = chars.len();
+    for i in 0..n {
+        let ch = chars[i];
+        out.push(ch);
+        if i + 1 >= n {
+            continue;
+        }
+        let nxt = chars[i + 1];
+        if matches!(ch, ',' | '?' | '!' | ';') && nxt.is_ascii_alphabetic() {
+            out.push(' ');
+        } else if ch == '.' && nxt.is_ascii_uppercase() {
+            // Insert space after `.` only when preceded by a multi-char ASCII word (`>= 2`
+            // alnum) or closing quote/paren (`"`, `'`, `)`) and followed by a TitleCase word
+            // (`Uppercase` + `lowercase`, e.g. `"yes".Although` -> `"yes". Although`), so
+            // acronyms (`U.S.`), versions (`v0.27`), and filenames (`agents.md`) stay intact.
+            let next_is_title_word = i + 2 < n && chars[i + 2].is_ascii_lowercase();
+            let prev_is_closing = i > 0 && matches!(chars[i - 1], '"' | '\'' | ')');
+            let prev_word_len = (0..i)
+                .rev()
+                .take_while(|&k| chars[k].is_ascii_alphanumeric())
+                .count();
+            if next_is_title_word && (prev_is_closing || prev_word_len >= 2) {
+                out.push(' ');
+            }
+        }
+    }
+    out
+}
+
 /// Applies structural punctuation & tail-integrity invariants after tag reconstruction:
-/// 1. Preserves terminal sentence punctuation (`。`/`？`/`！`) when the Pass-1 acoustic draft
+/// 1. Retracts structurally framed parallel self-repairs (`在不同的输入法下面不是，不同的字体下面`
+///    -> `在不同的字体下面`).
+/// 2. Preserves terminal sentence punctuation (`。`/`？`/`！`) when the Pass-1 acoustic draft
 ///    already ended with one and the tagger downgraded it to a dangling trailing comma
 ///    (`，`/`、`/`；`).
-/// 2. Guards ultra-short utterances (`<= 4` content atoms with no internal punctuation in the
+/// 3. Guards ultra-short utterances (`<= 4` content atoms with no internal punctuation in the
 ///    original draft) from stray mid-word comma injection.
-fn apply_structural_post_invariants(
-    draft: &str,
-    atoms: &[String],
-    reconstructed: String,
-) -> String {
-    let mut text = reconstructed;
+/// 4. Enforces script-consistent punctuation and standard English spacing.
+fn apply_structural_post_invariants(draft: &str, atoms: &[String], reconstructed: &str) -> String {
+    let mut text = retract_parallel_self_repairs(reconstructed);
     let draft_trim = draft.trim();
     let draft_terminal = draft_trim
         .chars()
@@ -1032,7 +1544,7 @@ fn apply_structural_post_invariants(
         text = cleaned;
     }
 
-    text
+    normalize_script_punctuation_and_spacing(&text)
 }
 
 #[cfg(test)]
@@ -1090,14 +1602,14 @@ mod tests {
         let draft1 = "继续吧。";
         let atoms1 = split_edit_atoms(draft1);
         assert_eq!(
-            apply_structural_post_invariants(draft1, &atoms1, "继，续，吧。".to_string()),
+            apply_structural_post_invariants(draft1, &atoms1, "继，续，吧。"),
             "继续吧。"
         );
 
         let draft2 = "比如这个。";
         let atoms2 = split_edit_atoms(draft2);
         assert_eq!(
-            apply_structural_post_invariants(draft2, &atoms2, "比如这，个，".to_string()),
+            apply_structural_post_invariants(draft2, &atoms2, "比如这，个，"),
             "比如这个。"
         );
 
@@ -1107,7 +1619,7 @@ mod tests {
             apply_structural_post_invariants(
                 draft3,
                 &atoms3,
-                "我在输一些短字的时候，它会加太多的标点，".to_string()
+                "我在输一些短字的时候，它会加太多的标点，"
             ),
             "我在输一些短字的时候，它会加太多的标点。"
         );
@@ -1115,7 +1627,7 @@ mod tests {
             apply_structural_post_invariants(
                 draft3,
                 &atoms3,
-                "我在输一些短字的时候，它会加太多的标点".to_string()
+                "我在输一些短字的时候，它会加太多的标点"
             ),
             "我在输一些短字的时候，它会加太多的标点。"
         );
@@ -1177,5 +1689,210 @@ mod tests {
             &[],
         );
         assert_eq!(out3, "注意看。");
+    }
+
+    #[test]
+    fn parallel_self_repairs_retract_only_framed_corrections_and_preserve_negations() {
+        // Positive 1 (live regression #568): shared prefix `不同的` + shared suffix `下面`
+        assert_eq!(
+            retract_parallel_self_repairs(
+                "一个长文那在不同的输入法下面不是，不同的字体下面怎么样让它能显示的干净漂亮？"
+            ),
+            "一个长文那在不同的字体下面怎么样让它能显示的干净漂亮？"
+        );
+        // Positive 2: 1-char shared prefix `在` + 2-char shared suffix `上面`
+        assert_eq!(
+            retract_parallel_self_repairs("在Mac上面不是，在iPhone上面跑得更快。"),
+            "在iPhone上面跑得更快。"
+        );
+        // Positive 3: 1-char shared prefix `把` + 2-char shared suffix `改大`
+        assert_eq!(
+            retract_parallel_self_repairs("把宽度改大不对，把高度改大一点。"),
+            "把高度改大一点。"
+        );
+        // Positive 4: pure shared suffix `下面` with short 1..=4 char slot
+        assert_eq!(
+            retract_parallel_self_repairs("输入法下面不是，字体下面怎么显示？"),
+            "字体下面怎么显示？"
+        );
+        // Positive 5: strong shared prefix `明天下午`
+        assert_eq!(
+            retract_parallel_self_repairs("明天下午三点不是，明天下午四点半开会。"),
+            "明天下午四点半开会。"
+        );
+        // Positive 6 (#581): explicit `X [的] 不是 X [，] 是 Y` spoken self-correction
+        assert_eq!(
+            retract_parallel_self_repairs(
+                "另一个process诊断说crime的不是crime，是Chime的内存占用很大。"
+            ),
+            "另一个process诊断说Chime的内存占用很大。"
+        );
+        assert_eq!(
+            retract_parallel_self_repairs("用Python不是Python，是Rust来写。"),
+            "用Rust来写。"
+        );
+
+        // Negatives: normal Chinese negations MUST remain 100% untouched.
+        for neg in [
+            "你再看一下debug，我不是这么说的。",
+            "同时又不是，就是很多if else。",
+            "他不是，我才是。",
+            "重点不是这个，重点是那个。",
+            "这不是，这是另一个。",
+        ] {
+            assert_eq!(
+                retract_parallel_self_repairs(neg),
+                neg,
+                "negation altered: {neg}"
+            );
+        }
+    }
+
+    #[test]
+    fn coherent_del_margins_keep_discourse_pairs_atomic_and_preserve_repeat_tail() {
+        // Atomic 2-char discourse filler `就是`: `就(+3.91)` + `是(+2.11)` -> both DEL, never `是`
+        let atoms1 = split_edit_atoms("不是就是很多");
+        let raw1 = vec![ACT_KEEP, ACT_KEEP, ACT_DEL, ACT_DEL, ACT_KEEP, ACT_KEEP];
+        let logits1 = vec![
+            5.0, 0.0, 0.0, 0.0, // 不
+            5.0, 0.0, 0.0, 0.0, // 是
+            3.5, 7.41, 0.0, 0.0, // 就 (+3.91)
+            4.92, 7.03, 0.0, 0.0, // 是 (+2.11)
+            5.0, 0.0, 0.0, 0.0, // 很
+            5.0, 0.0, 0.0, 0.0, // 多
+        ];
+        let acts1 = apply_coherent_del_margins(&atoms1, &raw1, &logits1);
+        assert_eq!(
+            acts1,
+            vec![ACT_KEEP, ACT_KEEP, ACT_DEL, ACT_DEL, ACT_KEEP, ACT_KEEP]
+        );
+
+        // Repeated 2-char unit `一个一个长文`: first `一个` DEL, second `一(+2.86) 个(+1.28)` must
+        // restore `一` to KEEP so `一个长文` stays intact (never orphaned `个长文`).
+        let atoms2 = split_edit_atoms("一个一个长文");
+        let raw2 = vec![ACT_DEL, ACT_DEL, ACT_DEL, ACT_DEL, ACT_KEEP, ACT_KEEP];
+        let logits2 = vec![
+            3.49, 7.33, 0.0, 0.0, // 一 (+3.84)
+            3.93, 7.10, 0.0, 0.0, // 个 (+3.17)
+            4.12, 6.98, 0.0, 0.0, // 一 (+2.86)
+            5.61, 6.89, 0.0, 0.0, // 个 (+1.28)
+            5.0, 0.0, 0.0, 0.0, // 长
+            5.0, 0.0, 0.0, 0.0, // 文
+        ];
+        let acts2 = apply_coherent_del_margins(&atoms2, &raw2, &logits2);
+        assert_eq!(
+            acts2,
+            vec![ACT_DEL, ACT_DEL, ACT_KEEP, ACT_KEEP, ACT_KEEP, ACT_KEEP]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local installed edit_tagger weights"]
+    fn edit_tagger_id568_live_weights_regression() {
+        let dir = std::env::var("CHIME_VOICE_EDIT_TAGGER_DIR").unwrap_or_else(|_| {
+            format!(
+                "{}/Library/Application Support/Chime/voice-models/edit_tagger",
+                std::env::var("HOME").unwrap_or_default()
+            )
+        });
+        let Ok(tagger) = BidirEditTagger::load_from_dir(Path::new(&dir)) else {
+            return;
+        };
+        let draft = "就是一个一个长文，那在不同的输入法下面呃，不是呃，\
+                     不同的字体下面怎么样让它能显示的干净漂亮？";
+        let out = tagger.edit_draft(draft, &[], false);
+        assert!(
+            matches!(
+                out,
+                Ok(EditTagDecision::Append(ref s))
+                    if s.contains("一个长文")
+                        && !s.contains("输入法下面")
+                        && s.contains("在不同的字体下面")
+            ),
+            "unexpected #568 output: {out:?}"
+        );
+        let neg = "同时又不是，呃，就是很多if else。";
+        let out_neg = tagger.edit_draft(neg, &[], false);
+        assert!(
+            matches!(
+                out_neg,
+                Ok(EditTagDecision::Append(ref s))
+                    if s.contains("同时又不是") && !s.contains("不是是") && s.contains("很多if else")
+            ),
+            "unexpected negation output: {out_neg:?}"
+        );
+        // Live regression #572 / #574: unrelated `In` / `Please` in `rag_terms` MUST NEVER
+        // overwrite `idea三八零` or `I D R三八零`.
+        let id574 = "说的是把idea三八零直接fix掉吧，结果输出来的东西是错的。";
+        let out574 = tagger.edit_draft(id574, &["Please".to_string()], false);
+        assert!(
+            matches!(
+                out574,
+                Ok(EditTagDecision::Append(ref s))
+                    if !s.contains("Please") && s.contains("idea")
+            ),
+            "unexpected #574 output: {out574:?}"
+        );
+        let id572 = "把I D R三八零直接fix掉吧。";
+        let out572 = tagger.edit_draft(id572, &["In".to_string(), "Please".to_string()], false);
+        assert!(
+            matches!(
+                out572,
+                Ok(EditTagDecision::Append(ref s)) if !s.contains("把In") && !s.contains("Please")
+            ),
+            "unexpected #572 output: {out572:?}"
+        );
+    }
+
+    #[test]
+    fn sub_span_grounding_blocks_digit_drop_and_unrelated_ascii_substitutions() {
+        // #574: `idea三八` MUST NOT be replaced by digit-less unrelated `Please`
+        let s574: Vec<String> = ["idea", "三", "八"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(!is_sub_span_grounded(&s574, "Please"));
+        // #572: `I D R三八零` MUST NOT be replaced by `In`
+        let s572: Vec<String> = ["I", "D", "R", "三", "八", "零"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(!is_sub_span_grounded(&s572, "In"));
+        // Unrelated single-word ASCII swap (`ML` -> `Colab`) blocked
+        assert!(!is_sub_span_grounded(&["ML".to_string()], "Colab"));
+        // Valid grounding preserved: `post mortem` -> `postmortem`, `a一百` -> `A100`, `ML
+        // Training`
+        assert!(is_sub_span_grounded(
+            &["post".to_string(), "mortem".to_string()],
+            "postmortem"
+        ));
+        assert!(is_sub_span_grounded(
+            &["a".to_string(), "一".to_string(), "百".to_string()],
+            "A100"
+        ));
+        assert!(is_sub_span_grounded(
+            &["ML".to_string(), "Training".to_string()],
+            "ML Training"
+        ));
+    }
+
+    #[test]
+    fn script_punctuation_and_english_spacing_normalizes_english_without_hurting_cjk() {
+        // Pure English utterance with leaked Chinese commas & missing space after `.`
+        assert_eq!(
+            normalize_script_punctuation_and_spacing(
+                r#"My thoughts of the candidate is a "yes".Although I have a little bit concern on the decisions that you use clickhouse，for the work，they do so"#
+            ),
+            r#"My thoughts of the candidate is a "yes". Although I have a little bit concern on the decisions that you use clickhouse, for the work, they do so"#
+        );
+        // Preserves filenames, versions, acronyms, and normal mixed Chinese punctuation
+        assert_eq!(
+            normalize_script_punctuation_and_spacing("检查agents.md和v0.27，再看U.S.数据。"),
+            "检查agents.md和v0.27，再看U.S.数据。"
+        );
+        assert_eq!(
+            normalize_script_punctuation_and_spacing("你再看一下debug，我不是这么说的。"),
+            "你再看一下debug，我不是这么说的。"
+        );
     }
 }

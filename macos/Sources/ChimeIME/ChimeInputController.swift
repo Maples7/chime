@@ -24,9 +24,8 @@ public final class ChimeInputController: IMKInputController {
                 appBundleId: bundleId,
                 client: unsafeClient
             )
-            ChimeEngineBridge.shared.refreshLiveContext(
-                secureInput: IsSecureEventInputEnabled(),
-                force: true
+            ChimeEngineBridge.shared.scheduleLiveContextAfterActivation(
+                secureInput: IsSecureEventInputEnabled()
             )
         }
     }

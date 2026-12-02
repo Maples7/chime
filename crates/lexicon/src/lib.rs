@@ -474,7 +474,10 @@ impl Lexicon {
         for (byte_idx, _) in trimmed.char_indices().rev().take(20) {
             tail_starts.push(byte_idx);
         }
-        for &byte_idx in tail_starts.iter().skip(2).rev() {
+        // Require at least 5 characters (`skip(4)`) so 3-4 character everyday phrases (e.g.
+        // `我正唱`) never trigger obscure Yuan opera/classical continuations while preserving 5-
+        // and 7-character poetic couplets (`床前明月光`, `落霞与孤鹜齐飞`).
+        for &byte_idx in tail_starts.iter().skip(4).rev() {
             if let Some(cont) = self.lookup_continuation_raw(&trimmed[byte_idx..]) {
                 return Some(format_cont(cont));
             }
@@ -698,17 +701,17 @@ impl Lexicon {
             }
         }
 
-        // 2. Rare BPE-fragmented engineering compounds (`beam_hint == true` in `domain_tech.yaml`),
-        //    capped cleanly so everyday non-tech writing pays ZERO latency overhead while technical
-        //    compounds (`锁粒度`, `伪共享`, `余弦退火`, `束搜索`, `背压`, `级联`, `快照隔离`)
-        //    survive early-syllable beam pruning!
-        let cjk_boost = if is_dev_app { 1.35 } else { 0.55 };
+        // 2. Modern engineering terminology (`domain_tech.yaml`, ~100 static entries, `< 2 µs`
+        //    in-memory scan). Unambiguous 3+ character technical compounds (`锁粒度`, `伪共享`,
+        //    `余弦退火`, `束搜索`, `幂等性`, `低秩适配`, `布隆过滤器`, `环形缓冲区`, `灰度发布`,
+        //    `熔断降级`, `事件循环`, `快照隔离`, `不可重复读`) have near-zero collision with
+        //    everyday Chinese in ANY app and compensate cleanly for Qwen3 BPE sub-word
+        //    fragmentation; ambiguous 2-character compounds (`无锁`, `背压`, `反压`, `级联`) stay
+        //    strictly developer-app gated so daily Chinese (`无所`, `被压`, `计量`) is untouched.
+        let mut cjk_matches: Vec<(String, &str, f32)> = Vec::new();
         for &(surface, _, compact_py, beam_hint) in generated::DOMAIN_TECH_WORDS {
-            if !beam_hint {
-                continue;
-            }
             let char_cnt = surface.chars().count();
-            if char_cnt <= 2 && !is_dev_app {
+            if char_cnt <= 2 && !(beam_hint && is_dev_app) {
                 continue;
             }
             let matched_key = if raw_clean.contains(compact_py) {
@@ -719,13 +722,28 @@ impl Lexicon {
             } else {
                 None
             };
-            if let Some(key) = matched_key
-                && !out.iter().any(|(_, s, _)| s == surface)
+            if let Some(key) = matched_key {
+                let boost = if char_cnt >= 4 {
+                    2.35
+                } else if char_cnt == 3 {
+                    if beam_hint { 2.65 } else { 2.20 }
+                } else {
+                    1.65
+                };
+                cjk_matches.push((key, surface, boost));
+            }
+        }
+        cjk_matches.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        for (key, surface, boost) in cjk_matches {
+            if out
+                .iter()
+                .any(|(prev_k, prev_s, _)| prev_s == surface || prev_k.contains(key.as_str()))
             {
-                out.push((key, surface.to_string(), cjk_boost));
-                if out.len() >= max_hits {
-                    break;
-                }
+                continue;
+            }
+            out.push((key, surface.to_string(), boost));
+            if out.len() >= max_hits {
+                break;
             }
         }
 

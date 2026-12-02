@@ -161,6 +161,14 @@ pub struct SafetensorsReranker {
 }
 
 impl SafetensorsReranker {
+    /// Drops transient prefix/beam KV-cache snapshots and releases MLX Metal cached buffers back
+    /// to macOS unified memory (called on idle timeout and OS memory pressure).
+    pub fn trim_memory(&mut self) {
+        self.kv_cache = MlxPrefixCache::new();
+        self.beam_cache = RouteABeamCache::default();
+        let _ = mlx_rs::memory::clear_cache();
+    }
+
     /// Loads a `Chime` neural reranker directory (`config.json`, `vocab.json`, `model.safetensors`)
     /// directly onto Apple Silicon Metal unified memory!
     ///
@@ -183,6 +191,10 @@ impl SafetensorsReranker {
         loras: &[LoraMountSpec],
     ) -> Result<Self, NeuralError> {
         chime_mlx::configure_metallib(model_dir);
+        // Cap MLX Metal buffer-cache hoarding to 64 MiB so macOS IMK processes keep hot KV-cache
+        // slabs warm even on 40-char long sentences without accumulating 1.5+ GiB of stale
+        // variable-length IOAccelerator buffers (and idle 10s trim releases cached buffers to 0).
+        let _ = mlx_rs::memory::set_cache_limit(64 * 1024 * 1024);
 
         let cfg_bytes = std::fs::read(model_dir.join("config.json"))?;
         let config: ModelConfig = serde_json::from_slice(&cfg_bytes)?;
@@ -250,6 +262,7 @@ impl SafetensorsReranker {
                 );
             }
             kv_cache = MlxPrefixCache::new();
+            let _ = mlx_rs::memory::clear_cache();
         }
 
         Ok(Self {

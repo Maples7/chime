@@ -947,10 +947,12 @@ impl LatticeDecoder {
         }
 
         // Append classical poetry, tongue-twister, idiom & proverb prefix completions
-        // (`tianshengwocai` / fuzzy `tianshenwocai` -> `天生我材必有用`, `babaibiaobing` ->
-        // `八百标兵奔北坡`) when 3+ syllables are typed!
+        // (`tianshengwocai` -> `天生我材必有用`, `babaibiaobing` -> `八百标兵奔北坡`) ONLY when 4+
+        // syllables are typed — kept strictly as `MatchKind::Completion` for Tab-only triggering
+        // (never promoted into numbered candidate bar slots, and never matching 3-syllable everyday
+        // phrases like `wozhengchang` into obscure opera lines).
         if let Some(exact_syls) = extract_greedy_syllables(&lower_all, ctx.scheme)
-            && exact_syls.len() >= 3
+            && exact_syls.len() >= 4
         {
             for (q_syls, fz_pen) in expand_fuzzy_prefix_queries(&exact_syls, &ctx.fuzzy) {
                 for verse in lexicon.complete_pinyin_prefix(&q_syls, 6) {
@@ -1115,12 +1117,9 @@ impl LatticeDecoder {
             }
         }
 
-        // Guarantee the highest-ranked `Completion` candidate (`… ⇥`) sits in the visible Top-2
-        // of the compact 1x5 bar on multi-syllable / English prefixes so `Tab` completion is
-        // immediately discoverable, while keeping #1-#3 on 1-syllable inputs as primary chars!
-        if !is_single_syllable_input {
-            promote_top_completion_into_bar(&mut full_candidates);
-        }
+        // Never promote `MatchKind::Completion` into the numbered candidate bar: untyped
+        // continuations/completions are strictly Tab-only (`ChimeEngine` separates them out of
+        // `all_candidates` into `tab_completion`) so Space / 1..9 only commit what the user typed.
 
         // Cap leading full-span candidates by query length so long sentences never fill the entire
         // visible 1x5 candidate bar with repetitive 10-character sentences:

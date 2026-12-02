@@ -131,6 +131,14 @@ impl ChimeEngine {
                 out_lines.push(format!("pack_dicts: {}", pack_dict_paths.join("|")));
             }
         }
+        if let Some(core_path) = self
+            .bundle_resources_dir
+            .as_ref()
+            .map(|r| r.join("core.imedict"))
+            .filter(|p| p.exists())
+        {
+            out_lines.push(format!("en_dict: {}", core_path.display()));
+        }
         out_lines.join("\n")
     }
 
@@ -415,7 +423,7 @@ const COMMON_TWO_CHAR_LOG_PROB: f32 = -4.25;
 
 fn is_common_ascii_two_letter_stopword(s: &str) -> bool {
     matches!(
-        s,
+        s.to_ascii_lowercase().as_str(),
         "is" | "in"
             | "to"
             | "of"
@@ -439,6 +447,46 @@ fn is_common_ascii_two_letter_stopword(s: &str) -> bool {
             | "my"
             | "us"
     )
+}
+
+/// Returns `true` when `tok` is an ordinary English prose word (sentence-initial `TitleCase` like
+/// `"Please"` / `"Although"` / `"Below"` or plain lowercase like `"summary"` / `"candidate"`, OR a
+/// doubled-letter typo of a common English word like `"improove"`) rather than a technical
+/// identifier, acronym, CamelCase symbol, or rare domain entity.
+fn is_ordinary_english_prose_or_typo(lexicon: &Lexicon, tok: &str) -> bool {
+    if !tok.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let upper_count = tok.bytes().filter(u8::is_ascii_uppercase).count();
+    let has_internal_upper = tok.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+    // Acronyms (`MLX`, `CPU`, `GPU`, `IDEA`, `PR`) and CamelCase identifiers (`BidirEditTagger`,
+    // `macOS`, `iPhone`) are always high-information entities.
+    if upper_count >= 2 || has_internal_upper {
+        return false;
+    }
+    let lower = tok.to_ascii_lowercase();
+    if let Some(entry) = lexicon.lookup_english(&lower) {
+        return !entry.is_tech_term && entry.log_prob > -9.5;
+    }
+    // Reject obvious doubled-letter spelling typos (`improove` -> `improve`) from poisoning the
+    // cross-modal entity bus.
+    if lower.len() >= 5 && upper_count == 0 {
+        let b = lower.as_bytes();
+        for i in 0..b.len().saturating_sub(1) {
+            if b[i] == b[i + 1] {
+                let mut cand = String::with_capacity(lower.len() - 1);
+                cand.push_str(&lower[..i]);
+                cand.push_str(&lower[i + 1..]);
+                if lexicon
+                    .lookup_english(&cand)
+                    .is_some_and(|e| e.log_prob > -9.5)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn lexicon_cjk_unigram_log_prob(lexicon: &Lexicon, surface: &str) -> Option<f32> {
@@ -612,6 +660,7 @@ pub(crate) fn extract_surrounding_entities(
                 && (has_upper_or_digit || len >= 5)
                 && !is_common_ascii_two_letter_stopword(tok)
                 && !is_ui_chrome_stopword(tok)
+                && !is_ordinary_english_prose_or_typo(lexicon, tok)
                 && !crate::sanitize::is_sensitive_or_secret_text(tok)
             {
                 *scores.entry(tok.to_string()).or_insert(0.0) += 6.0;

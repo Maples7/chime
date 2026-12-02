@@ -159,6 +159,8 @@ enum ActorCmd {
     /// Wakes a pending `RouteATimedOrAsync` out of its burst-typing coalesce sleep immediately
     /// when the user commits with Space or punctuation right after typing the last letter.
     FlushRouteA,
+    /// Releases transient KV/beam caches and MLX Metal cached buffers back to macOS unified memory.
+    TrimMemory,
     Ghost(GhostJob),
     ConfigureTier2 {
         model_dir: Option<PathBuf>,
@@ -200,6 +202,7 @@ impl AsyncRerankHandle {
     /// # Errors
     ///
     /// Returns [`NeuralError`] if loading the base model fails.
+    #[allow(clippy::too_many_lines)]
     pub fn spawn_from_dir_with_loras(
         model_dir: &Path,
         loras: Vec<LoraMountSpec>,
@@ -238,6 +241,7 @@ impl AsyncRerankHandle {
             let idle_limit = Duration::from_mins(5);
             let mut tier2_saved_spec: Option<(PathBuf, Tier2Config)> = None;
             let mut tier2_last_used = Instant::now();
+            let mut metal_cache_dirty = false;
             let mut queue: VecDeque<ActorCmd> = VecDeque::with_capacity(16);
             loop {
                 struct BusyGuard<'a>(&'a AtomicBool);
@@ -247,13 +251,18 @@ impl AsyncRerankHandle {
                     }
                 }
                 if queue.is_empty() {
-                    let Some(next) =
-                        recv_next_cmd(&mut reranker, &cmd_rx, idle_limit, tier2_last_used)
-                    else {
+                    let Some(next) = recv_next_cmd(
+                        &mut reranker,
+                        &cmd_rx,
+                        idle_limit,
+                        tier2_last_used,
+                        &mut metal_cache_dirty,
+                    ) else {
                         break;
                     };
                     queue.push_back(next);
                 }
+                metal_cache_dirty = true;
                 // Drain all queued commands and coalesce superseded burst keystrokes in one pass
                 // so no unrelated command (`Sync`, `ConfigureTier2`, `RouteATimedOrAsync`, etc.)
                 // can ever be silently dropped!
@@ -661,6 +670,12 @@ impl AsyncRerankHandle {
         }
     }
 
+    /// Requests the dedicated Metal worker thread to drop transient KV/beam caches and release
+    /// MLX cached Metal buffers back to macOS unified memory.
+    pub fn trim_memory(&self) {
+        let _ = self.cmd_tx.try_send(ActorCmd::TrimMemory);
+    }
+
     /// Polls any completed Stage-2 rerank results without blocking.
     #[must_use]
     pub fn drain_results(&self) -> Vec<RerankResult> {
@@ -803,7 +818,8 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             }
             ActorCmd::Sync { .. }
             | ActorCmd::MeanCharLogProb { .. }
-            | ActorCmd::ConfigureTier2 { .. } => {}
+            | ActorCmd::ConfigureTier2 { .. }
+            | ActorCmd::TrimMemory => {}
         }
     }
 
@@ -829,7 +845,8 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             ActorCmd::Ghost(_) => !has_typing_cmd && last_ghost == Some(idx),
             ActorCmd::Sync { .. }
             | ActorCmd::MeanCharLogProb { .. }
-            | ActorCmd::ConfigureTier2 { .. } => true,
+            | ActorCmd::ConfigureTier2 { .. }
+            | ActorCmd::TrimMemory => true,
         }
     });
 }
@@ -839,12 +856,34 @@ fn recv_next_cmd(
     cmd_rx: &Receiver<ActorCmd>,
     idle_limit: Duration,
     tier2_last_used: Instant,
+    metal_cache_dirty: &mut bool,
 ) -> Option<ActorCmd> {
+    const METAL_IDLE_TRIM: Duration = Duration::from_secs(10);
     loop {
-        if reranker.has_tier2() {
+        if *metal_cache_dirty {
+            let wait = if reranker.has_tier2() {
+                idle_limit
+                    .saturating_sub(tier2_last_used.elapsed())
+                    .min(METAL_IDLE_TRIM)
+            } else {
+                METAL_IDLE_TRIM
+            };
+            match cmd_rx.recv_timeout(wait) {
+                Ok(c) => return Some(c),
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    reranker.trim_memory();
+                    *metal_cache_dirty = false;
+                    if reranker.has_tier2() && tier2_last_used.elapsed() >= idle_limit {
+                        reranker.detach_tier2();
+                    }
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => return None,
+            }
+        } else if reranker.has_tier2() {
             let elapsed = tier2_last_used.elapsed();
             if elapsed >= idle_limit {
                 reranker.detach_tier2();
+                reranker.trim_memory();
                 continue;
             }
             match cmd_rx.recv_timeout(idle_limit.saturating_sub(elapsed)) {
@@ -852,6 +891,7 @@ fn recv_next_cmd(
                 Err(flume::RecvTimeoutError::Timeout) => {
                     // Auto-unload optional Tier-2 after 5 min idle to reclaim unified memory.
                     reranker.detach_tier2();
+                    reranker.trim_memory();
                 }
                 Err(flume::RecvTimeoutError::Disconnected) => return None,
             }
@@ -1046,6 +1086,9 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
             );
         }
         ActorCmd::FlushRouteA => {}
+        ActorCmd::TrimMemory => {
+            ctx.reranker.trim_memory();
+        }
         ActorCmd::Ghost(job) => {
             // Brief 60 ms pause debounce before firing lowest-priority post-commit ghost inference
             // so continuous multi-sentence typing skips wasted MLX work whenever the user begins

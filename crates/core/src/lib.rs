@@ -18,9 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chime_decoder::{Candidate, DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
 #[cfg(feature = "neural-mlx")]
-use chime_decoder::{apply_anti_jitter_freeze_window, promote_top_completion_into_bar};
+use chime_decoder::apply_anti_jitter_freeze_window;
+use chime_decoder::{Candidate, DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
 use chime_lexicon::{
     CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore,
     import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml, parse_scel_bytes,
@@ -193,6 +193,10 @@ struct InputSession {
     grid_expanded: bool,
     ghost_suggestion: Option<String>,
     ghost_dismissed: bool,
+    /// Optional untyped prefix/verse completion (`MatchKind::Completion`) extracted strictly OUT
+    /// of `all_candidates` so Space / `1..9` / mouse selection NEVER commit untyped characters;
+    /// accepted exclusively when the user explicitly presses `Tab`.
+    tab_completion: Option<Candidate>,
     last_committed_word: String,
     typo_rollback_prev_idx: Option<usize>,
     last_auto_committed: Option<(String, String)>,
@@ -245,6 +249,7 @@ impl InputSession {
             grid_expanded: false,
             ghost_suggestion: None,
             ghost_dismissed: false,
+            tab_completion: None,
             last_committed_word: String::new(),
             typo_rollback_prev_idx: None,
             last_auto_committed: None,
@@ -290,6 +295,7 @@ impl InputSession {
         self.raw_buffer.clear();
         self.touch_hints.clear();
         self.all_candidates.clear();
+        self.tab_completion = None;
         self.selected_global_idx = 0;
         self.grid_expanded = false;
         self.typo_rollback_prev_idx = None;
@@ -667,6 +673,10 @@ impl ChimeEngine {
         self.app_rolling_context.clear();
         self.app_rolling_context.shrink_to_fit();
         self.user_store.trim_memory();
+        #[cfg(feature = "neural-mlx")]
+        if let Some(worker) = &self.async_reranker {
+            worker.trim_memory();
+        }
     }
 
     /// Removes an installed `.imepack` cartridge directory by slug (`packs/<slug>.imepack`) and
@@ -1070,12 +1080,31 @@ impl ChimeEngine {
         }
     }
 
+    /// Returns `true` while an asynchronous Route A neural beam decode is still in flight for
+    /// `session_id`'s current keystroke generation.
+    #[cfg(not(feature = "neural-mlx"))]
+    #[must_use]
+    #[allow(clippy::unused_self)]
+    pub const fn is_route_a_pending(&self, _session_id: u64) -> bool {
+        false
+    }
+
     /// Polls completed asynchronous Stage-2 neural reranks and asynchronous Route A neural beam
     /// decodes, applying the Anti-Jitter Freeze Window before refreshing the candidate bar.
     #[cfg(not(feature = "neural-mlx"))]
     #[allow(clippy::unused_self)]
     pub const fn poll_async_rerank(&mut self, _session_id: u64) -> Option<EngineResponse> {
         None
+    }
+
+    /// Returns `true` while an asynchronous Route A neural beam decode is still in flight for
+    /// `session_id`'s current keystroke generation.
+    #[cfg(feature = "neural-mlx")]
+    #[must_use]
+    pub fn is_route_a_pending(&self, session_id: u64) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.id == session_id && s.pending_route_a_gen == Some(s.generation_id))
     }
 
     /// Polls completed asynchronous Stage-2 neural reranks and asynchronous Route A neural beam
@@ -1101,8 +1130,13 @@ impl ChimeEngine {
             let Some(sess) = self.sessions.iter_mut().find(|s| s.id == res.session_id) else {
                 continue;
             };
-            // Drop stale reranks from earlier keystrokes!
-            if sess.generation_id != res.generation_id || sess.all_candidates.is_empty() {
+            // Drop stale reranks from earlier keystrokes, or freeze the entire bar once the user
+            // has moved their selection cursor or expanded the 5x5 grid (WYSIWYG lock!).
+            if sess.generation_id != res.generation_id
+                || sess.all_candidates.is_empty()
+                || sess.selected_global_idx != 0
+                || sess.grid_expanded
+            {
                 continue;
             }
             let mut displayed = sess.all_candidates.clone();
@@ -1136,7 +1170,6 @@ impl ChimeEngine {
             let mut full_part = rescored[..lead_full_count].to_vec();
             let rest_part = rescored[lead_full_count..].to_vec();
             full_part.sort_by(|a, b| b.score.total_cmp(&a.score));
-            promote_top_completion_into_bar(&mut full_part);
             full_part.extend(rest_part);
 
             sess.all_candidates =
@@ -1168,7 +1201,10 @@ impl ChimeEngine {
             if self.sessions[pos].generation_id != ra.generation_id
                 || self.sessions[pos].all_candidates.is_empty()
                 || ra.candidates.is_empty()
+                || self.sessions[pos].selected_global_idx != 0
+                || self.sessions[pos].grid_expanded
             {
+                self.sessions[pos].pending_route_a_gen = None;
                 continue;
             }
             let app_bundle_id = self.sessions[pos].app_bundle_id.clone();
@@ -1195,7 +1231,7 @@ impl ChimeEngine {
                 &displayed,
                 merged,
                 ra.elapsed_ms,
-                freeze_ms.max(480),
+                freeze_ms.max(360),
             );
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
@@ -1361,10 +1397,10 @@ impl ChimeEngine {
         if self.config.chinese_punctuation && ch != 0 {
             if is_composing && PunctuationState::triggers_preedit_commit(ch) {
                 let pick = self.sessions[idx].selected_global_idx;
-                let mut resp = self.commit_candidate_global(idx, pick, now_epoch_secs);
+                let mut resp = self.commit_candidate_global(idx, pick, now_epoch_secs, true);
                 // If partial commit left remaining chars, flush top-1 of remainder too.
                 if !self.sessions[idx].raw_buffer.is_empty() {
-                    let tail = self.commit_candidate_global(idx, 0, now_epoch_secs);
+                    let tail = self.commit_candidate_global(idx, 0, now_epoch_secs, false);
                     resp.committed_text.push_str(&tail.committed_text);
                 }
                 let prev_ch = self.sessions[idx].last_committed_char;
@@ -1459,7 +1495,7 @@ impl ChimeEngine {
         let page_size = self.effective_page_size(idx);
         let page_start = (self.sessions[idx].selected_global_idx / page_size) * page_size;
         let global_idx = page_start + page_relative_index;
-        self.commit_candidate_global(idx, global_idx, now_epoch_secs)
+        self.commit_candidate_global(idx, global_idx, now_epoch_secs, false)
     }
 
     /// One-shot stateless decode helper used by CLI and offline benchmark harnesses.
@@ -1500,7 +1536,7 @@ impl ChimeEngine {
         match event.virtual_key() {
             VirtualKey::Space => {
                 let sel = self.sessions[idx].selected_global_idx;
-                return Some(self.commit_candidate_global(idx, sel, now_epoch_secs));
+                return Some(self.commit_candidate_global(idx, sel, now_epoch_secs, true));
             }
             VirtualKey::Return => {
                 let mut raw_out = std::mem::take(&mut self.sessions[idx].partial_prefix);
@@ -1545,19 +1581,15 @@ impl ChimeEngine {
             }
             VirtualKey::Tab if total >= 1 => {
                 if !event.shift {
-                    if let Some(comp_idx) = self.sessions[idx]
-                        .all_candidates
-                        .iter()
-                        .position(|c| c.kind == MatchKind::Completion)
-                    {
-                        return Some(self.commit_candidate_global(idx, comp_idx, now_epoch_secs));
+                    if let Some(comp) = self.sessions[idx].tab_completion.take() {
+                        return Some(self.commit_candidate_value(idx, &comp, 0, now_epoch_secs));
                     }
                     let cur = self.sessions[idx].selected_global_idx.min(total - 1);
                     let cur_text = &self.sessions[idx].all_candidates[cur].text;
                     if self.lexicon.next_clause_completion(cur_text).is_some()
                         || self.user_store.predict_next_phrase(cur_text).is_some()
                     {
-                        return Some(self.commit_candidate_global(idx, cur, now_epoch_secs));
+                        return Some(self.commit_candidate_global(idx, cur, now_epoch_secs, false));
                     }
                 }
                 if total > 1 {
@@ -1661,10 +1693,20 @@ impl ChimeEngine {
                 && page_size >= 2
                 && page_start + 1 < total
             {
-                return Some(self.commit_candidate_global(idx, page_start + 1, now_epoch_secs));
+                return Some(self.commit_candidate_global(
+                    idx,
+                    page_start + 1,
+                    now_epoch_secs,
+                    false,
+                ));
             }
             if ch == b'\'' && page_size >= 3 && page_start + 2 < total {
-                return Some(self.commit_candidate_global(idx, page_start + 2, now_epoch_secs));
+                return Some(self.commit_candidate_global(
+                    idx,
+                    page_start + 2,
+                    now_epoch_secs,
+                    false,
+                ));
             }
         }
 
@@ -1678,14 +1720,24 @@ impl ChimeEngine {
                     let row_start = (self.sessions[idx].selected_global_idx / 5) * 5;
                     let global_idx = row_start + rel;
                     if global_idx < total {
-                        return Some(self.commit_candidate_global(idx, global_idx, now_epoch_secs));
+                        return Some(self.commit_candidate_global(
+                            idx,
+                            global_idx,
+                            now_epoch_secs,
+                            false,
+                        ));
                     }
                 }
             } else if rel < page_size {
                 let page_start = (self.sessions[idx].selected_global_idx / page_size) * page_size;
                 let global_idx = page_start + rel;
                 if global_idx < total {
-                    return Some(self.commit_candidate_global(idx, global_idx, now_epoch_secs));
+                    return Some(self.commit_candidate_global(
+                        idx,
+                        global_idx,
+                        now_epoch_secs,
+                        false,
+                    ));
                 }
             }
         }
@@ -1703,9 +1755,9 @@ impl ChimeEngine {
                 .is_some_and(|c| c.kind != MatchKind::CodeSwitch)
         {
             let sel = self.sessions[idx].selected_global_idx;
-            let mut resp = self.commit_candidate_global(idx, sel, now_epoch_secs);
+            let mut resp = self.commit_candidate_global(idx, sel, now_epoch_secs, true);
             if !self.sessions[idx].raw_buffer.is_empty() {
-                let tail = self.commit_candidate_global(idx, 0, now_epoch_secs);
+                let tail = self.commit_candidate_global(idx, 0, now_epoch_secs, false);
                 resp.committed_text.push_str(&tail.committed_text);
             }
             resp.committed_text.push('。');
@@ -1894,6 +1946,11 @@ impl ChimeEngine {
         }
         self.sessions[idx].all_candidates = cands;
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
+        // Sacred Bar Exactness Invariant: extract ALL `MatchKind::Completion` candidates out of
+        // `all_candidates` into `tab_completion` so Space / `1..9` / mouse selection NEVER commit
+        // untyped characters; continuations/completions trigger EXCLUSIVELY via `Tab`.
+        self.sessions[idx].tab_completion =
+            extract_tab_only_completion(&mut self.sessions[idx].all_candidates);
         self.apply_emoji_suggestions(idx);
 
         self.build_snapshot(idx, true, String::new())
@@ -2297,15 +2354,10 @@ impl ChimeEngine {
             }
         }
 
-        // Preserve `一路 Tab` poetry/idiom/English completions (`MatchKind::Completion`).
-        for comp in stage1_completions {
-            if !merged_full.iter().any(|c| c.text == comp.text) {
-                merged_full.push(comp);
-            }
-        }
-        if !is_single_syl_ctx {
-            promote_top_completion_into_bar(&mut merged_full);
-        }
+        // Never re-inject `MatchKind::Completion` (`stage1_completions`) into the numbered
+        // candidate bar — completions live strictly in `sess.tab_completion` for Tab-only commit!
+        let _ = stage1_completions;
+        let _ = is_single_syl_ctx;
 
         let is_single_syl_input = self.is_single_syllable_query(&lower_raw);
 
@@ -2537,9 +2589,7 @@ impl ChimeEngine {
         if !has_fem_cue {
             chime_decoder::apply_unmarked_pronoun_symmetry(&mut all_full, raw_clone.len());
         }
-        if !is_single_syl_ctx {
-            promote_top_completion_into_bar(&mut all_full);
-        }
+        let _ = is_single_syl_ctx;
         reassemble(all_full, middle_partial, raw_fallback)
     }
 
@@ -2549,15 +2599,21 @@ impl ChimeEngine {
         idx: usize,
         global_idx: usize,
         now_epoch_secs: u64,
+        allow_route_a_flush: bool,
     ) -> EngineResponse {
-        // When committing candidate #0 right after finishing a burst sentence while the final
-        // Route-A neural decode is still coalescing or finishing, wake the coalesce sleep
-        // immediately and wait briefly (<= 140 ms) so touch-typists get 100% neural Top-1 even
-        // with zero pause before Space/punctuation!
+        // When blind touch-typing commits candidate #0 via Space/punctuation immediately after the
+        // final letter (`<= 180 ms` pause, before the user paused to read Stage-1) while the final
+        // Route-A neural decode is still coalescing, wake the coalesce sleep and wait briefly
+        // (`<= 140 ms`). Explicit number-key/mouse selection (`allow_route_a_flush == false`) or
+        // pausing `> 180 ms` to read the candidate bar NEVER alters the visible selection!
         #[cfg(feature = "neural-mlx")]
-        if global_idx == 0
+        if allow_route_a_flush
+            && global_idx == 0
             && !self.sessions[idx].raw_buffer.is_empty()
             && self.sessions[idx].pending_route_a_gen == Some(self.sessions[idx].generation_id)
+            && self.sessions[idx]
+                .last_recompute_at
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(180))
         {
             self.sessions[idx].pending_route_a_gen = None;
             let session_id = self.sessions[idx].id;
@@ -2585,7 +2641,17 @@ impl ChimeEngine {
         let Some(chosen) = self.sessions[idx].all_candidates.get(global_idx).cloned() else {
             return EngineResponse::default();
         };
+        self.commit_candidate_value(idx, &chosen, global_idx, now_epoch_secs)
+    }
 
+    #[allow(clippy::too_many_lines)]
+    fn commit_candidate_value(
+        &mut self,
+        idx: usize,
+        chosen: &Candidate,
+        global_idx: usize,
+        now_epoch_secs: u64,
+    ) -> EngineResponse {
         // Step-by-step partial prefix selection (`consumed_bytes < raw_buffer.len()`)!
         let consume = chosen
             .consumed_bytes
@@ -3391,6 +3457,24 @@ fn apply_boundary_pangu_spacing(left_context: &str, committed: &str, enabled: bo
     }
 }
 
+/// Removes every `MatchKind::Completion` (untyped future characters) from `cands` and returns the
+/// highest-scoring completion (if any) for exclusive `Tab`-key triggering.
+fn extract_tab_only_completion(cands: &mut Vec<Candidate>) -> Option<Candidate> {
+    let mut best: Option<Candidate> = None;
+    let mut i = 0;
+    while i < cands.len() {
+        if cands[i].kind == MatchKind::Completion {
+            let comp = cands.remove(i);
+            if best.as_ref().is_none_or(|b| comp.score > b.score) {
+                best = Some(comp);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3587,15 +3671,26 @@ mod tests {
         let back_zh = engine.toggle_inline_english(sid);
         assert!(!back_zh.inline_english_mode);
 
-        // 3. Leading uppercase direct English (`Hello`, `Mac` -> `Mac` + `MacBook`)
+        // 3. Leading uppercase direct English (`Mac` -> exact `Mac` in bar; untyped `MacBook`
+        //    completion is strictly Tab-only and NEVER leaks into numbered bar slots!)
         let mut up_resp = EngineResponse::default();
         for b in *b"Mac" {
             up_resp = engine.process_key(sid, key(b, 0), 300);
         }
         assert_eq!(up_resp.candidates[0].text, "Mac");
-        assert!(up_resp.candidates.iter().any(|c| c.text == "MacBook"));
+        assert!(
+            up_resp
+                .candidates
+                .iter()
+                .all(|c| c.kind != MatchKind::Completion)
+        );
         let committed_mac = engine.process_key(sid, key(b' ', 0x31), 300);
         assert!(committed_mac.committed_text.ends_with("Mac"));
+        for b in *b"MacB" {
+            let _ = engine.process_key(sid, key(b, 0), 300);
+        }
+        let tab_macbook = engine.process_key(sid, key(0, 0x30), 300);
+        assert!(tab_macbook.committed_text.ends_with("MacBook"));
 
         // 4. `ShiftCommitMode::CommitKeepChinese` commits raw ASCII while staying in Chinese mode!
         let mut cfg = engine.config().clone();
@@ -4106,16 +4201,22 @@ mod tests {
         assert!(live.iter().any(|e| e == "Clade"), "live={live:?}");
         assert!(live.iter().any(|e| e == "陈晓岚"), "live={live:?}");
 
-        // 3. Frame-0 Stage-1 immediately surfaces exact and prefix-completed live entities.
+        // 3. Frame-0 Stage-1 keeps untyped prefix completions strictly Tab-only (NEVER polluting
+        //    Space/1..9 candidate bar slots), while exact matches (`陈晓岚`) appear at #1.
         let mut last = EngineResponse::default();
         for ch in b"bidiredit" {
             last = engine.process_key(sid, key(*ch, 0), 1_700_000_000);
         }
         assert!(
-            last.candidates.iter().any(|c| c.text == "BidirEditTagger"),
-            "expected BidirEditTagger prefix completion on Stage-1, got {:?}",
+            last.candidates
+                .iter()
+                .all(|c| c.kind != MatchKind::Completion),
+            "untyped Completion must NEVER enter numbered candidate bar: {:?}",
             last.candidates
         );
+        let tab_commit = engine.process_key(sid, key(0, 0x30), 1_700_000_000);
+        assert_eq!(tab_commit.committed_text, "BidirEditTagger");
+
         engine.reset_session(sid);
         for ch in b"chenxiaolan" {
             last = engine.process_key(sid, key(*ch, 0), 1_700_000_000);
@@ -4136,5 +4237,28 @@ mod tests {
         // 5. Clear live context wipes RAM bus cleanly.
         engine.clear_live_context();
         assert_eq!(engine.active_live_entities(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_completions_never_enter_candidate_bar_and_only_trigger_on_tab() {
+        let mut engine = ChimeEngine::default();
+        let sid = engine.create_session("com.mitchellh.ghostty");
+
+        // Typing `tianshengwocai` (4 syllables): numbered bar MUST contain ZERO untyped
+        // `MatchKind::Completion` entries (`天生我材必有用`), so Space / `1` / `2` commit ONLY
+        // what the user typed, while pressing `Tab` explicitly triggers the completion.
+        let mut resp = EngineResponse::default();
+        for ch in b"tianshengwocai" {
+            resp = engine.process_key(sid, key(*ch, 0), 300);
+        }
+        assert!(
+            resp.candidates
+                .iter()
+                .all(|c| c.kind != MatchKind::Completion && c.text != "天生我材必有用"),
+            "untyped verse completion leaked into numbered candidate bar: {:?}",
+            resp.candidates
+        );
+        let tab_resp = engine.process_key(sid, key(0, 0x30), 300);
+        assert_eq!(tab_resp.committed_text, "天生我材必有用");
     }
 }

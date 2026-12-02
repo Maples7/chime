@@ -955,10 +955,18 @@ public final class ChimeEngineBridge {
         }
     }
 
-    /// Samples frontmost window title & newly updated non-concealed clipboard text into the shared
-    /// live entity bus (strictly bypassed in secure password fields).
+    /// Samples frontmost app/window title (strictly async off-main) & newly updated non-concealed
+    /// clipboard text into the shared live entity bus (strictly bypassed in secure password fields).
     public func refreshLiveContext(secureInput: Bool = false, force: Bool = false) {
         LiveContextExtractor.shared.sampleAndIngest(secureInput: secureInput, force: force) { [weak self] text in
+            self?.ingestLiveContextText(text)
+        }
+    }
+
+    /// Schedules a coalesced, non-blocking live context sample after IMK `activateServer` so tab
+    /// switching in terminals/IDEs never performs re-entrant AX IPC on the main thread.
+    public func scheduleLiveContextAfterActivation(secureInput: Bool = false) {
+        LiveContextExtractor.shared.scheduleAfterActivation(secureInput: secureInput) { [weak self] text in
             self?.ingestLiveContextText(text)
         }
     }

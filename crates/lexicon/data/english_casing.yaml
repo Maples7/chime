@@ -356,6 +356,9 @@ english_terms:
   - surface: "CPU"
     log_prob: -3.80
     tech: true
+  - surface: "RAM"
+    log_prob: -3.90
+    tech: true
   - surface: "PDF"
     log_prob: -3.80
     tech: false

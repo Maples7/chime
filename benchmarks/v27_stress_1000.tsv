@@ -1,0 +1,867 @@
+category	scheme	app	left_ctx	keys	expected
+zero_shift_short_en	full	md.obsidian		kankanpr	看看 PR|看看 pr
+zero_shift_short_en	full	com.mitchellh.ghostty		yongpr	用 PR|用 pr
+zero_shift_short_en	full	com.microsoft.VSCode		womenxuyaoyouhuayixiapr	我们需要优化一下 PR|我们需要优化一下 pr
+zero_shift_short_en	full	md.obsidian		bangwochayixiazuijindeprdepeizhi	帮我查一下最近的 PR 的配置|帮我查一下最近的 pr 的配置
+zero_shift_short_en	full	com.mitchellh.ghostty		kankancli	看看 CLI|看看 cli
+zero_shift_short_en	full	md.obsidian		yongcli	用 CLI|用 cli
+zero_shift_short_en	full	com.apple.Notes		bangworeviewyixiazhegeclidexingneng	帮我 review 一下这个 CLI 的性能|帮我 review 一下这个 cli 的性能
+zero_shift_short_en	full	com.apple.Safari		jintianxiawuceshiyixiaclidewenti	今天下午测试一下 CLI 的问题|今天下午测试一下 cli 的问题
+zero_shift_short_en	full	com.microsoft.VSCode		kankanlog	看看 log|看看 Log|看看 LOG
+zero_shift_short_en	full	md.obsidian		yonglog	用 log|用 Log|用 LOG
+zero_shift_short_en	full	com.mitchellh.ghostty		wogangtileyigelogdewenti	我刚提了一个 log 的问题|我刚提了一个 Log 的问题|我刚提了一个 LOG 的问题
+zero_shift_short_en	full	com.apple.Safari		qingkanyixiazhegelogderizhi	请看一下这个 log 的日志|请看一下这个 Log 的日志|请看一下这个 LOG 的日志
+zero_shift_short_en	full	com.microsoft.VSCode		kankansql	看看 SQL|看看 sql
+zero_shift_short_en	full	com.microsoft.VSCode		yongsql	用 SQL|用 sql
+zero_shift_short_en	full	com.apple.Notes		xianpaoyixiabendidesqlyoumeiyoubaocuo	先跑一下本地的 SQL 有没有报错|先跑一下本地的 sql 有没有报错
+zero_shift_short_en	full	com.apple.Safari		mafanjianchayixiasqlpaodehenkuai	麻烦检查一下 SQL 跑得很快|麻烦检查一下 sql 跑得很快
+zero_shift_short_en	full	com.apple.Notes		kankanbug	看看 bug|看看 Bug|看看 BUG
+zero_shift_short_en	full	com.tencent.xinWeChat		yongbug	用 bug|用 Bug|用 BUG
+zero_shift_short_en	full	com.microsoft.VSCode		gangcaixiufuleyigebugpaodehenkuai	刚才修复了一个 bug 跑得很快|刚才修复了一个 Bug 跑得很快|刚才修复了一个 BUG 跑得很快
+zero_shift_short_en	full	com.apple.Notes		zhelibaocuolekanxiabugdepeizhi	这里报错了看下 bug 的配置|这里报错了看下 Bug 的配置|这里报错了看下 BUG 的配置
+zero_shift_short_en	full	com.apple.Notes		kankanapi	看看 API|看看 api
+zero_shift_short_en	full	md.obsidian		yongapi	用 API|用 api
+zero_shift_short_en	full	com.apple.Safari		xianpaoyixiabendideapidepeizhi	先跑一下本地的 API 的配置|先跑一下本地的 api 的配置
+zero_shift_short_en	full	com.apple.Notes		chongxinbianyiyixiaapipaodehenkuai	重新编译一下 API 跑得很快|重新编译一下 api 跑得很快
+zero_shift_short_en	full	md.obsidian		kankangit	看看 Git|看看 git
+zero_shift_short_en	full	com.apple.Notes		yonggit	用 Git|用 git
+zero_shift_short_en	full	com.tencent.xinWeChat		xianpaoyixiabendidegitdepeizhi	先跑一下本地的 Git 的配置|先跑一下本地的 git 的配置
+zero_shift_short_en	full	com.apple.Safari		qingkanyixiazhegegitdeyanchi	请看一下这个 Git 的延迟|请看一下这个 git 的延迟
+zero_shift_short_en	full	com.apple.Notes		kankanssh	看看 SSH|看看 ssh
+zero_shift_short_en	full	com.apple.Safari		yongssh	用 SSH|用 ssh
+zero_shift_short_en	full	com.apple.dt.Xcode		gangcaixiufuleyigesshyijinghebingle	刚才修复了一个 SSH 已经合并了|刚才修复了一个 ssh 已经合并了
+zero_shift_short_en	full	com.apple.Safari		zhunbeibapeizhigaichengsshdeyanchi	准备把配置改成 SSH 的延迟|准备把配置改成 ssh 的延迟
+zero_shift_short_en	full	com.apple.Notes		kankansdk	看看 SDK|看看 sdk
+zero_shift_short_en	full	md.obsidian		yongsdk	用 SDK|用 sdk
+zero_shift_short_en	full	com.apple.dt.Xcode		womenxuyaoyouhuayixiasdkyoumeiyoubaocuo	我们需要优化一下 SDK 有没有报错|我们需要优化一下 sdk 有没有报错
+zero_shift_short_en	full	md.obsidian		bangworeviewyixiazhegesdkyoumeiyoubaocuo	帮我 review 一下这个 SDK 有没有报错|帮我 review 一下这个 sdk 有没有报错
+zero_shift_short_en	full	com.apple.Notes		kankancpu	看看 CPU|看看 cpu
+zero_shift_short_en	full	com.apple.Safari		yongcpu	用 CPU|用 cpu
+zero_shift_short_en	full	com.mitchellh.ghostty		wogangtileyigecpuderizhi	我刚提了一个 CPU 的日志|我刚提了一个 cpu 的日志
+zero_shift_short_en	full	com.tencent.xinWeChat		xianshangjiankongfaxiancpudedaima	线上监控发现 CPU 的代码|线上监控发现 cpu 的代码
+zero_shift_short_en	full	com.apple.dt.Xcode		kankangpu	看看 GPU|看看 gpu
+zero_shift_short_en	full	com.tencent.xinWeChat		yonggpu	用 GPU|用 gpu
+zero_shift_short_en	full	md.obsidian		jintianxiawuceshiyixiagpudeyanchi	今天下午测试一下 GPU 的延迟|今天下午测试一下 gpu 的延迟
+zero_shift_short_en	full	com.tencent.xinWeChat		jintianxiawuceshiyixiagpuyijinghebingle	今天下午测试一下 GPU 已经合并了|今天下午测试一下 gpu 已经合并了
+zero_shift_short_en	full	com.microsoft.VSCode		kankanpdf	看看 PDF|看看 pdf
+zero_shift_short_en	full	com.microsoft.VSCode		yongpdf	用 PDF|用 pdf
+zero_shift_short_en	full	com.apple.dt.Xcode		zhunbeibapeizhigaichengpdfyijinghebingle	准备把配置改成 PDF 已经合并了|准备把配置改成 pdf 已经合并了
+zero_shift_short_en	full	com.apple.Notes		mafanjianchayixiapdfdexingneng	麻烦检查一下 PDF 的性能|麻烦检查一下 pdf 的性能
+zero_shift_short_en	full	com.apple.Safari		kankanurl	看看 URL|看看 url
+zero_shift_short_en	full	com.tencent.xinWeChat		yongurl	用 URL|用 url
+zero_shift_short_en	full	com.apple.Notes		chongxinbianyiyixiaurldedaima	重新编译一下 URL 的代码|重新编译一下 url 的代码
+zero_shift_short_en	full	md.obsidian		zhelibaocuolekanxiaurlpaodehenkuai	这里报错了看下 URL 跑得很快|这里报错了看下 url 跑得很快
+zero_shift_short_en	full	com.mitchellh.ghostty		kankanjson	看看 JSON|看看 json
+zero_shift_short_en	full	com.apple.dt.Xcode		yongjson	用 JSON|用 json
+zero_shift_short_en	full	com.apple.Safari		mafanjianchayixiajsonderizhi	麻烦检查一下 JSON 的日志|麻烦检查一下 json 的日志
+zero_shift_short_en	full	com.apple.Notes		qingkanyixiazhegejsonyoumeiyoubaocuo	请看一下这个 JSON 有没有报错|请看一下这个 json 有没有报错
+zero_shift_short_en	full	com.microsoft.VSCode		kankantoml	看看 TOML|看看 toml
+zero_shift_short_en	full	com.apple.Notes		yongtoml	用 TOML|用 toml
+zero_shift_short_en	full	com.tencent.xinWeChat		jintianxiawuceshiyixiatomldewenti	今天下午测试一下 TOML 的问题|今天下午测试一下 toml 的问题
+zero_shift_short_en	full	com.apple.Safari		zhijiedaochuchengtomldeyanchi	直接导出成 TOML 的延迟|直接导出成 toml 的延迟
+zero_shift_short_en	full	md.obsidian		kankanyaml	看看 YAML|看看 yaml
+zero_shift_short_en	full	md.obsidian		yongyaml	用 YAML|用 yaml
+zero_shift_short_en	full	com.apple.Notes		xianshangjiankongfaxianyamldewenti	线上监控发现 YAML 的问题|线上监控发现 yaml 的问题
+zero_shift_short_en	full	com.apple.Notes		bangworeviewyixiazhegeyamlpaodehenkuai	帮我 review 一下这个 YAML 跑得很快|帮我 review 一下这个 yaml 跑得很快
+zero_shift_short_en	full	md.obsidian		kankanhttp	看看 HTTP|看看 http
+zero_shift_short_en	full	com.tencent.xinWeChat		yonghttp	用 HTTP|用 http
+zero_shift_short_en	full	com.apple.Notes		qingkanyixiazhegehttpdepeizhi	请看一下这个 HTTP 的配置|请看一下这个 http 的配置
+zero_shift_short_en	full	com.apple.Notes		chongxinbianyiyixiahttpderizhi	重新编译一下 HTTP 的日志|重新编译一下 http 的日志
+zero_shift_short_en	full	md.obsidian		kankanhttps	看看 HTTPS|看看 https
+zero_shift_short_en	full	com.apple.Notes		yonghttps	用 HTTPS|用 https
+zero_shift_short_en	full	com.apple.Notes		womenxuyaoyouhuayixiahttpsdexingneng	我们需要优化一下 HTTPS 的性能|我们需要优化一下 https 的性能
+zero_shift_short_en	full	com.tencent.xinWeChat		jintianxiawuceshiyixiahttpsdexingneng	今天下午测试一下 HTTPS 的性能|今天下午测试一下 https 的性能
+zero_shift_short_en	full	com.mitchellh.ghostty		kankangrpc	看看 gRPC|看看 grpc|看看 GRPC
+zero_shift_short_en	full	com.apple.dt.Xcode		yonggrpc	用 gRPC|用 grpc|用 GRPC
+zero_shift_short_en	full	com.microsoft.VSCode		womenxuyaoyouhuayixiagrpcyijinghebingle	我们需要优化一下 gRPC 已经合并了|我们需要优化一下 grpc 已经合并了|我们需要优化一下 GRPC 已经合并了
+zero_shift_short_en	full	com.tencent.xinWeChat		xianshangjiankongfaxiangrpcderizhi	线上监控发现 gRPC 的日志|线上监控发现 grpc 的日志|线上监控发现 GRPC 的日志
+zero_shift_short_en	full	com.mitchellh.ghostty		kankanrust	看看 Rust|看看 rust
+zero_shift_short_en	full	com.mitchellh.ghostty		yongrust	用 Rust|用 rust
+zero_shift_short_en	full	com.tencent.xinWeChat		bazhegemokuaiqiandaorustdexingneng	把这个模块迁到 Rust 的性能|把这个模块迁到 rust 的性能
+zero_shift_short_en	full	com.apple.Notes		womenxuyaoyouhuayixiarustyoumeiyoubaocuo	我们需要优化一下 Rust 有没有报错|我们需要优化一下 rust 有没有报错
+zero_shift_short_en	full	com.microsoft.VSCode		kankanswiftui	看看 SwiftUI|看看 swiftui
+zero_shift_short_en	full	com.microsoft.VSCode		yongswiftui	用 SwiftUI|用 swiftui
+zero_shift_short_en	full	com.microsoft.VSCode		gangcaixiufuleyigeswiftuidewenti	刚才修复了一个 SwiftUI 的问题|刚才修复了一个 swiftui 的问题
+zero_shift_short_en	full	com.apple.Safari		gangcaixiufuleyigeswiftuiderizhi	刚才修复了一个 SwiftUI 的日志|刚才修复了一个 swiftui 的日志
+zero_shift_short_en	full	com.mitchellh.ghostty		kankanxcode	看看 Xcode|看看 xcode
+zero_shift_short_en	full	com.mitchellh.ghostty		yongxcode	用 Xcode|用 xcode
+zero_shift_short_en	full	com.microsoft.VSCode		gangcaixiufuleyigexcodedepeizhi	刚才修复了一个 Xcode 的配置|刚才修复了一个 xcode 的配置
+zero_shift_short_en	full	md.obsidian		zhunbeibapeizhigaichengxcodedewenti	准备把配置改成 Xcode 的问题|准备把配置改成 xcode 的问题
+zero_shift_short_en	full	com.tencent.xinWeChat		kankanmlx	看看 MLX|看看 mlx
+zero_shift_short_en	full	com.microsoft.VSCode		yongmlx	用 MLX|用 mlx
+zero_shift_short_en	full	md.obsidian		xianpaoyixiabendidemlxdewenti	先跑一下本地的 MLX 的问题|先跑一下本地的 mlx 的问题
+zero_shift_short_en	full	com.tencent.xinWeChat		wogangtileyigemlxyoumeiyoubaocuo	我刚提了一个 MLX 有没有报错|我刚提了一个 mlx 有没有报错
+zero_shift_short_en	full	com.apple.dt.Xcode		kankanrag	看看 RAG|看看 rag
+zero_shift_short_en	full	com.tencent.xinWeChat		yongrag	用 RAG|用 rag
+zero_shift_short_en	full	md.obsidian		jintianxiawuceshiyixiaragpaodehenkuai	今天下午测试一下 RAG 跑得很快|今天下午测试一下 rag 跑得很快
+zero_shift_short_en	full	md.obsidian		zhunbeibapeizhigaichengragyoumeiyoubaocuo	准备把配置改成 RAG 有没有报错|准备把配置改成 rag 有没有报错
+zero_shift_short_en	full	com.apple.Safari		kankanllm	看看 LLM|看看 llm
+zero_shift_short_en	full	com.apple.Safari		yongllm	用 LLM|用 llm
+zero_shift_short_en	full	com.mitchellh.ghostty		qingkanyixiazhegellmdewenti	请看一下这个 LLM 的问题|请看一下这个 llm 的问题
+zero_shift_short_en	full	com.tencent.xinWeChat		bangworeviewyixiazhegellmdexingneng	帮我 review 一下这个 LLM 的性能|帮我 review 一下这个 llm 的性能
+zero_shift_short_en	full	com.apple.Safari		kankanmacos	看看 macOS|看看 macos
+zero_shift_short_en	full	com.apple.Notes		yongmacos	用 macOS|用 macos
+zero_shift_short_en	full	com.apple.dt.Xcode		bangwochayixiazuijindemacosdeyanchi	帮我查一下最近的 macOS 的延迟|帮我查一下最近的 macos 的延迟
+zero_shift_short_en	full	com.apple.Safari		jintianxiawuceshiyixiamacosdedaima	今天下午测试一下 macOS 的代码|今天下午测试一下 macos 的代码
+zero_shift_short_en	full	md.obsidian		kankanios	看看 iOS|看看 ios
+zero_shift_short_en	full	com.microsoft.VSCode		yongios	用 iOS|用 ios
+zero_shift_short_en	full	com.apple.Safari		zhijiedaochuchengiosyoumeiyoubaocuo	直接导出成 iOS 有没有报错|直接导出成 ios 有没有报错
+zero_shift_short_en	full	com.tencent.xinWeChat		bangworeviewyixiazhegeiosyijinghebingle	帮我 review 一下这个 iOS 已经合并了|帮我 review 一下这个 ios 已经合并了
+zero_shift_short_en	full	com.apple.Notes		kankandocker	看看 Docker|看看 docker
+zero_shift_short_en	full	com.microsoft.VSCode		yongdocker	用 Docker|用 docker
+zero_shift_short_en	full	com.apple.Notes		zhunbeibapeizhigaichengdockeryoumeiyoubaocuo	准备把配置改成 Docker 有没有报错|准备把配置改成 docker 有没有报错
+zero_shift_short_en	full	com.tencent.xinWeChat		womenxuyaoyouhuayixiadockerderizhi	我们需要优化一下 Docker 的日志|我们需要优化一下 docker 的日志
+zero_shift_short_en	full	com.apple.dt.Xcode		kankankubernetes	看看 Kubernetes|看看 kubernetes
+zero_shift_short_en	full	com.apple.Safari		yongkubernetes	用 Kubernetes|用 kubernetes
+zero_shift_short_en	full	md.obsidian		mafanjianchayixiakubernetesdepeizhi	麻烦检查一下 Kubernetes 的配置|麻烦检查一下 kubernetes 的配置
+zero_shift_short_en	full	md.obsidian		zhelibaocuolekanxiakubernetesdeyanchi	这里报错了看下 Kubernetes 的延迟|这里报错了看下 kubernetes 的延迟
+zero_shift_short_en	full	com.apple.dt.Xcode		kankanpostgresql	看看 PostgreSQL|看看 postgresql
+zero_shift_short_en	full	com.mitchellh.ghostty		yongpostgresql	用 PostgreSQL|用 postgresql
+zero_shift_short_en	full	com.microsoft.VSCode		zhelibaocuolekanxiapostgresqldepeizhi	这里报错了看下 PostgreSQL 的配置|这里报错了看下 postgresql 的配置
+zero_shift_short_en	full	com.apple.Safari		womenxuyaoyouhuayixiapostgresqldexingneng	我们需要优化一下 PostgreSQL 的性能|我们需要优化一下 postgresql 的性能
+zero_shift_short_en	full	com.apple.Safari		kankansqlite	看看 SQLite|看看 sqlite
+zero_shift_short_en	full	com.apple.Notes		yongsqlite	用 SQLite|用 sqlite
+zero_shift_short_en	full	md.obsidian		qingkanyixiazhegesqliteyijinghebingle	请看一下这个 SQLite 已经合并了|请看一下这个 sqlite 已经合并了
+zero_shift_short_en	full	com.apple.Notes		mafanjianchayixiasqlitedeyanchi	麻烦检查一下 SQLite 的延迟|麻烦检查一下 sqlite 的延迟
+zero_shift_short_en	full	com.apple.dt.Xcode		kankantypescript	看看 TypeScript|看看 typescript
+zero_shift_short_en	full	com.microsoft.VSCode		yongtypescript	用 TypeScript|用 typescript
+zero_shift_short_en	full	com.microsoft.VSCode		qingkanyixiazhegetypescriptdexingneng	请看一下这个 TypeScript 的性能|请看一下这个 typescript 的性能
+zero_shift_short_en	full	com.tencent.xinWeChat		bangworeviewyixiazhegetypescriptderizhi	帮我 review 一下这个 TypeScript 的日志|帮我 review 一下这个 typescript 的日志
+zero_shift_short_en	full	com.apple.Safari		kankanpytorch	看看 PyTorch|看看 pytorch
+zero_shift_short_en	full	com.apple.Safari		yongpytorch	用 PyTorch|用 pytorch
+zero_shift_short_en	full	com.apple.Safari		bazhegemokuaiqiandaopytorchdewenti	把这个模块迁到 PyTorch 的问题|把这个模块迁到 pytorch 的问题
+zero_shift_short_en	full	com.apple.Notes		zhelibaocuolekanxiapytorchyijinghebingle	这里报错了看下 PyTorch 已经合并了|这里报错了看下 pytorch 已经合并了
+zero_shift_short_en	full	md.obsidian		kankanqwen	看看 Qwen|看看 qwen
+zero_shift_short_en	full	com.apple.dt.Xcode		yongqwen	用 Qwen|用 qwen
+zero_shift_short_en	full	com.microsoft.VSCode		bangworeviewyixiazhegeqwenyoumeiyoubaocuo	帮我 review 一下这个 Qwen 有没有报错|帮我 review 一下这个 qwen 有没有报错
+zero_shift_short_en	full	com.tencent.xinWeChat		xianpaoyixiabendideqwenyoumeiyoubaocuo	先跑一下本地的 Qwen 有没有报错|先跑一下本地的 qwen 有没有报错
+zero_shift_short_en	full	com.mitchellh.ghostty		kankanclaude	看看 Claude|看看 claude
+zero_shift_short_en	full	md.obsidian		yongclaude	用 Claude|用 claude
+zero_shift_short_en	full	com.apple.Safari		womenxuyaoyouhuayixiaclaudedepeizhi	我们需要优化一下 Claude 的配置|我们需要优化一下 claude 的配置
+zero_shift_short_en	full	md.obsidian		jintianxiawuceshiyixiaclaudepaodehenkuai	今天下午测试一下 Claude 跑得很快|今天下午测试一下 claude 跑得很快
+zero_shift_short_en	full	com.microsoft.VSCode		kankanchatgpt	看看 ChatGPT|看看 chatgpt
+zero_shift_short_en	full	md.obsidian		yongchatgpt	用 ChatGPT|用 chatgpt
+zero_shift_short_en	full	com.apple.Safari		bangwochayixiazuijindechatgptyijinghebingle	帮我查一下最近的 ChatGPT 已经合并了|帮我查一下最近的 chatgpt 已经合并了
+zero_shift_short_en	full	com.apple.Safari		gangcaixiufuleyigechatgptdewenti	刚才修复了一个 ChatGPT 的问题|刚才修复了一个 chatgpt 的问题
+zero_shift_short_en	full	md.obsidian		kankandeepseek	看看 DeepSeek|看看 deepseek
+zero_shift_short_en	full	com.apple.dt.Xcode		yongdeepseek	用 DeepSeek|用 deepseek
+zero_shift_short_en	full	com.mitchellh.ghostty		zhelibaocuolekanxiadeepseekdepeizhi	这里报错了看下 DeepSeek 的配置|这里报错了看下 deepseek 的配置
+zero_shift_short_en	full	com.tencent.xinWeChat		bangwochayixiazuijindedeepseekyijinghebingle	帮我查一下最近的 DeepSeek 已经合并了|帮我查一下最近的 deepseek 已经合并了
+zero_shift_short_en	full	com.microsoft.VSCode		kankancopilot	看看 Copilot|看看 copilot
+zero_shift_short_en	full	com.apple.dt.Xcode		yongcopilot	用 Copilot|用 copilot
+zero_shift_short_en	full	com.apple.Safari		jintianxiawuceshiyixiacopilotdewenti	今天下午测试一下 Copilot 的问题|今天下午测试一下 copilot 的问题
+zero_shift_short_en	full	com.apple.Notes		qingkanyixiazhegecopilotdewenti	请看一下这个 Copilot 的问题|请看一下这个 copilot 的问题
+zero_shift_short_en	full	com.apple.Notes		kankancursor	看看 Cursor|看看 cursor
+zero_shift_short_en	full	md.obsidian		yongcursor	用 Cursor|用 cursor
+zero_shift_short_en	full	md.obsidian		jintianxiawuceshiyixiacursordedaima	今天下午测试一下 Cursor 的代码|今天下午测试一下 cursor 的代码
+zero_shift_short_en	full	com.tencent.xinWeChat		zhelibaocuolekanxiacursordeyanchi	这里报错了看下 Cursor 的延迟|这里报错了看下 cursor 的延迟
+zero_shift_short_en	full	com.microsoft.VSCode		kankanpulumi	看看 Pulumi|看看 pulumi
+zero_shift_short_en	full	com.tencent.xinWeChat		yongpulumi	用 Pulumi|用 pulumi
+zero_shift_short_en	full	com.tencent.xinWeChat		gangcaixiufuleyigepulumiderizhi	刚才修复了一个 Pulumi 的日志|刚才修复了一个 pulumi 的日志
+zero_shift_short_en	full	com.apple.Notes		bangworeviewyixiazhegepulumidewenti	帮我 review 一下这个 Pulumi 的问题|帮我 review 一下这个 pulumi 的问题
+zero_shift_short_en	full	com.microsoft.VSCode		kankangithub	看看 GitHub|看看 github
+zero_shift_short_en	full	com.tencent.xinWeChat		yonggithub	用 GitHub|用 github
+zero_shift_short_en	full	com.mitchellh.ghostty		bangworeviewyixiazhegegithubyijinghebingle	帮我 review 一下这个 GitHub 已经合并了|帮我 review 一下这个 github 已经合并了
+zero_shift_short_en	full	com.tencent.xinWeChat		chongxinbianyiyixiagithubdeyanchi	重新编译一下 GitHub 的延迟|重新编译一下 github 的延迟
+zero_shift_short_en	full	com.apple.Notes		kankanobsidian	看看 Obsidian|看看 obsidian
+zero_shift_short_en	full	md.obsidian		yongobsidian	用 Obsidian|用 obsidian
+zero_shift_short_en	full	com.apple.Notes		wogangtileyigeobsidiandedaima	我刚提了一个 Obsidian 的代码|我刚提了一个 obsidian 的代码
+zero_shift_short_en	full	com.tencent.xinWeChat		zhunbeibapeizhigaichengobsidiandedaima	准备把配置改成 Obsidian 的代码|准备把配置改成 obsidian 的代码
+zero_shift_short_en	full	com.microsoft.VSCode		kankannotion	看看 Notion|看看 notion
+zero_shift_short_en	full	com.apple.Notes		yongnotion	用 Notion|用 notion
+zero_shift_short_en	full	com.tencent.xinWeChat		chongxinbianyiyixianotionpaodehenkuai	重新编译一下 Notion 跑得很快|重新编译一下 notion 跑得很快
+zero_shift_short_en	full	com.tencent.xinWeChat		zhelibaocuolekanxianotionderizhi	这里报错了看下 Notion 的日志|这里报错了看下 notion 的日志
+zero_shift_short_en	full	md.obsidian		kankanfigma	看看 Figma|看看 figma
+zero_shift_short_en	full	com.microsoft.VSCode		yongfigma	用 Figma|用 figma
+zero_shift_short_en	full	com.microsoft.VSCode		chongxinbianyiyixiafigmadepeizhi	重新编译一下 Figma 的配置|重新编译一下 figma 的配置
+zero_shift_short_en	full	com.tencent.xinWeChat		jintianxiawuceshiyixiafigmapaodehenkuai	今天下午测试一下 Figma 跑得很快|今天下午测试一下 figma 跑得很快
+zero_shift_short_en	full	com.apple.dt.Xcode		kankanghostty	看看 Ghostty|看看 ghostty
+zero_shift_short_en	full	com.apple.Notes		yongghostty	用 Ghostty|用 ghostty
+zero_shift_short_en	full	md.obsidian		womenxuyaoyouhuayixiaghosttydewenti	我们需要优化一下 Ghostty 的问题|我们需要优化一下 ghostty 的问题
+zero_shift_short_en	full	com.apple.Notes		jintianxiawuceshiyixiaghosttyyijinghebingle	今天下午测试一下 Ghostty 已经合并了|今天下午测试一下 ghostty 已经合并了
+zero_shift_short_en	full	com.mitchellh.ghostty		kankannginx	看看 Nginx|看看 nginx
+zero_shift_short_en	full	com.tencent.xinWeChat		yongnginx	用 Nginx|用 nginx
+zero_shift_short_en	full	com.microsoft.VSCode		zhunbeibapeizhigaichengnginxdexingneng	准备把配置改成 Nginx 的性能|准备把配置改成 nginx 的性能
+zero_shift_short_en	full	com.tencent.xinWeChat		womenxuyaoyouhuayixianginxdexingneng	我们需要优化一下 Nginx 的性能|我们需要优化一下 nginx 的性能
+zero_shift_short_en	full	com.mitchellh.ghostty		kankanredis	看看 Redis|看看 redis
+zero_shift_short_en	full	com.microsoft.VSCode		yongredis	用 Redis|用 redis
+zero_shift_short_en	full	com.apple.Safari		bangworeviewyixiazhegeredis	帮我 review 一下这个 Redis|帮我 review 一下这个 redis
+zero_shift_short_en	full	com.apple.Notes		gangcaixiufuleyigeredisdewenti	刚才修复了一个 Redis 的问题|刚才修复了一个 redis 的问题
+zero_shift_short_en	full	com.apple.Safari		kankankafka	看看 Kafka|看看 kafka
+zero_shift_short_en	full	com.apple.Safari		yongkafka	用 Kafka|用 kafka
+zero_shift_short_en	full	com.mitchellh.ghostty		gangcaixiufuleyigekafkapaodehenkuai	刚才修复了一个 Kafka 跑得很快|刚才修复了一个 kafka 跑得很快
+zero_shift_short_en	full	com.tencent.xinWeChat		bazhegemokuaiqiandaokafkadexingneng	把这个模块迁到 Kafka 的性能|把这个模块迁到 kafka 的性能
+zero_shift_short_en	full	com.apple.Safari		kankanmarkdown	看看 Markdown|看看 markdown
+zero_shift_short_en	full	com.apple.dt.Xcode		yongmarkdown	用 Markdown|用 markdown
+zero_shift_short_en	full	com.apple.Safari		chongxinbianyiyixiamarkdownderizhi	重新编译一下 Markdown 的日志|重新编译一下 markdown 的日志
+zero_shift_short_en	full	com.apple.Notes		xianpaoyixiabendidemarkdownpaodehenkuai	先跑一下本地的 Markdown 跑得很快|先跑一下本地的 markdown 跑得很快
+zero_shift_short_en	full	com.apple.Safari		kankanlatex	看看 LaTeX|看看 latex
+zero_shift_short_en	full	com.apple.Notes		yonglatex	用 LaTeX|用 latex
+zero_shift_short_en	full	com.tencent.xinWeChat		jintianxiawuceshiyixialatexpaodehenkuai	今天下午测试一下 LaTeX 跑得很快|今天下午测试一下 latex 跑得很快
+zero_shift_short_en	full	md.obsidian		gangcaixiufuleyigelatexdexingneng	刚才修复了一个 LaTeX 的性能|刚才修复了一个 latex 的性能
+zero_shift_short_en	full	com.apple.Safari		kankancloudflare	看看 Cloudflare|看看 cloudflare
+zero_shift_short_en	full	com.mitchellh.ghostty		yongcloudflare	用 Cloudflare|用 cloudflare
+zero_shift_short_en	full	com.tencent.xinWeChat		bazhegemokuaiqiandaocloudflarededaima	把这个模块迁到 Cloudflare 的代码|把这个模块迁到 cloudflare 的代码
+zero_shift_short_en	full	com.tencent.xinWeChat		xianshangjiankongfaxiancloudflaredewenti	线上监控发现 Cloudflare 的问题|线上监控发现 cloudflare 的问题
+zero_shift_short_en	full	com.microsoft.VSCode		kankansafetensors	看看 Safetensors|看看 SafeTensors|看看 safetensors
+zero_shift_short_en	full	com.mitchellh.ghostty		yongsafetensors	用 Safetensors|用 SafeTensors|用 safetensors
+zero_shift_short_en	full	md.obsidian		xianpaoyixiabendidesafetensors	先跑一下本地的 Safetensors|先跑一下本地的 SafeTensors|先跑一下本地的 safetensors
+zero_shift_short_en	full	com.apple.Safari		qingkanyixiazhegesafetensorsdeyanchi	请看一下这个 Safetensors 的延迟|请看一下这个 SafeTensors 的延迟|请看一下这个 safetensors 的延迟
+zero_shift_short_en	full	com.apple.Safari		kankanapp	看看 App|看看 app
+zero_shift_short_en	full	com.apple.dt.Xcode		yongapp	用 App|用 app
+zero_shift_short_en	full	md.obsidian		xianshangjiankongfaxianappderizhi	线上监控发现 App 的日志|线上监控发现 app 的日志
+zero_shift_short_en	full	com.tencent.xinWeChat		bangworeviewyixiazhegeappdeyanchi	帮我 review 一下这个 App 的延迟|帮我 review 一下这个 app 的延迟
+zero_shift_short_en	full	com.tencent.xinWeChat		kankanmac	看看 Mac|看看 mac
+zero_shift_short_en	full	com.apple.Safari		yongmac	用 Mac|用 mac
+zero_shift_short_en	full	com.microsoft.VSCode		qingkanyixiazhegemacpaodehenkuai	请看一下这个 Mac 跑得很快|请看一下这个 mac 跑得很快
+zero_shift_short_en	full	md.obsidian		bangwochayixiazuijindemacyoumeiyoubaocuo	帮我查一下最近的 Mac 有没有报错|帮我查一下最近的 mac 有没有报错
+zero_shift_short_en	full	com.tencent.xinWeChat		kankannpm	看看 npm|看看 NPM
+zero_shift_short_en	full	com.mitchellh.ghostty		yongnpm	用 npm|用 NPM
+zero_shift_short_en	full	com.mitchellh.ghostty		zhijiedaochuchengnpmyoumeiyoubaocuo	直接导出成 npm 有没有报错|直接导出成 NPM 有没有报错
+zero_shift_short_en	full	com.tencent.xinWeChat		xianshangjiankongfaxiannpmderizhi	线上监控发现 npm 的日志|线上监控发现 NPM 的日志
+zero_shift_short_en	full	com.apple.Notes		kankanbun	看看 Bun|看看 bun
+zero_shift_short_en	full	com.apple.dt.Xcode		yongbun	用 Bun|用 bun
+zero_shift_short_en	full	com.apple.dt.Xcode		bangworeviewyixiazhegebundewenti	帮我 review 一下这个 Bun 的问题|帮我 review 一下这个 bun 的问题
+zero_shift_short_en	full	com.tencent.xinWeChat		gangcaixiufuleyigebundepeizhi	刚才修复了一个 Bun 的配置|刚才修复了一个 bun 的配置
+zero_shift_short_en	full	com.apple.Safari		kankanvim	看看 Vim|看看 vim
+zero_shift_short_en	full	md.obsidian		yongvim	用 Vim|用 vim
+zero_shift_short_en	full	com.tencent.xinWeChat		chongxinbianyiyixiavimdepeizhi	重新编译一下 Vim 的配置|重新编译一下 vim 的配置
+zero_shift_short_en	full	md.obsidian		womenxuyaoyouhuayixiavimdepeizhi	我们需要优化一下 Vim 的配置|我们需要优化一下 vim 的配置
+zero_shift_short_en	full	com.mitchellh.ghostty		kankanzsh	看看 Zsh|看看 zsh
+zero_shift_short_en	full	md.obsidian		yongzsh	用 Zsh|用 zsh
+zero_shift_short_en	full	com.apple.Notes		bangwochayixiazuijindezshdepeizhi	帮我查一下最近的 Zsh 的配置|帮我查一下最近的 zsh 的配置
+zero_shift_short_en	full	com.tencent.xinWeChat		jintianxiawuceshiyixiazshyoumeiyoubaocuo	今天下午测试一下 Zsh 有没有报错|今天下午测试一下 zsh 有没有报错
+zero_shift_short_en	full	com.mitchellh.ghostty		kankanjwt	看看 JWT|看看 jwt
+zero_shift_short_en	full	md.obsidian		yongjwt	用 JWT|用 jwt
+zero_shift_short_en	full	com.mitchellh.ghostty		zhijiedaochuchengjwtderizhi	直接导出成 JWT 的日志|直接导出成 jwt 的日志
+zero_shift_short_en	full	md.obsidian		chongxinbianyiyixiajwtdexingneng	重新编译一下 JWT 的性能|重新编译一下 jwt 的性能
+zero_shift_short_en	full	md.obsidian		kankandns	看看 DNS|看看 dns
+zero_shift_short_en	full	com.mitchellh.ghostty		yongdns	用 DNS|用 dns
+zero_shift_short_en	full	com.apple.Safari		bangwochayixiazuijindednsderizhi	帮我查一下最近的 DNS 的日志|帮我查一下最近的 dns 的日志
+zero_shift_short_en	full	com.tencent.xinWeChat		xianpaoyixiabendidednsdeyanchi	先跑一下本地的 DNS 的延迟|先跑一下本地的 dns 的延迟
+zero_shift_short_en	full	com.mitchellh.ghostty		kankantls	看看 TLS|看看 tls
+zero_shift_short_en	full	com.apple.Notes		yongtls	用 TLS|用 tls
+zero_shift_short_en	full	com.apple.Notes		bangwochayixiazuijindetlsyoumeiyoubaocuo	帮我查一下最近的 TLS 有没有报错|帮我查一下最近的 tls 有没有报错
+zero_shift_short_en	full	com.apple.Notes		mafanjianchayixiatlsyijinghebingle	麻烦检查一下 TLS 已经合并了|麻烦检查一下 tls 已经合并了
+zero_shift_short_en	full	com.apple.Notes		kankantcp	看看 TCP|看看 tcp
+zero_shift_short_en	full	com.tencent.xinWeChat		yongtcp	用 TCP|用 tcp
+zero_shift_short_en	full	com.mitchellh.ghostty		bangwochayixiazuijindetcpyijinghebingle	帮我查一下最近的 TCP 已经合并了|帮我查一下最近的 tcp 已经合并了
+zero_shift_short_en	full	com.apple.Safari		zhunbeibapeizhigaichengtcppaodehenkuai	准备把配置改成 TCP 跑得很快|准备把配置改成 tcp 跑得很快
+zero_shift_short_en	full	com.mitchellh.ghostty		kankanaws	看看 AWS|看看 aws
+zero_shift_short_en	full	com.apple.Notes		yongaws	用 AWS|用 aws
+zero_shift_short_en	full	com.microsoft.VSCode		chongxinbianyiyixiaaws	重新编译一下 AWS|重新编译一下 aws
+zero_shift_short_en	full	com.apple.Notes		chongxinbianyiyixiaawsdeyanchi	重新编译一下 AWS 的延迟|重新编译一下 aws 的延迟
+zero_shift_short_en	full	com.apple.Safari		kankanram	看看 RAM|看看 ram
+zero_shift_short_en	full	com.apple.dt.Xcode		yongram	用 RAM|用 ram
+zero_shift_short_en	full	com.apple.dt.Xcode		mafanjianchayixiaramdexingneng	麻烦检查一下 RAM 的性能|麻烦检查一下 ram 的性能
+zero_shift_short_en	full	com.apple.Notes		mafanjianchayixiaramdexingneng	麻烦检查一下 RAM 的性能|麻烦检查一下 ram 的性能
+zero_shift_short_en	full	com.apple.dt.Xcode		kankanssd	看看 SSD|看看 ssd
+zero_shift_short_en	full	com.mitchellh.ghostty		yongssd	用 SSD|用 ssd
+zero_shift_short_en	full	com.tencent.xinWeChat		zhijiedaochuchengssdyoumeiyoubaocuo	直接导出成 SSD 有没有报错|直接导出成 ssd 有没有报错
+zero_shift_short_en	full	com.apple.Safari		xianshangjiankongfaxianssdyoumeiyoubaocuo	线上监控发现 SSD 有没有报错|线上监控发现 ssd 有没有报错
+tech_phrases_nondev	full	com.apple.Notes		suoliduguocu	锁粒度过粗
+tech_phrases_dev	full	com.mitchellh.ghostty		suoliduguocu	锁粒度过粗
+tech_phrases_nondev	full	com.apple.Safari		suolidutaicu	锁粒度太粗
+tech_phrases_dev	full	com.apple.dt.Xcode		suolidutaicu	锁粒度太粗
+tech_phrases_nondev	full	com.apple.Safari		suoliduyouhua	锁粒度优化
+tech_phrases_dev	full	com.microsoft.VSCode		suoliduyouhua	锁粒度优化
+tech_phrases_nondev	full	com.apple.Notes		xilidusuo	细粒度锁
+tech_phrases_dev	full	com.microsoft.VSCode		xilidusuo	细粒度锁
+tech_phrases_nondev	full	com.apple.Notes		culidusuo	粗粒度锁
+tech_phrases_dev	full	com.mitchellh.ghostty		culidusuo	粗粒度锁
+tech_phrases_nondev	full	md.obsidian		wusuoduilie	无锁队列
+tech_phrases_dev	full	com.microsoft.VSCode		wusuoduilie	无锁队列
+tech_phrases_nondev	full	com.apple.Notes		wusuoshujujiegou	无锁数据结构
+tech_phrases_dev	full	com.mitchellh.ghostty		wusuoshujujiegou	无锁数据结构
+tech_phrases_nondev	full	com.tencent.xinWeChat		zixuansuokaixiao	自旋锁开销
+tech_phrases_dev	full	com.microsoft.VSCode		zixuansuokaixiao	自旋锁开销
+tech_phrases_nondev	full	com.apple.Safari		duxiesuojingzheng	读写锁竞争
+tech_phrases_dev	full	com.apple.dt.Xcode		duxiesuojingzheng	读写锁竞争
+tech_phrases_nondev	full	md.obsidian		yuxiantuihuo	余弦退火
+tech_phrases_dev	full	com.mitchellh.ghostty		yuxiantuihuo	余弦退火
+tech_phrases_nondev	full	com.apple.Notes		yuxiantuihuodiaodu	余弦退火调度
+tech_phrases_dev	full	com.mitchellh.ghostty		yuxiantuihuodiaodu	余弦退火调度
+tech_phrases_nondev	full	com.apple.Notes		yuxiantuihuoxuexilv	余弦退火学习率
+tech_phrases_dev	full	com.mitchellh.ghostty		yuxiantuihuoxuexilv	余弦退火学习率
+tech_phrases_nondev	full	md.obsidian		shusousuokuandu	束搜索宽度
+tech_phrases_dev	full	com.mitchellh.ghostty		shusousuokuandu	束搜索宽度
+tech_phrases_nondev	full	md.obsidian		shusousuojiema	束搜索解码
+tech_phrases_dev	full	com.apple.dt.Xcode		shusousuojiema	束搜索解码
+tech_phrases_nondev	full	com.tencent.xinWeChat		shusousuojianzhi	束搜索剪枝
+tech_phrases_dev	full	com.apple.dt.Xcode		shusousuojianzhi	束搜索剪枝
+tech_phrases_nondev	full	md.obsidian		huancunxingweigongxiang	缓存行伪共享
+tech_phrases_dev	full	com.mitchellh.ghostty		huancunxingweigongxiang	缓存行伪共享
+tech_phrases_nondev	full	com.tencent.xinWeChat		weigongxiangwenti	伪共享问题
+tech_phrases_dev	full	com.microsoft.VSCode		weigongxiangwenti	伪共享问题
+tech_phrases_nondev	full	com.apple.Safari		bimianweigongxiang	避免伪共享
+tech_phrases_dev	full	com.apple.dt.Xcode		bimianweigongxiang	避免伪共享
+tech_phrases_nondev	full	com.apple.Notes		huancunxingduiqi	缓存行对齐
+tech_phrases_dev	full	com.microsoft.VSCode		huancunxingduiqi	缓存行对齐
+tech_phrases_nondev	full	com.tencent.xinWeChat		midengxingsheji	幂等性设计
+tech_phrases_dev	full	com.mitchellh.ghostty		midengxingsheji	幂等性设计
+tech_phrases_nondev	full	com.apple.Notes		baozhengmidengxing	保证幂等性
+tech_phrases_dev	full	com.mitchellh.ghostty		baozhengmidengxing	保证幂等性
+tech_phrases_nondev	full	com.apple.Notes		jiekoumidengxing	接口幂等性
+tech_phrases_dev	full	com.mitchellh.ghostty		jiekoumidengxing	接口幂等性
+tech_phrases_nondev	full	md.obsidian		jilianguzhang	级联故障
+tech_phrases_dev	full	com.apple.dt.Xcode		jilianguzhang	级联故障
+tech_phrases_nondev	full	com.tencent.xinWeChat		jilianshixiao	级联失效
+tech_phrases_dev	full	com.apple.dt.Xcode		jilianshixiao	级联失效
+tech_phrases_nondev	full	com.apple.Notes		jilianshanchu	级联删除
+tech_phrases_dev	full	com.microsoft.VSCode		jilianshanchu	级联删除
+tech_phrases_nondev	full	com.apple.Notes		beiyajizhi	背压机制
+tech_phrases_dev	full	com.mitchellh.ghostty		beiyajizhi	背压机制
+tech_phrases_nondev	full	com.tencent.xinWeChat		beiyakongzhi	背压控制
+tech_phrases_dev	full	com.microsoft.VSCode		beiyakongzhi	背压控制
+tech_phrases_nondev	full	com.apple.Notes		fanyacelve	反压策略
+tech_phrases_dev	full	com.microsoft.VSCode		fanyacelve	反压策略
+tech_phrases_nondev	full	com.apple.Notes		kuaizhaogeli	快照隔离
+tech_phrases_dev	full	com.apple.dt.Xcode		kuaizhaogeli	快照隔离
+tech_phrases_nondev	full	md.obsidian		kuaizhaogelijibie	快照隔离级别
+tech_phrases_dev	full	com.apple.dt.Xcode		kuaizhaogelijibie	快照隔离级别
+tech_phrases_nondev	full	com.tencent.xinWeChat		bukechongfudu	不可重复读
+tech_phrases_dev	full	com.apple.dt.Xcode		bukechongfudu	不可重复读
+tech_phrases_nondev	full	com.tencent.xinWeChat		rongduanjiangji	熔断降级
+tech_phrases_dev	full	com.apple.dt.Xcode		rongduanjiangji	熔断降级
+tech_phrases_nondev	full	com.apple.Safari		rongduanjiangjicelve	熔断降级策略
+tech_phrases_dev	full	com.microsoft.VSCode		rongduanjiangjicelve	熔断降级策略
+tech_phrases_nondev	full	com.tencent.xinWeChat		lingkaobeijishu	零拷贝技术
+tech_phrases_dev	full	com.apple.dt.Xcode		lingkaobeijishu	零拷贝技术
+tech_phrases_nondev	full	md.obsidian		lingkaobeineicunyingshe	零拷贝内存映射
+tech_phrases_dev	full	com.mitchellh.ghostty		lingkaobeineicunyingshe	零拷贝内存映射
+tech_phrases_nondev	full	com.apple.Safari		huanxinghuanchongqu	环形缓冲区
+tech_phrases_dev	full	com.microsoft.VSCode		huanxinghuanchongqu	环形缓冲区
+tech_phrases_nondev	full	com.apple.Safari		neicunchifuyong	内存池复用
+tech_phrases_dev	full	com.mitchellh.ghostty		neicunchifuyong	内存池复用
+tech_phrases_nondev	full	com.apple.Safari		lianjiechipeizhi	连接池配置
+tech_phrases_dev	full	com.mitchellh.ghostty		lianjiechipeizhi	连接池配置
+tech_phrases_nondev	full	com.apple.Safari		xianchengchidaxiao	线程池大小
+tech_phrases_dev	full	com.mitchellh.ghostty		xianchengchidaxiao	线程池大小
+tech_phrases_nondev	full	com.apple.Notes		duxiefenlijiagou	读写分离架构
+tech_phrases_dev	full	com.apple.dt.Xcode		duxiefenlijiagou	读写分离架构
+tech_phrases_nondev	full	com.tencent.xinWeChat		fugaisuoyinchaxun	覆盖索引查询
+tech_phrases_dev	full	com.mitchellh.ghostty		fugaisuoyinchaxun	覆盖索引查询
+tech_phrases_nondev	full	com.apple.Safari		lianluzhuizongxitong	链路追踪系统
+tech_phrases_dev	full	com.mitchellh.ghostty		lianluzhuizongxitong	链路追踪系统
+tech_phrases_nondev	full	md.obsidian		lanlvbushufangan	蓝绿部署方案
+tech_phrases_dev	full	com.apple.dt.Xcode		lanlvbushufangan	蓝绿部署方案
+tech_phrases_nondev	full	com.tencent.xinWeChat		huidufabuliucheng	灰度发布流程
+tech_phrases_dev	full	com.mitchellh.ghostty		huidufabuliucheng	灰度发布流程
+tech_phrases_nondev	full	com.apple.Safari		jinsiquefabu	金丝雀发布
+tech_phrases_dev	full	com.mitchellh.ghostty		jinsiquefabu	金丝雀发布
+tech_phrases_nondev	full	com.apple.Safari		rongqijingxiangfenceng	容器镜像分层
+tech_phrases_dev	full	com.mitchellh.ghostty		rongqijingxiangfenceng	容器镜像分层
+tech_phrases_nondev	full	com.apple.Safari		chixujichengliushuixian	持续集成流水线
+tech_phrases_dev	full	com.mitchellh.ghostty		chixujichengliushuixian	持续集成流水线
+tech_phrases_nondev	full	com.apple.Safari		zhishizhengliuxunlian	知识蒸馏训练
+tech_phrases_dev	full	com.apple.dt.Xcode		zhishizhengliuxunlian	知识蒸馏训练
+tech_phrases_nondev	full	com.tencent.xinWeChat		hunhejingduxunlian	混合精度训练
+tech_phrases_dev	full	com.apple.dt.Xcode		hunhejingduxunlian	混合精度训练
+tech_phrases_nondev	full	com.apple.Notes		tiducaijianyuzhi	梯度裁剪阈值
+tech_phrases_dev	full	com.mitchellh.ghostty		tiducaijianyuzhi	梯度裁剪阈值
+tech_phrases_nondev	full	com.tencent.xinWeChat		tidubaozhawenti	梯度爆炸问题
+tech_phrases_dev	full	com.apple.dt.Xcode		tidubaozhawenti	梯度爆炸问题
+tech_phrases_nondev	full	com.tencent.xinWeChat		tiduxiaoshiwenti	梯度消失问题
+tech_phrases_dev	full	com.apple.dt.Xcode		tiduxiaoshiwenti	梯度消失问题
+tech_phrases_nondev	full	com.tencent.xinWeChat		zaotingcelve	早停策略
+tech_phrases_dev	full	com.apple.dt.Xcode		zaotingcelve	早停策略
+tech_phrases_nondev	full	md.obsidian		fangzhiguonihe	防止过拟合
+tech_phrases_dev	full	com.apple.dt.Xcode		fangzhiguonihe	防止过拟合
+tech_phrases_nondev	full	com.apple.Safari		xuanzhuanweizhibianma	旋转位置编码
+tech_phrases_dev	full	com.mitchellh.ghostty		xuanzhuanweizhibianma	旋转位置编码
+tech_phrases_nondev	full	com.tencent.xinWeChat		fenzuchaxunzhuyili	分组查询注意力
+tech_phrases_dev	full	com.microsoft.VSCode		fenzuchaxunzhuyili	分组查询注意力
+tech_phrases_nondev	full	md.obsidian		zhuyilijizhi	注意力机制
+tech_phrases_dev	full	com.mitchellh.ghostty		zhuyilijizhi	注意力机制
+tech_phrases_nondev	full	com.tencent.xinWeChat		jianzhihuancunyasuo	键值缓存压缩
+tech_phrases_dev	full	com.mitchellh.ghostty		jianzhihuancunyasuo	键值缓存压缩
+tech_phrases_nondev	full	com.apple.Safari		fenciqicibiao	分词器词表
+tech_phrases_dev	full	com.microsoft.VSCode		fenciqicibiao	分词器词表
+tech_phrases_nondev	full	md.obsidian		qianrucengcanshu	嵌入层参数
+tech_phrases_dev	full	com.microsoft.VSCode		qianrucengcanshu	嵌入层参数
+tech_phrases_nondev	full	com.tencent.xinWeChat		toujijiemajiasu	投机解码加速
+tech_phrases_dev	full	com.mitchellh.ghostty		toujijiemajiasu	投机解码加速
+tech_phrases_nondev	full	com.apple.Notes		lianghuaganzhixunlian	量化感知训练
+tech_phrases_dev	full	com.apple.dt.Xcode		lianghuaganzhixunlian	量化感知训练
+tech_phrases_nondev	full	com.apple.Notes		dizhishipeiweitiao	低秩适配微调
+tech_phrases_dev	full	com.mitchellh.ghostty		dizhishipeiweitiao	低秩适配微调
+tech_phrases_nondev	full	com.apple.Safari		suanzirongheyouhua	算子融合优化
+tech_phrases_dev	full	com.mitchellh.ghostty		suanzirongheyouhua	算子融合优化
+tech_phrases_nondev	full	com.apple.Safari		duancetuiliyinqing	端侧推理引擎
+tech_phrases_dev	full	com.apple.dt.Xcode		duancetuiliyinqing	端侧推理引擎
+tech_phrases_nondev	full	com.tencent.xinWeChat		duomotaidamoxing	多模态大模型
+tech_phrases_dev	full	com.microsoft.VSCode		duomotaidamoxing	多模态大模型
+tech_phrases_nondev	full	md.obsidian		bulongguolvqi	布隆过滤器
+tech_phrases_dev	full	com.microsoft.VSCode		bulongguolvqi	布隆过滤器
+tech_phrases_nondev	full	com.apple.Safari		hongheishupingheng	红黑树平衡
+tech_phrases_dev	full	com.microsoft.VSCode		hongheishupingheng	红黑树平衡
+tech_phrases_nondev	full	com.apple.Safari		haxibiaofuzaiyinzi	哈希表负载因子
+tech_phrases_dev	full	com.mitchellh.ghostty		haxibiaofuzaiyinzi	哈希表负载因子
+tech_phrases_nondev	full	com.apple.Safari		dongtaiguihuasuanfa	动态规划算法
+tech_phrases_dev	full	com.microsoft.VSCode		dongtaiguihuasuanfa	动态规划算法
+tech_phrases_nondev	full	com.tencent.xinWeChat		meierpinlvdaopu	梅尔频率倒谱
+tech_phrases_dev	full	com.mitchellh.ghostty		meierpinlvdaopu	梅尔频率倒谱
+tech_phrases_nondev	full	com.apple.Safari		shengxuemoxingjiema	声学模型解码
+tech_phrases_dev	full	com.apple.dt.Xcode		shengxuemoxingjiema	声学模型解码
+tech_phrases_nondev	full	com.apple.Safari		yuyanmoxingchongpai	语言模型重排
+tech_phrases_dev	full	com.apple.dt.Xcode		yuyanmoxingchongpai	语言模型重排
+tech_phrases_nondev	full	com.apple.Safari		chuizhitongbushuaxin	垂直同步刷新
+tech_phrases_dev	full	com.mitchellh.ghostty		chuizhitongbushuaxin	垂直同步刷新
+tech_phrases_nondev	full	com.apple.Safari		zishiyingcaiyang	自适应采样
+tech_phrases_dev	full	com.microsoft.VSCode		zishiyingcaiyang	自适应采样
+tech_phrases_nondev	full	com.apple.Notes		kaermanlvbo	卡尔曼滤波
+tech_phrases_dev	full	com.microsoft.VSCode		kaermanlvbo	卡尔曼滤波
+tech_phrases_nondev	full	md.obsidian		qianrushigujianshengji	嵌入式固件升级
+tech_phrases_dev	full	com.mitchellh.ghostty		qianrushigujianshengji	嵌入式固件升级
+tech_phrases_nondev	full	com.apple.Safari		duandiananquanhuigun	断电安全回滚
+tech_phrases_dev	full	com.apple.dt.Xcode		duandiananquanhuigun	断电安全回滚
+tech_phrases_nondev	full	md.obsidian		kanmengoudingshiqi	看门狗定时器
+tech_phrases_dev	full	com.apple.dt.Xcode		kanmengoudingshiqi	看门狗定时器
+tech_phrases_nondev	full	com.apple.Notes		jingtailianjiefenfa	静态链接分发
+tech_phrases_dev	full	com.microsoft.VSCode		jingtailianjiefenfa	静态链接分发
+tech_phrases_nondev	full	com.tencent.xinWeChat		kuapingtaichouxiangceng	跨平台抽象层
+tech_phrases_dev	full	com.microsoft.VSCode		kuapingtaichouxiangceng	跨平台抽象层
+tech_phrases_nondev	full	com.tencent.xinWeChat		shujujingzhengjiance	数据竞争检测
+tech_phrases_dev	full	com.apple.dt.Xcode		shujujingzhengjiance	数据竞争检测
+tech_phrases_nondev	full	com.apple.Notes		zengliangbianyitisu	增量编译提速
+tech_phrases_dev	full	com.mitchellh.ghostty		zengliangbianyitisu	增量编译提速
+tech_phrases_nondev	full	com.apple.Safari		xianglianghuazhilingji	向量化指令集
+tech_phrases_dev	full	com.mitchellh.ghostty		xianglianghuazhilingji	向量化指令集
+tech_phrases_nondev	full	com.tencent.xinWeChat		yunziyuanzhanpeizhi	云资源栈配置
+tech_phrases_dev	full	com.mitchellh.ghostty		yunziyuanzhanpeizhi	云资源栈配置
+tech_phrases_nondev	full	com.tencent.xinWeChat		yunyuanshengjiagou	云原生架构
+tech_phrases_dev	full	com.microsoft.VSCode		yunyuanshengjiagou	云原生架构
+tech_phrases_nondev	full	com.apple.Notes		fuwuwanggedaili	服务网格代理
+tech_phrases_dev	full	com.mitchellh.ghostty		fuwuwanggedaili	服务网格代理
+tech_phrases_nondev	full	com.apple.Notes		keguancexingpingtai	可观测性平台
+tech_phrases_dev	full	com.apple.dt.Xcode		keguancexingpingtai	可观测性平台
+tech_phrases_nondev	full	com.apple.Safari		hundungongchengyanlian	混沌工程演练
+tech_phrases_dev	full	com.mitchellh.ghostty		hundungongchengyanlian	混沌工程演练
+tech_phrases_nondev	full	com.apple.Safari		lingxinrenanquan	零信任安全
+tech_phrases_dev	full	com.mitchellh.ghostty		lingxinrenanquan	零信任安全
+tech_phrases_nondev	full	com.apple.Safari		shuziqianmingjiaoyan	数字签名校验
+tech_phrases_dev	full	com.apple.dt.Xcode		shuziqianmingjiaoyan	数字签名校验
+tech_phrases_nondev	full	com.tencent.xinWeChat		duandaoduanceshi	端到端测试
+tech_phrases_dev	full	com.microsoft.VSCode		duandaoduanceshi	端到端测试
+tech_phrases_nondev	full	com.apple.Notes		regengxinjizhi	热更新机制
+tech_phrases_dev	full	com.mitchellh.ghostty		regengxinjizhi	热更新机制
+tech_phrases_nondev	full	md.obsidian		lengqidonghaoshi	冷启动耗时
+tech_phrases_dev	full	com.apple.dt.Xcode		lengqidonghaoshi	冷启动耗时
+tech_phrases_nondev	full	com.tencent.xinWeChat		yuanzicaozuotongbu	原子操作同步
+tech_phrases_dev	full	com.apple.dt.Xcode		yuanzicaozuotongbu	原子操作同步
+tech_phrases_nondev	full	com.tencent.xinWeChat		neicunpingzhangzhiling	内存屏障指令
+tech_phrases_dev	full	com.mitchellh.ghostty		neicunpingzhangzhiling	内存屏障指令
+tech_phrases_nondev	full	com.apple.Safari		xitongdiaoyongkaixiao	系统调用开销
+tech_phrases_dev	full	com.apple.dt.Xcode		xitongdiaoyongkaixiao	系统调用开销
+tech_phrases_nondev	full	com.apple.Safari		fuzaijunhengcelve	负载均衡策略
+tech_phrases_dev	full	com.apple.dt.Xcode		fuzaijunhengcelve	负载均衡策略
+tech_phrases_nondev	full	com.tencent.xinWeChat		fanxiangdailizhuanfa	反向代理转发
+tech_phrases_dev	full	com.mitchellh.ghostty		fanxiangdailizhuanfa	反向代理转发
+tech_phrases_nondev	full	com.apple.Notes		fuwufaxianzhuce	服务发现注册
+tech_phrases_dev	full	com.microsoft.VSCode		fuwufaxianzhuce	服务发现注册
+tech_phrases_nondev	full	com.apple.Safari		shijianxunhuanmoxing	事件循环模型
+tech_phrases_dev	full	com.microsoft.VSCode		shijianxunhuanmoxing	事件循环模型
+tech_phrases_nondev	full	com.apple.Notes		tuntuliangfanbei	吞吐量翻倍
+tech_phrases_dev	full	com.apple.dt.Xcode		tuntuliangfanbei	吞吐量翻倍
+tech_phrases_nondev	full	com.apple.Safari		duohekuozhanxing	多核扩展性
+tech_phrases_dev	full	com.microsoft.VSCode		duohekuozhanxing	多核扩展性
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichasuoliduguocudailaidexingnengpingjing	我们正在排查锁粒度过粗带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualesuolidutaicudailaidexingnengpingjing	这个版本重点优化了锁粒度太粗带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulesuoliduyouhuadailaidexingnengpingjing	线上压测暴露了锁粒度优化带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiaxilidusuodailaidexingnengpingjing	今天讨论了一下细粒度锁带来的性能瓶颈
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijiluleculidusuodailaidexingnengpingjing	文档里详细记录了粗粒度锁带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuewusuoduiliedailaidexingnengpingjing	建议优先解决无锁队列带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichawusuoshujujiegouzaibingfaxiadebiaoxian	我们正在排查无锁数据结构在并发下的表现
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualezixuansuokaixiaozaibingfaxiadebiaoxian	这个版本重点优化了自旋锁开销在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaoluleduxiesuojingzhengzaibingfaxiadebiaoxian	线上压测暴露了读写锁竞争在并发下的表现
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiayuxiantuihuozaibingfaxiadebiaoxian	今天讨论了一下余弦退火在并发下的表现
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijiluleyuxiantuihuodiaoduzaibingfaxiadebiaoxian	文档里详细记录了余弦退火调度在并发下的表现
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueyuxiantuihuoxuexilvzaibingfaxiadebiaoxian	建议优先解决余弦退火学习率在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichashusousuokuandudejutishixianfangan	我们正在排查束搜索宽度的具体实现方案
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeshusousuojiemadejutishixianfangan	这个版本重点优化了束搜索解码的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaoluleshusousuojianzhidejutishixianfangan	线上压测暴露了束搜索剪枝的具体实现方案
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiahuancunxingweigongxiangdejutishixianfangan	今天讨论了一下缓存行伪共享的具体实现方案
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijiluleweigongxiangwentidejutishixianfangan	文档里详细记录了伪共享问题的具体实现方案
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuebimianweigongxiangdejutishixianfangan	建议优先解决避免伪共享的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichahuancunxingduiqifeichangguanjian	我们正在排查缓存行对齐非常关键
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualemidengxingshejifeichangguanjian	这个版本重点优化了幂等性设计非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulebaozhengmidengxingfeichangguanjian	线上压测暴露了保证幂等性非常关键
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiajiekoumidengxingfeichangguanjian	今天讨论了一下接口幂等性非常关键
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulejilianguzhangfeichangguanjian	文档里详细记录了级联故障非常关键
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuejilianshixiaofeichangguanjian	建议优先解决级联失效非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichajilianshanchudailaidexingnengpingjing	我们正在排查级联删除带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualebeiyajizhidailaidexingnengpingjing	这个版本重点优化了背压机制带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulebeiyakongzhidailaidexingnengpingjing	线上压测暴露了背压控制带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiafanyacelvedailaidexingnengpingjing	今天讨论了一下反压策略带来的性能瓶颈
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulekuaizhaogelidailaidexingnengpingjing	文档里详细记录了快照隔离带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuekuaizhaogelijibiedailaidexingnengpingjing	建议优先解决快照隔离级别带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichabukechongfuduzaibingfaxiadebiaoxian	我们正在排查不可重复读在并发下的表现
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualerongduanjiangjizaibingfaxiadebiaoxian	这个版本重点优化了熔断降级在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulerongduanjiangjicelvezaibingfaxiadebiaoxian	线上压测暴露了熔断降级策略在并发下的表现
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixialingkaobeijishuzaibingfaxiadebiaoxian	今天讨论了一下零拷贝技术在并发下的表现
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulelingkaobeineicunyingshezaibingfaxiadebiaoxian	文档里详细记录了零拷贝内存映射在并发下的表现
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuehuanxinghuanchongquzaibingfaxiadebiaoxian	建议优先解决环形缓冲区在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichaneicunchifuyongdejutishixianfangan	我们正在排查内存池复用的具体实现方案
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualelianjiechipeizhidejutishixianfangan	这个版本重点优化了连接池配置的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulexianchengchidaxiaodejutishixianfangan	线上压测暴露了线程池大小的具体实现方案
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiaduxiefenlijiagoudejutishixianfangan	今天讨论了一下读写分离架构的具体实现方案
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulefugaisuoyinchaxundejutishixianfangan	文档里详细记录了覆盖索引查询的具体实现方案
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuelianluzhuizongxitongdejutishixianfangan	建议优先解决链路追踪系统的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichalanlvbushufanganfeichangguanjian	我们正在排查蓝绿部署方案非常关键
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualehuidufabuliuchengfeichangguanjian	这个版本重点优化了灰度发布流程非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulejinsiquefabufeichangguanjian	线上压测暴露了金丝雀发布非常关键
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiarongqijingxiangfencengfeichangguanjian	今天讨论了一下容器镜像分层非常关键
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulechixujichengliushuixianfeichangguanjian	文档里详细记录了持续集成流水线非常关键
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuezhishizhengliuxunlianfeichangguanjian	建议优先解决知识蒸馏训练非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichahunhejingduxunliandailaidexingnengpingjing	我们正在排查混合精度训练带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualetiducaijianyuzhidailaidexingnengpingjing	这个版本重点优化了梯度裁剪阈值带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaoluletidubaozhawentidailaidexingnengpingjing	线上压测暴露了梯度爆炸问题带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiatiduxiaoshiwentidailaidexingnengpingjing	今天讨论了一下梯度消失问题带来的性能瓶颈
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulezaotingcelvedailaidexingnengpingjing	文档里详细记录了早停策略带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuefangzhiguonihedailaidexingnengpingjing	建议优先解决防止过拟合带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichaxuanzhuanweizhibianmazaibingfaxiadebiaoxian	我们正在排查旋转位置编码在并发下的表现
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualefenzuchaxunzhuyilizaibingfaxiadebiaoxian	这个版本重点优化了分组查询注意力在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulezhuyilijizhizaibingfaxiadebiaoxian	线上压测暴露了注意力机制在并发下的表现
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiajianzhihuancunyasuozaibingfaxiadebiaoxian	今天讨论了一下键值缓存压缩在并发下的表现
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulefenciqicibiaozaibingfaxiadebiaoxian	文档里详细记录了分词器词表在并发下的表现
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueqianrucengcanshuzaibingfaxiadebiaoxian	建议优先解决嵌入层参数在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichatoujijiemajiasudejutishixianfangan	我们正在排查投机解码加速的具体实现方案
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualelianghuaganzhixunliandejutishixianfangan	这个版本重点优化了量化感知训练的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaoluledizhishipeiweitiaodejutishixianfangan	线上压测暴露了低秩适配微调的具体实现方案
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiasuanzirongheyouhuadejutishixianfangan	今天讨论了一下算子融合优化的具体实现方案
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijiluleduancetuiliyinqingdejutishixianfangan	文档里详细记录了端侧推理引擎的具体实现方案
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueduomotaidamoxingdejutishixianfangan	建议优先解决多模态大模型的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichabulongguolvqifeichangguanjian	我们正在排查布隆过滤器非常关键
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualehongheishupinghengfeichangguanjian	这个版本重点优化了红黑树平衡非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulehaxibiaofuzaiyinzifeichangguanjian	线上压测暴露了哈希表负载因子非常关键
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiadongtaiguihuasuanfafeichangguanjian	今天讨论了一下动态规划算法非常关键
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulemeierpinlvdaopufeichangguanjian	文档里详细记录了梅尔频率倒谱非常关键
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueshengxuemoxingjiemafeichangguanjian	建议优先解决声学模型解码非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichayuyanmoxingchongpaidailaidexingnengpingjing	我们正在排查语言模型重排带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualechuizhitongbushuaxindailaidexingnengpingjing	这个版本重点优化了垂直同步刷新带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulezishiyingcaiyangdailaidexingnengpingjing	线上压测暴露了自适应采样带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiakaermanlvbodailaidexingnengpingjing	今天讨论了一下卡尔曼滤波带来的性能瓶颈
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijiluleqianrushigujianshengjidailaidexingnengpingjing	文档里详细记录了嵌入式固件升级带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueduandiananquanhuigundailaidexingnengpingjing	建议优先解决断电安全回滚带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichakanmengoudingshiqizaibingfaxiadebiaoxian	我们正在排查看门狗定时器在并发下的表现
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualejingtailianjiefenfazaibingfaxiadebiaoxian	这个版本重点优化了静态链接分发在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulekuapingtaichouxiangcengzaibingfaxiadebiaoxian	线上压测暴露了跨平台抽象层在并发下的表现
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiashujujingzhengjiancezaibingfaxiadebiaoxian	今天讨论了一下数据竞争检测在并发下的表现
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulezengliangbianyitisuzaibingfaxiadebiaoxian	文档里详细记录了增量编译提速在并发下的表现
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuexianglianghuazhilingjizaibingfaxiadebiaoxian	建议优先解决向量化指令集在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichayunziyuanzhanpeizhidejutishixianfangan	我们正在排查云资源栈配置的具体实现方案
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeyunyuanshengjiagoudejutishixianfangan	这个版本重点优化了云原生架构的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulefuwuwanggedailidejutishixianfangan	线上压测暴露了服务网格代理的具体实现方案
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiakeguancexingpingtaidejutishixianfangan	今天讨论了一下可观测性平台的具体实现方案
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulehundungongchengyanliandejutishixianfangan	文档里详细记录了混沌工程演练的具体实现方案
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuelingxinrenanquandejutishixianfangan	建议优先解决零信任安全的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichashuziqianmingjiaoyanfeichangguanjian	我们正在排查数字签名校验非常关键
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeduandaoduanceshifeichangguanjian	这个版本重点优化了端到端测试非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaoluleregengxinjizhifeichangguanjian	线上压测暴露了热更新机制非常关键
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixialengqidonghaoshifeichangguanjian	今天讨论了一下冷启动耗时非常关键
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijiluleyuanzicaozuotongbufeichangguanjian	文档里详细记录了原子操作同步非常关键
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueneicunpingzhangzhilingfeichangguanjian	建议优先解决内存屏障指令非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichaxitongdiaoyongkaixiaodailaidexingnengpingjing	我们正在排查系统调用开销带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualefuzaijunhengcelvedailaidexingnengpingjing	这个版本重点优化了负载均衡策略带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulefanxiangdailizhuanfadailaidexingnengpingjing	线上压测暴露了反向代理转发带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiafuwufaxianzhucedailaidexingnengpingjing	今天讨论了一下服务发现注册带来的性能瓶颈
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijiluleshijianxunhuanmoxingdailaidexingnengpingjing	文档里详细记录了事件循环模型带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuetuntuliangfanbeidailaidexingnengpingjing	建议优先解决吞吐量翻倍带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichaduohekuozhanxingzaibingfaxiadebiaoxian	我们正在排查多核扩展性在并发下的表现
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualesuoliduguocuzaibingfaxiadebiaoxian	这个版本重点优化了锁粒度过粗在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulesuolidutaicuzaibingfaxiadebiaoxian	线上压测暴露了锁粒度太粗在并发下的表现
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiasuoliduyouhuazaibingfaxiadebiaoxian	今天讨论了一下锁粒度优化在并发下的表现
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulexilidusuozaibingfaxiadebiaoxian	文档里详细记录了细粒度锁在并发下的表现
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueculidusuozaibingfaxiadebiaoxian	建议优先解决粗粒度锁在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichawusuoduiliedejutishixianfangan	我们正在排查无锁队列的具体实现方案
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualewusuoshujujiegoudejutishixianfangan	这个版本重点优化了无锁数据结构的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulezixuansuokaixiaodejutishixianfangan	线上压测暴露了自旋锁开销的具体实现方案
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiaduxiesuojingzhengdejutishixianfangan	今天讨论了一下读写锁竞争的具体实现方案
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijiluleyuxiantuihuodejutishixianfangan	文档里详细记录了余弦退火的具体实现方案
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueyuxiantuihuodiaodudejutishixianfangan	建议优先解决余弦退火调度的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichayuxiantuihuoxuexilvfeichangguanjian	我们正在排查余弦退火学习率非常关键
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeshusousuokuandufeichangguanjian	这个版本重点优化了束搜索宽度非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaoluleshusousuojiemafeichangguanjian	线上压测暴露了束搜索解码非常关键
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiashusousuojianzhifeichangguanjian	今天讨论了一下束搜索剪枝非常关键
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulehuancunxingweigongxiangfeichangguanjian	文档里详细记录了缓存行伪共享非常关键
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueweigongxiangwentifeichangguanjian	建议优先解决伪共享问题非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichabimianweigongxiangdailaidexingnengpingjing	我们正在排查避免伪共享带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualehuancunxingduiqidailaidexingnengpingjing	这个版本重点优化了缓存行对齐带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulemidengxingshejidailaidexingnengpingjing	线上压测暴露了幂等性设计带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiabaozhengmidengxingdailaidexingnengpingjing	今天讨论了一下保证幂等性带来的性能瓶颈
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulejiekoumidengxingdailaidexingnengpingjing	文档里详细记录了接口幂等性带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuejilianguzhangdailaidexingnengpingjing	建议优先解决级联故障带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichajilianshixiaozaibingfaxiadebiaoxian	我们正在排查级联失效在并发下的表现
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualejilianshanchuzaibingfaxiadebiaoxian	这个版本重点优化了级联删除在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulebeiyajizhizaibingfaxiadebiaoxian	线上压测暴露了背压机制在并发下的表现
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiabeiyakongzhizaibingfaxiadebiaoxian	今天讨论了一下背压控制在并发下的表现
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulefanyacelvezaibingfaxiadebiaoxian	文档里详细记录了反压策略在并发下的表现
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuekuaizhaogelizaibingfaxiadebiaoxian	建议优先解决快照隔离在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichakuaizhaogelijibiedejutishixianfangan	我们正在排查快照隔离级别的具体实现方案
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualebukechongfududejutishixianfangan	这个版本重点优化了不可重复读的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulerongduanjiangjidejutishixianfangan	线上压测暴露了熔断降级的具体实现方案
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiarongduanjiangjicelvedejutishixianfangan	今天讨论了一下熔断降级策略的具体实现方案
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulelingkaobeijishudejutishixianfangan	文档里详细记录了零拷贝技术的具体实现方案
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuelingkaobeineicunyingshedejutishixianfangan	建议优先解决零拷贝内存映射的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichahuanxinghuanchongqufeichangguanjian	我们正在排查环形缓冲区非常关键
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeneicunchifuyongfeichangguanjian	这个版本重点优化了内存池复用非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulelianjiechipeizhifeichangguanjian	线上压测暴露了连接池配置非常关键
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiaxianchengchidaxiaofeichangguanjian	今天讨论了一下线程池大小非常关键
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijiluleduxiefenlijiagoufeichangguanjian	文档里详细记录了读写分离架构非常关键
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuefugaisuoyinchaxunfeichangguanjian	建议优先解决覆盖索引查询非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichalianluzhuizongxitongdailaidexingnengpingjing	我们正在排查链路追踪系统带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualelanlvbushufangandailaidexingnengpingjing	这个版本重点优化了蓝绿部署方案带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulehuidufabuliuchengdailaidexingnengpingjing	线上压测暴露了灰度发布流程带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiajinsiquefabudailaidexingnengpingjing	今天讨论了一下金丝雀发布带来的性能瓶颈
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulerongqijingxiangfencengdailaidexingnengpingjing	文档里详细记录了容器镜像分层带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuechixujichengliushuixiandailaidexingnengpingjing	建议优先解决持续集成流水线带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichazhishizhengliuxunlianzaibingfaxiadebiaoxian	我们正在排查知识蒸馏训练在并发下的表现
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualehunhejingduxunlianzaibingfaxiadebiaoxian	这个版本重点优化了混合精度训练在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaoluletiducaijianyuzhizaibingfaxiadebiaoxian	线上压测暴露了梯度裁剪阈值在并发下的表现
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiatidubaozhawentizaibingfaxiadebiaoxian	今天讨论了一下梯度爆炸问题在并发下的表现
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijiluletiduxiaoshiwentizaibingfaxiadebiaoxian	文档里详细记录了梯度消失问题在并发下的表现
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuezaotingcelvezaibingfaxiadebiaoxian	建议优先解决早停策略在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichafangzhiguonihedejutishixianfangan	我们正在排查防止过拟合的具体实现方案
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualexuanzhuanweizhibianmadejutishixianfangan	这个版本重点优化了旋转位置编码的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulefenzuchaxunzhuyilidejutishixianfangan	线上压测暴露了分组查询注意力的具体实现方案
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiazhuyilijizhidejutishixianfangan	今天讨论了一下注意力机制的具体实现方案
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulejianzhihuancunyasuodejutishixianfangan	文档里详细记录了键值缓存压缩的具体实现方案
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuefenciqicibiaodejutishixianfangan	建议优先解决分词器词表的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichaqianrucengcanshufeichangguanjian	我们正在排查嵌入层参数非常关键
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualetoujijiemajiasufeichangguanjian	这个版本重点优化了投机解码加速非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulelianghuaganzhixunlianfeichangguanjian	线上压测暴露了量化感知训练非常关键
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiadizhishipeiweitiaofeichangguanjian	今天讨论了一下低秩适配微调非常关键
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulesuanzirongheyouhuafeichangguanjian	文档里详细记录了算子融合优化非常关键
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueduancetuiliyinqingfeichangguanjian	建议优先解决端侧推理引擎非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichaduomotaidamoxingdailaidexingnengpingjing	我们正在排查多模态大模型带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualebulongguolvqidailaidexingnengpingjing	这个版本重点优化了布隆过滤器带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulehongheishupinghengdailaidexingnengpingjing	线上压测暴露了红黑树平衡带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiahaxibiaofuzaiyinzidailaidexingnengpingjing	今天讨论了一下哈希表负载因子带来的性能瓶颈
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijiluledongtaiguihuasuanfadailaidexingnengpingjing	文档里详细记录了动态规划算法带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuemeierpinlvdaopudailaidexingnengpingjing	建议优先解决梅尔频率倒谱带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichashengxuemoxingjiemazaibingfaxiadebiaoxian	我们正在排查声学模型解码在并发下的表现
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeyuyanmoxingchongpaizaibingfaxiadebiaoxian	这个版本重点优化了语言模型重排在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulechuizhitongbushuaxinzaibingfaxiadebiaoxian	线上压测暴露了垂直同步刷新在并发下的表现
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiazishiyingcaiyangzaibingfaxiadebiaoxian	今天讨论了一下自适应采样在并发下的表现
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulekaermanlvbozaibingfaxiadebiaoxian	文档里详细记录了卡尔曼滤波在并发下的表现
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueqianrushigujianshengjizaibingfaxiadebiaoxian	建议优先解决嵌入式固件升级在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichaduandiananquanhuigundejutishixianfangan	我们正在排查断电安全回滚的具体实现方案
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualekanmengoudingshiqidejutishixianfangan	这个版本重点优化了看门狗定时器的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulejingtailianjiefenfadejutishixianfangan	线上压测暴露了静态链接分发的具体实现方案
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiakuapingtaichouxiangcengdejutishixianfangan	今天讨论了一下跨平台抽象层的具体实现方案
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijiluleshujujingzhengjiancedejutishixianfangan	文档里详细记录了数据竞争检测的具体实现方案
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuezengliangbianyitisudejutishixianfangan	建议优先解决增量编译提速的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichaxianglianghuazhilingjifeichangguanjian	我们正在排查向量化指令集非常关键
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeyunziyuanzhanpeizhifeichangguanjian	这个版本重点优化了云资源栈配置非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaoluleyunyuanshengjiagoufeichangguanjian	线上压测暴露了云原生架构非常关键
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiafuwuwanggedailifeichangguanjian	今天讨论了一下服务网格代理非常关键
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulekeguancexingpingtaifeichangguanjian	文档里详细记录了可观测性平台非常关键
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuehundungongchengyanlianfeichangguanjian	建议优先解决混沌工程演练非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichalingxinrenanquandailaidexingnengpingjing	我们正在排查零信任安全带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeshuziqianmingjiaoyandailaidexingnengpingjing	这个版本重点优化了数字签名校验带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaoluleduandaoduanceshidailaidexingnengpingjing	线上压测暴露了端到端测试带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiaregengxinjizhidailaidexingnengpingjing	今天讨论了一下热更新机制带来的性能瓶颈
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulelengqidonghaoshidailaidexingnengpingjing	文档里详细记录了冷启动耗时带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueyuanzicaozuotongbudailaidexingnengpingjing	建议优先解决原子操作同步带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichaneicunpingzhangzhilingzaibingfaxiadebiaoxian	我们正在排查内存屏障指令在并发下的表现
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualexitongdiaoyongkaixiaozaibingfaxiadebiaoxian	这个版本重点优化了系统调用开销在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulefuzaijunhengcelvezaibingfaxiadebiaoxian	线上压测暴露了负载均衡策略在并发下的表现
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiafanxiangdailizhuanfazaibingfaxiadebiaoxian	今天讨论了一下反向代理转发在并发下的表现
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijilulefuwufaxianzhucezaibingfaxiadebiaoxian	文档里详细记录了服务发现注册在并发下的表现
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueshijianxunhuanmoxingzaibingfaxiadebiaoxian	建议优先解决事件循环模型在并发下的表现
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichatuntuliangfanbeidejutishixianfangan	我们正在排查吞吐量翻倍的具体实现方案
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeduohekuozhanxingdejutishixianfangan	这个版本重点优化了多核扩展性的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaolulesuoliduguocudejutishixianfangan	线上压测暴露了锁粒度过粗的具体实现方案
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiasuolidutaicudejutishixianfangan	今天讨论了一下锁粒度太粗的具体实现方案
+tech_sentences_all_apps	full	com.tencent.xinWeChat		wendanglixiangxijilulesuoliduyouhuadejutishixianfangan	文档里详细记录了锁粒度优化的具体实现方案
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejuexilidusuodejutishixianfangan	建议优先解决细粒度锁的具体实现方案
+tech_sentences_all_apps	full	com.apple.Safari		womenzhengzaipaichaculidusuofeichangguanjian	我们正在排查粗粒度锁非常关键
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualewusuoduiliefeichangguanjian	这个版本重点优化了无锁队列非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		xianshangyacebaolulewusuoshujujiegoufeichangguanjian	线上压测暴露了无锁数据结构非常关键
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiazixuansuokaixiaofeichangguanjian	今天讨论了一下自旋锁开销非常关键
+tech_sentences_all_apps	full	com.apple.Safari		wendanglixiangxijiluleduxiesuojingzhengfeichangguanjian	文档里详细记录了读写锁竞争非常关键
+tech_sentences_all_apps	full	com.apple.dt.Xcode		jianyiyouxianjiejueyuxiantuihuofeichangguanjian	建议优先解决余弦退火非常关键
+tech_sentences_all_apps	full	com.tencent.xinWeChat		womenzhengzaipaichayuxiantuihuodiaodudailaidexingnengpingjing	我们正在排查余弦退火调度带来的性能瓶颈
+tech_sentences_all_apps	full	com.microsoft.VSCode		zhegebanbenzhongdianyouhualeyuxiantuihuoxuexilvdailaidexingnengpingjing	这个版本重点优化了余弦退火学习率带来的性能瓶颈
+tech_sentences_all_apps	full	com.apple.Safari		xianshangyacebaoluleshusousuokuandudailaidexingnengpingjing	线上压测暴露了束搜索宽度带来的性能瓶颈
+tech_sentences_all_apps	full	com.mitchellh.ghostty		jintiantaolunleyixiashusousuojiemadailaidexingnengpingjing	今天讨论了一下束搜索解码带来的性能瓶颈
+adversarial_daily_zh	full	md.obsidian		yuxianzhunbeiyixiamingtiankaihuidecailiao	预先准备一下明天开会的材料
+adversarial_daily_zh	full	com.apple.dt.Xcode		yuxianzhunbeiyixiamingtiankaihuidecailiao	预先准备一下明天开会的材料
+adversarial_daily_zh	full	com.apple.Notes		qingyuxiantongzhidajiahuiyishijiantiaozhengle	请预先通知大家会议时间调整了
+adversarial_daily_zh	full	com.mitchellh.ghostty		qingyuxiantongzhidajiahuiyishijiantiaozhengle	请预先通知大家会议时间调整了
+adversarial_daily_zh	full	com.apple.Notes		haizidexingweixiguanyaocongxiaopeiyang	孩子的行为习惯要从小培养
+adversarial_daily_zh	full	com.microsoft.VSCode		haizidexingweixiguanyaocongxiaopeiyang	孩子的行为习惯要从小培养
+adversarial_daily_zh	full	com.tencent.xinWeChat		zhezhongxingweiqueshibutaiheshi	这种行为确实不太合适
+adversarial_daily_zh	full	com.mitchellh.ghostty		zhezhongxingweiqueshibutaiheshi	这种行为确实不太合适
+adversarial_daily_zh	full	md.obsidian		qingwenyixiaquhuochezhanzenmezou	请问一下去火车站怎么走
+adversarial_daily_zh	full	com.microsoft.VSCode		qingwenyixiaquhuochezhanzenmezou	请问一下去火车站怎么走
+adversarial_daily_zh	full	com.apple.Notes		qingwenjintianxiawuyoukongjianmianma	请问今天下午有空见面吗
+adversarial_daily_zh	full	com.microsoft.VSCode		qingwenjintianxiawuyoukongjianmianma	请问今天下午有空见面吗
+adversarial_daily_zh	full	com.apple.Notes		laoshiyaoqiuwomenbaquanwenbeisongxialai	老师要求我们把全文背诵下来
+adversarial_daily_zh	full	com.mitchellh.ghostty		laoshiyaoqiuwomenbaquanwenbeisongxialai	老师要求我们把全文背诵下来
+adversarial_daily_zh	full	com.apple.Safari		zhepianwenzhangdequanwenfeichangganren	这篇文章的全文非常感人
+adversarial_daily_zh	full	com.mitchellh.ghostty		zhepianwenzhangdequanwenfeichangganren	这篇文章的全文非常感人
+adversarial_daily_zh	full	com.tencent.xinWeChat		beifangdongtianqiwenjiangdehendi	北方冬天气温降得很低
+adversarial_daily_zh	full	com.microsoft.VSCode		beifangdongtianqiwenjiangdehendi	北方冬天气温降得很低
+adversarial_daily_zh	full	com.apple.Notes		runhuayouxuyaodingqigenghuan	润滑油需要定期更换
+adversarial_daily_zh	full	com.apple.dt.Xcode		runhuayouxuyaodingqigenghuan	润滑油需要定期更换
+adversarial_daily_zh	full	md.obsidian		dongtianpifuganzaoyaoduoturunfulu	冬天皮肤干燥要多涂润肤露
+adversarial_daily_zh	full	com.apple.dt.Xcode		dongtianpifuganzaoyaoduoturunfulu	冬天皮肤干燥要多涂润肤露
+adversarial_daily_zh	full	md.obsidian		zhejiadiandeshuiguocuweidaohenbucuo	这家店的水果醋味道很不错
+adversarial_daily_zh	full	com.microsoft.VSCode		zhejiadiandeshuiguocuweidaohenbucuo	这家店的水果醋味道很不错
+adversarial_daily_zh	full	com.apple.Notes		suantiankekoudeguocuhenkaiwei	酸甜可口的果醋很开胃
+adversarial_daily_zh	full	com.microsoft.VSCode		suantiankekoudeguocuhenkaiwei	酸甜可口的果醋很开胃
+adversarial_daily_zh	full	com.tencent.xinWeChat		womenxuyaopiliangchulizhexiezhaopian	我们需要批量处理这些照片
+adversarial_daily_zh	full	com.mitchellh.ghostty		womenxuyaopiliangchulizhexiezhaopian	我们需要批量处理这些照片
+adversarial_daily_zh	full	com.apple.Notes		beiyapoderenminzhongyuzhanqilaile	被压迫的人民终于站起来了
+adversarial_daily_zh	full	com.mitchellh.ghostty		beiyapoderenminzhongyuzhanqilaile	被压迫的人民终于站起来了
+adversarial_daily_zh	full	com.apple.Notes		tazuijinbeiyaligaodeshuibuzhaojiao	他最近被压力搞得睡不着觉
+adversarial_daily_zh	full	com.mitchellh.ghostty		tazuijinbeiyaligaodeshuibuzhaojiao	他最近被压力搞得睡不着觉
+adversarial_daily_zh	full	com.apple.Safari		zhegefangandeliduhaibugouda	这个方案的力度还不够大
+adversarial_daily_zh	full	com.apple.dt.Xcode		zhegefangandeliduhaibugouda	这个方案的力度还不够大
+adversarial_daily_zh	full	com.tencent.xinWeChat		dajiayiqinulibashiqingzuohao	大家一起努力把事情做好
+adversarial_daily_zh	full	com.mitchellh.ghostty		dajiayiqinulibashiqingzuohao	大家一起努力把事情做好
+adversarial_daily_zh	full	com.tencent.xinWeChat		jintiantianqizhenbucuowomenqugongyuanzouyizou	今天天气真不错我们去公园走一走
+adversarial_daily_zh	full	com.apple.dt.Xcode		jintiantianqizhenbucuowomenqugongyuanzouyizou	今天天气真不错我们去公园走一走
+adversarial_daily_zh	full	com.apple.Safari		zhoumodasuandaijiarenquhaibiandujia	周末打算带家人去海边度假
+adversarial_daily_zh	full	com.apple.dt.Xcode		zhoumodasuandaijiarenquhaibiandujia	周末打算带家人去海边度假
+adversarial_daily_zh	full	md.obsidian		womaileyibenhenhaokandelishixiaoshuo	我买了一本很好看的历史小说
+adversarial_daily_zh	full	com.mitchellh.ghostty		womaileyibenhenhaokandelishixiaoshuo	我买了一本很好看的历史小说
+adversarial_daily_zh	full	com.apple.Notes		wanshangxiangchiyidunrehuhudehuoguo	晚上想吃一顿热乎乎的火锅
+adversarial_daily_zh	full	com.mitchellh.ghostty		wanshangxiangchiyidunrehuhudehuoguo	晚上想吃一顿热乎乎的火锅
+adversarial_daily_zh	full	com.apple.Safari		nizuotiantuijiandenajiakafeiguanzhenbang	你昨天推荐的那家咖啡馆真棒
+adversarial_daily_zh	full	com.microsoft.VSCode		nizuotiantuijiandenajiakafeiguanzhenbang	你昨天推荐的那家咖啡馆真棒
+adversarial_daily_zh	full	com.apple.Safari		zuijingongzuotaimangledoumeishijianyundong	最近工作太忙了都没时间运动
+adversarial_daily_zh	full	com.mitchellh.ghostty		zuijingongzuotaimangledoumeishijianyundong	最近工作太忙了都没时间运动
+adversarial_daily_zh	full	md.obsidian		mingtianzaoshangbadianbanjidejiaowoqichuang	明天早上八点半记得叫我起床
+adversarial_daily_zh	full	com.apple.dt.Xcode		mingtianzaoshangbadianbanjidejiaowoqichuang	明天早上八点半记得叫我起床
+adversarial_daily_zh	full	com.apple.Notes		zhegewentiwomenzhiqianyijingtaolunguole	这个问题我们之前已经讨论过了
+adversarial_daily_zh	full	com.microsoft.VSCode		zhegewentiwomenzhiqianyijingtaolunguole	这个问题我们之前已经讨论过了
+adversarial_daily_zh	full	com.tencent.xinWeChat		tashuohuadeshengyintingqilaihenwenrou	他说话的声音听起来很温柔
+adversarial_daily_zh	full	com.mitchellh.ghostty		tashuohuadeshengyintingqilaihenwenrou	他说话的声音听起来很温柔
+adversarial_daily_zh	full	com.apple.Notes		qiutiandaoleyuanzilideshuyedouhuangle	秋天到了院子里的树叶都黄了
+adversarial_daily_zh	full	com.microsoft.VSCode		qiutiandaoleyuanzilideshuyedouhuangle	秋天到了院子里的树叶都黄了
+adversarial_daily_zh	full	com.apple.Notes		xiwangzhecilvxingnenggouyiqieshunli	希望这次旅行能够一切顺利
+adversarial_daily_zh	full	com.microsoft.VSCode		xiwangzhecilvxingnenggouyiqieshunli	希望这次旅行能够一切顺利
+adversarial_daily_zh	full	md.obsidian		bangwobazhuoshangdenabenshudiguolai	帮我把桌上的那本书递过来
+adversarial_daily_zh	full	com.mitchellh.ghostty		bangwobazhuoshangdenabenshudiguolai	帮我把桌上的那本书递过来
+adversarial_daily_zh	full	md.obsidian		zhegeshurufayongqilaiyuelaiyueliuchangle	这个输入法用起来越来越流畅了
+adversarial_daily_zh	full	com.apple.dt.Xcode		zhegeshurufayongqilaiyuelaiyueliuchangle	这个输入法用起来越来越流畅了
+adversarial_daily_zh	full	com.apple.Safari		womenjuedingmingtianyizaochufaqupashan	我们决定明天一早出发去爬山
+adversarial_daily_zh	full	com.microsoft.VSCode		womenjuedingmingtianyizaochufaqupashan	我们决定明天一早出发去爬山
+adversarial_daily_zh	full	md.obsidian		ganggangxialeyichanghendadeleizhenyu	刚刚下了一场很大的雷阵雨
+adversarial_daily_zh	full	com.apple.dt.Xcode		ganggangxialeyichanghendadeleizhenyu	刚刚下了一场很大的雷阵雨
+adversarial_daily_zh	full	com.apple.Safari		tazuodehongshaoroutebiexiangtianruannuo	她做的红烧肉特别香甜软糯
+adversarial_daily_zh	full	com.apple.dt.Xcode		tazuodehongshaoroutebiexiangtianruannuo	她做的红烧肉特别香甜软糯
+adversarial_daily_zh	full	md.obsidian		dajiazaiqunliliaoderehuochaotian	大家在群里聊得热火朝天
+adversarial_daily_zh	full	com.apple.dt.Xcode		dajiazaiqunliliaoderehuochaotian	大家在群里聊得热火朝天
+adversarial_daily_zh	full	com.apple.Notes		biewanglegeijialidelvzhijiaodianshui	别忘了给家里的绿植浇点水
+adversarial_daily_zh	full	com.mitchellh.ghostty		biewanglegeijialidelvzhijiaodianshui	别忘了给家里的绿植浇点水
+adversarial_daily_zh	full	md.obsidian		zhebudianyingdepeiyuezhendetaizhenhanle	这部电影的配乐真的太震撼了
+adversarial_daily_zh	full	com.apple.dt.Xcode		zhebudianyingdepeiyuezhendetaizhenhanle	这部电影的配乐真的太震撼了
+adversarial_daily_zh	full	md.obsidian		womenrenshiyijingkuaishinianshijianle	我们认识已经快十年时间了
+adversarial_daily_zh	full	com.apple.dt.Xcode		womenrenshiyijingkuaishinianshijianle	我们认识已经快十年时间了
+adversarial_daily_zh	full	com.tencent.xinWeChat		qishizhiyaonaixinyidianjiunengjiejue	其实只要耐心一点就能解决
+adversarial_daily_zh	full	com.mitchellh.ghostty		qishizhiyaonaixinyidianjiunengjiejue	其实只要耐心一点就能解决
+adversarial_daily_zh	full	com.tencent.xinWeChat		jintiandewanxiabatiankongranchenglejuhongse	今天的晚霞把天空染成了橘红色
+adversarial_daily_zh	full	com.microsoft.VSCode		jintiandewanxiabatiankongranchenglejuhongse	今天的晚霞把天空染成了橘红色
+adversarial_daily_zh	full	com.apple.Notes		nijuedezhegeyansedapeihaokanma	你觉得这个颜色搭配好看吗
+adversarial_daily_zh	full	com.mitchellh.ghostty		nijuedezhegeyansedapeihaokanma	你觉得这个颜色搭配好看吗
+adversarial_daily_zh	full	com.apple.Safari		xiabanyihouquchaoshimaidianxinxianshucai	下班以后去超市买点新鲜蔬菜
+adversarial_daily_zh	full	com.apple.dt.Xcode		xiabanyihouquchaoshimaidianxinxianshucai	下班以后去超市买点新鲜蔬菜
+adversarial_daily_zh	full	md.obsidian		zaoshuizaoqishenticaihuiyuelaiyuehao	早睡早起身体才会越来越好
+adversarial_daily_zh	full	com.microsoft.VSCode		zaoshuizaoqishenticaihuiyuelaiyuehao	早睡早起身体才会越来越好
+adversarial_daily_zh	full	com.apple.Safari		xiexieniyizhiyilaidebangzhuhezhichi	谢谢你一直以来的帮助和支持
+adversarial_daily_zh	full	com.mitchellh.ghostty		xiexieniyizhiyilaidebangzhuhezhichi	谢谢你一直以来的帮助和支持
+adversarial_daily_zh	full	com.apple.Safari		zhunishengrikuailetiantiankaixinshunli	祝你生日快乐天天开心顺利
+adversarial_daily_zh	full	com.mitchellh.ghostty		zhunishengrikuailetiantiankaixinshunli	祝你生日快乐天天开心顺利
+adversarial_daily_zh	full	md.obsidian		tingshuoxiazhouqiwenhuituranxiajiangshidu	听说下周气温会突然下降十度
+adversarial_daily_zh	full	com.mitchellh.ghostty		tingshuoxiazhouqiwenhuituranxiajiangshidu	听说下周气温会突然下降十度
+adversarial_daily_zh	full	com.tencent.xinWeChat		wozaishudianguangleyizhenggexiawu	我在书店逛了一整个下午
+adversarial_daily_zh	full	com.mitchellh.ghostty		wozaishudianguangleyizhenggexiawu	我在书店逛了一整个下午
+adversarial_daily_zh	full	com.apple.Notes		zheshougedexuanlvrangrenbaitingbuyan	这首歌的旋律让人百听不厌
+adversarial_daily_zh	full	com.microsoft.VSCode		zheshougedexuanlvrangrenbaitingbuyan	这首歌的旋律让人百听不厌
+adversarial_daily_zh	full	md.obsidian		ditiezaogaofengderenshizaitaiduole	地铁早高峰的人实在太多了
+adversarial_daily_zh	full	com.microsoft.VSCode		ditiezaogaofengderenshizaitaiduole	地铁早高峰的人实在太多了
+adversarial_daily_zh	full	com.apple.Notes		zhoumoyuejigelaopengyouyiqijuju	周末约几个老朋友一起聚聚
+adversarial_daily_zh	full	com.microsoft.VSCode		zhoumoyuejigelaopengyouyiqijuju	周末约几个老朋友一起聚聚
+adversarial_daily_zh	full	com.apple.Notes		tapingshixihuanzaijiayanjiugezhongmeishi	他平时喜欢在家研究各种美食
+adversarial_daily_zh	full	com.apple.dt.Xcode		tapingshixihuanzaijiayanjiugezhongmeishi	他平时喜欢在家研究各种美食
+adversarial_daily_zh	full	com.tencent.xinWeChat		bachuanghudakaitoutouqihuishufuhenduo	把窗户打开透透气会舒服很多
+adversarial_daily_zh	full	com.mitchellh.ghostty		bachuanghudakaitoutouqihuishufuhenduo	把窗户打开透透气会舒服很多
+adversarial_daily_zh	full	md.obsidian		zhejianshihaixuyaozaizixiquerenyixia	这件事还需要再仔细确认一下
+adversarial_daily_zh	full	com.mitchellh.ghostty		zhejianshihaixuyaozaizixiquerenyixia	这件事还需要再仔细确认一下
+adversarial_daily_zh	full	com.apple.Notes		haizijintianzaixuexiaodelexiaohonghua	孩子今天在学校得了小红花
+adversarial_daily_zh	full	com.apple.dt.Xcode		haizijintianzaixuexiaodelexiaohonghua	孩子今天在学校得了小红花
+adversarial_daily_zh	full	md.obsidian		womenjihuaniandiquyunnankanxueshan	我们计划年底去云南看雪山
+adversarial_daily_zh	full	com.mitchellh.ghostty		womenjihuaniandiquyunnankanxueshan	我们计划年底去云南看雪山
+adversarial_daily_zh	full	md.obsidian		tushuguanlifeichanganjingshihekanshu	图书馆里非常安静适合看书
+adversarial_daily_zh	full	com.apple.dt.Xcode		tushuguanlifeichanganjingshihekanshu	图书馆里非常安静适合看书
+adversarial_daily_zh	full	com.tencent.xinWeChat		yibeirechajiunengrangrenxinqingpingjingxialai	一杯热茶就能让人心情平静下来
+adversarial_daily_zh	full	com.microsoft.VSCode		yibeirechajiunengrangrenxinqingpingjingxialai	一杯热茶就能让人心情平静下来
+adversarial_daily_zh	full	com.tencent.xinWeChat		zhelidefengjingjianzhimeidexianghuayiyang	这里的风景简直美得像画一样
+adversarial_daily_zh	full	com.microsoft.VSCode		zhelidefengjingjianzhimeidexianghuayiyang	这里的风景简直美得像画一样
+adversarial_daily_zh	full	com.apple.Safari		lushangyoudianduchekenengyaowandaoshifenzhong	路上有点堵车可能要晚到十分钟
+adversarial_daily_zh	full	com.microsoft.VSCode		lushangyoudianduchekenengyaowandaoshifenzhong	路上有点堵车可能要晚到十分钟
+adversarial_daily_zh	full	com.apple.Notes		nizuijinzaizhuishenmehaokandedianshiju	你最近在追什么好看的电视剧
+adversarial_daily_zh	full	com.mitchellh.ghostty		nizuijinzaizhuishenmehaokandedianshiju	你最近在追什么好看的电视剧
+adversarial_daily_zh	full	md.obsidian		womenqumaidianpingguohexiangjiaohuilai	我们去买点苹果和香蕉回来
+adversarial_daily_zh	full	com.mitchellh.ghostty		womenqumaidianpingguohexiangjiaohuilai	我们去买点苹果和香蕉回来
+adversarial_daily_zh	full	com.tencent.xinWeChat		zhegedifangdefengjingshizaitaimeile	这个地方的风景实在太美了
+adversarial_daily_zh	full	com.mitchellh.ghostty		zhegedifangdefengjingshizaitaimeile	这个地方的风景实在太美了
+adversarial_daily_zh	full	md.obsidian		tashiyigefeichangcongmingshanliangdenvhai	她是一个非常聪明善良的女孩
+adversarial_daily_zh	full	com.mitchellh.ghostty		tashiyigefeichangcongmingshanliangdenvhai	她是一个非常聪明善良的女孩
+adversarial_daily_zh	full	md.obsidian		jintianzhongwuchishenmebijiaoheshi	今天中午吃什么比较合适
+adversarial_daily_zh	full	com.mitchellh.ghostty		jintianzhongwuchishenmebijiaoheshi	今天中午吃什么比较合适
+adversarial_daily_zh	full	com.apple.Safari		qingbamenguanhaobierangfengchuijinlai	请把门关好别让风吹进来
+adversarial_daily_zh	full	com.apple.dt.Xcode		qingbamenguanhaobierangfengchuijinlai	请把门关好别让风吹进来
+adversarial_daily_zh	full	com.apple.Notes		wojuedenidexiangfafeichangyoudaoli	我觉得你的想法非常有道理
+adversarial_daily_zh	full	com.microsoft.VSCode		wojuedenidexiangfafeichangyoudaoli	我觉得你的想法非常有道理
+adversarial_daily_zh	full	com.apple.Safari		buyaozhaojimanmanlaizonghuiyoubanfade	不要着急慢慢来总会有办法的
+adversarial_daily_zh	full	com.microsoft.VSCode		buyaozhaojimanmanlaizonghuiyoubanfade	不要着急慢慢来总会有办法的
+adversarial_daily_zh	full	com.apple.Safari		mingtianyaoxiayujidedaibayusanchumen	明天要下雨记得带把雨伞出门
+adversarial_daily_zh	full	com.mitchellh.ghostty		mingtianyaoxiayujidedaibayusanchumen	明天要下雨记得带把雨伞出门
+adversarial_daily_zh	full	md.obsidian		tazaigongsiliyizhibiaoxiandehenchuse	他在公司里一直表现得很出色
+adversarial_daily_zh	full	com.microsoft.VSCode		tazaigongsiliyizhibiaoxiandehenchuse	他在公司里一直表现得很出色
+adversarial_daily_zh	full	com.apple.Notes		shijianguodezhenkuaiyizhuanyanjiuniandile	时间过得真快一转眼就年底了
+adversarial_daily_zh	full	com.apple.dt.Xcode		shijianguodezhenkuaiyizhuanyanjiuniandile	时间过得真快一转眼就年底了
+adversarial_daily_zh	full	com.apple.Safari		zhegewentikanqilaijiandanqishihenfuza	这个问题看起来简单其实很复杂
+adversarial_daily_zh	full	com.mitchellh.ghostty		zhegewentikanqilaijiandanqishihenfuza	这个问题看起来简单其实很复杂
+adversarial_daily_zh	full	com.tencent.xinWeChat		dajiadouhenqidaijiexialaidexingongneng	大家都很期待接下来的新功能
+adversarial_daily_zh	full	com.apple.dt.Xcode		dajiadouhenqidaijiexialaidexingongneng	大家都很期待接下来的新功能
+adversarial_daily_zh	full	md.obsidian		ruguoniyoukongdehuakeyiguolailiaoliao	如果你有空的话可以过来聊聊
+adversarial_daily_zh	full	com.microsoft.VSCode		ruguoniyoukongdehuakeyiguolailiaoliao	如果你有空的话可以过来聊聊
+adversarial_daily_zh	full	com.tencent.xinWeChat		gangcaibuxiaoxinbabeizidafanzaizhuoshangle	刚才不小心把杯子打翻在桌上了
+adversarial_daily_zh	full	com.apple.dt.Xcode		gangcaibuxiaoxinbabeizidafanzaizhuoshangle	刚才不小心把杯子打翻在桌上了
+adversarial_daily_zh	full	md.obsidian		womenxuyaojinkuaigeichuyigemingquededafu	我们需要尽快给出一个明确的答复
+adversarial_daily_zh	full	com.microsoft.VSCode		womenxuyaojinkuaigeichuyigemingquededafu	我们需要尽快给出一个明确的答复
+adversarial_daily_zh	full	com.tencent.xinWeChat		zhelidekafeidoudoushixianmodetebiexiang	这里的咖啡豆都是现磨的特别香
+adversarial_daily_zh	full	com.microsoft.VSCode		zhelidekafeidoudoushixianmodetebiexiang	这里的咖啡豆都是现磨的特别香
+adversarial_daily_zh	full	md.obsidian		zhecihuodongxiyinlehenduonianqingrencanjia	这次活动吸引了很多年轻人参加
+adversarial_daily_zh	full	com.microsoft.VSCode		zhecihuodongxiyinlehenduonianqingrencanjia	这次活动吸引了很多年轻人参加
+adversarial_daily_zh	full	com.tencent.xinWeChat		meitianjianchiduanlianbanxiaoshiduishentihenhao	每天坚持锻炼半小时对身体很好
+adversarial_daily_zh	full	com.microsoft.VSCode		meitianjianchiduanlianbanxiaoshiduishentihenhao	每天坚持锻炼半小时对身体很好
+adversarial_daily_zh	full	md.obsidian		tabasuoyoudexijiedoukaolvdefeichangzhoudao	他把所有的细节都考虑得非常周到
+adversarial_daily_zh	full	com.microsoft.VSCode		tabasuoyoudexijiedoukaolvdefeichangzhoudao	他把所有的细节都考虑得非常周到
+adversarial_daily_zh	full	com.tencent.xinWeChat		zhoumoqujiaowailuyingkanxingxingyidinghenbang	周末去郊外露营看星星一定很棒
+adversarial_daily_zh	full	com.apple.dt.Xcode		zhoumoqujiaowailuyingkanxingxingyidinghenbang	周末去郊外露营看星星一定很棒
+adversarial_daily_zh	full	com.apple.Safari		zhegexiangmudejindubiyuqikuailebushao	这个项目的进度比预期快了不少
+adversarial_daily_zh	full	com.mitchellh.ghostty		zhegexiangmudejindubiyuqikuailebushao	这个项目的进度比预期快了不少
+adversarial_daily_zh	full	com.tencent.xinWeChat		wodasuanbafangjianchongxinzhenglihedasaoyibian	我打算把房间重新整理和打扫一遍
+adversarial_daily_zh	full	com.mitchellh.ghostty		wodasuanbafangjianchongxinzhenglihedasaoyibian	我打算把房间重新整理和打扫一遍
+adversarial_daily_zh	full	com.tencent.xinWeChat		tamenliacongdaxuekaishijiushizuihaodepengyou	他们俩从大学开始就是最好的朋友
+adversarial_daily_zh	full	com.microsoft.VSCode		tamenliacongdaxuekaishijiushizuihaodepengyou	他们俩从大学开始就是最好的朋友
+adversarial_daily_zh	full	com.apple.Notes		nifageiwodewenjianwoyijingquanbukanwanle	你发给我的文件我已经全部看完了
+adversarial_daily_zh	full	com.apple.dt.Xcode		nifageiwodewenjianwoyijingquanbukanwanle	你发给我的文件我已经全部看完了
+adversarial_daily_zh	full	com.apple.Safari		wulunyudaoshenmekunnandouyaobaochileguan	无论遇到什么困难都要保持乐观
+adversarial_daily_zh	full	com.mitchellh.ghostty		wulunyudaoshenmekunnandouyaobaochileguan	无论遇到什么困难都要保持乐观
+adversarial_daily_zh	full	com.apple.Safari		zhezuochengshideyejingdengguangfeichangmiren	这座城市的夜景灯光非常迷人
+adversarial_daily_zh	full	com.microsoft.VSCode		zhezuochengshideyejingdengguangfeichangmiren	这座城市的夜景灯光非常迷人
+adversarial_daily_zh	full	com.apple.Notes		womenyinggaizunzhongmeigerendebutongxuanze	我们应该尊重每个人的不同选择
+adversarial_daily_zh	full	com.mitchellh.ghostty		womenyinggaizunzhongmeigerendebutongxuanze	我们应该尊重每个人的不同选择
+adversarial_daily_zh	full	md.obsidian		jintianzailushangouyuleyiweiduonianbujiandelaotongxue	今天在路上偶遇了一位多年不见的老同学
+adversarial_daily_zh	full	com.mitchellh.ghostty		jintianzailushangouyuleyiweiduonianbujiandelaotongxue	今天在路上偶遇了一位多年不见的老同学
+adversarial_daily_zh	full	com.apple.Safari		bafuzadeshiqingzuojiandancaishizhenbenshi	把复杂的事情做简单才是真本事
+adversarial_daily_zh	full	com.microsoft.VSCode		bafuzadeshiqingzuojiandancaishizhenbenshi	把复杂的事情做简单才是真本事
+adversarial_daily_zh	full	com.apple.Safari		qidaixindeyiniannengyougengduohaoxiaoxi	期待新的一年能有更多好消息
+adversarial_daily_zh	full	com.mitchellh.ghostty		qidaixindeyiniannengyougengduohaoxiaoxi	期待新的一年能有更多好消息

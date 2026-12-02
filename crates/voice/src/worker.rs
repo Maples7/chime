@@ -17,10 +17,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use chime_lexicon::CompiledDict;
+
 use crate::{
     VoiceError, VoiceOutputStyle,
     deliver_hygiene::{clean_deliver_residual_artifacts, strip_rolling_chunk_mid_phrase_period},
-    edit_tagger::{BidirEditTagger, EditTagDecision},
+    edit_tagger::{BidirEditTagger, EditTagDecision, normalize_script_punctuation_and_spacing},
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
     model::{PreviewCancel, Qwen3AsrEngine, StreamCache},
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex},
@@ -863,6 +865,7 @@ struct ParsedPromptPayload {
     unified_terms: Vec<String>,
     debug_dir: Option<PathBuf>,
     pack_dict_paths: Vec<PathBuf>,
+    en_dict_path: Option<PathBuf>,
 }
 
 fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
@@ -871,6 +874,7 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
     let mut memory_terms: Vec<&str> = Vec::new();
     let mut debug_dir: Option<PathBuf> = None;
     let mut pack_dict_paths: Vec<PathBuf> = Vec::new();
+    let mut en_dict_path: Option<PathBuf> = None;
     for line in raw_prompt.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("memory:") {
@@ -891,6 +895,11 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
                 if !pt.is_empty() {
                     pack_dict_paths.push(PathBuf::from(pt));
                 }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("en_dict:") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                en_dict_path = Some(PathBuf::from(p));
             }
         } else if !trimmed.is_empty() {
             if pass1_lines.is_empty() {
@@ -916,30 +925,33 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
         unified_terms,
         debug_dir,
         pack_dict_paths,
+        en_dict_path,
     }
 }
 
 /// Cross-utterance cache retained on the warm `--voice-worker` loop so consecutive dictations
-/// reuse `PhoneticMemoryIndex` and `mmap`-backed `PackDictRag` in ~0 µs instead of rebuilding
-/// 450+ term indices and reopening `.imedict` files on every hotkey press.
+/// reuse `PhoneticMemoryIndex`, `mmap`-backed `PackDictRag`, and `core.imedict` in ~0 µs instead
+/// of rebuilding 450+ term indices and reopening `.imedict` files on every hotkey press.
 #[derive(Default)]
 struct WorkerPromptCache {
     terms_key: String,
     phonetic_memory: Arc<PhoneticMemoryIndex>,
     pack_sig: Vec<(PathBuf, u64, u128)>,
     pack_rag: Arc<PackDictRag>,
+    en_dict_sig: Option<(PathBuf, u64, u128)>,
+    en_dict: Option<Arc<CompiledDict>>,
 }
 
+type ResolvedPromptAssets = (
+    String,
+    Arc<PhoneticMemoryIndex>,
+    Option<PathBuf>,
+    Arc<PackDictRag>,
+    Option<Arc<CompiledDict>>,
+);
+
 impl WorkerPromptCache {
-    fn resolve(
-        &mut self,
-        raw_prompt: &str,
-    ) -> (
-        String,
-        Arc<PhoneticMemoryIndex>,
-        Option<PathBuf>,
-        Arc<PackDictRag>,
-    ) {
+    fn resolve(&mut self, raw_prompt: &str) -> ResolvedPromptAssets {
         let parsed = parse_prompt_payload(raw_prompt);
         if parsed.unified_terms_key != self.terms_key {
             self.phonetic_memory = Arc::new(PhoneticMemoryIndex::from_terms(
@@ -952,13 +964,39 @@ impl WorkerPromptCache {
             self.pack_rag = Arc::new(PackDictRag::from_paths(&parsed.pack_dict_paths));
             self.pack_sig = next_sig;
         }
+        let resolved_en_path = parsed.en_dict_path.or_else(discover_default_en_dict_path);
+        let next_en_sig = resolved_en_path.as_ref().and_then(|p| {
+            pack_paths_signature(std::slice::from_ref(p))
+                .into_iter()
+                .next()
+        });
+        if next_en_sig != self.en_dict_sig {
+            self.en_dict = resolved_en_path
+                .as_deref()
+                .and_then(|p| CompiledDict::open_mmap(p).ok())
+                .map(Arc::new);
+            self.en_dict_sig = next_en_sig;
+        }
         (
             parsed.pass1_prompt,
             Arc::clone(&self.phonetic_memory),
             parsed.debug_dir,
             Arc::clone(&self.pack_rag),
+            self.en_dict.clone(),
         )
     }
+}
+
+fn discover_default_en_dict_path() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(contents_dir) = exe.parent().and_then(Path::parent)
+    {
+        let bundle_dict = contents_dir.join("Resources/core.imedict");
+        if bundle_dict.is_file() {
+            return Some(bundle_dict);
+        }
+    }
+    None
 }
 
 fn pack_paths_signature(paths: &[PathBuf]) -> Vec<(PathBuf, u64, u128)> {
@@ -1226,6 +1264,88 @@ fn discover_edit_tagger_dir(model_dir: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Repairs unambiguous ASR doubled-letter English spelling slips (e.g. `"improove"` -> `"improve"`,
+/// `"commmit"` -> `"commit"`, `"differrent"` -> `"different"`) backed by zero-copy `mmap`
+/// `core.imedict`:
+/// - Only considers pure lowercase ASCII alphabetic words of length `>= 5` (never touches acronyms,
+///   CamelCase symbols, identifiers with `_`/`-`/digits, or `protected_terms`).
+/// - Never touches any word already present in `en_dict` (`google`, `apple`, `commit`, `screen`,
+///   `bellow`, `follow`, ...).
+/// - Replaces ONLY when removing one duplicate of an adjacent doubled letter yields a UNIQUE
+///   high-frequency English word (`log_prob >= -9.5`) in `en_dict`.
+fn repair_doubled_letter_english_typos(
+    text: &str,
+    en_dict: &CompiledDict,
+    protected_terms: &[String],
+) -> String {
+    if !text.bytes().any(|b| b.is_ascii_lowercase()) {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if !bytes[i].is_ascii_alphabetic() {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < n && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+            i += 1;
+        }
+        let tok = &text[start..i];
+        let is_pure_lower = tok.len() >= 5 && tok.bytes().all(|b| b.is_ascii_lowercase());
+        if is_pure_lower
+            && !protected_terms.iter().any(|t| t.eq_ignore_ascii_case(tok))
+            && en_dict.lookup_english(tok).is_none()
+        {
+            let tb = tok.as_bytes();
+            let mut matched: Option<String> = None;
+            let mut ambiguous = false;
+            let mut prev_dedup = String::new();
+            for j in 0..tb.len().saturating_sub(1) {
+                if tb[j] != tb[j + 1] {
+                    continue;
+                }
+                let mut cand = String::with_capacity(tok.len() - 1);
+                cand.push_str(&tok[..j]);
+                cand.push_str(&tok[j + 1..]);
+                if cand == prev_dedup {
+                    continue;
+                }
+                prev_dedup.clone_from(&cand);
+                if let Some(entry) = en_dict.lookup_english(&cand)
+                    && entry.log_prob >= -9.5
+                {
+                    if matched.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    matched = Some(cand);
+                }
+            }
+            if !ambiguous && let Some(fixed) = matched {
+                out.push_str(&fixed);
+                continue;
+            }
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) -> String {
+    let pack_fixed = utt.pack_rag.apply_exact_phonetic_repairs(raw);
+    let spell_fixed = match utt.en_dict.as_deref() {
+        Some(dict) => repair_doubled_letter_english_typos(&pack_fixed, dict, rag_hits),
+        None => pack_fixed,
+    };
+    normalize_script_punctuation_and_spacing(&spell_fixed)
+}
+
 fn try_edit_tagger_pass2(
     tagger: &BidirEditTagger,
     utt: &ActiveUtterance,
@@ -1242,7 +1362,7 @@ fn try_edit_tagger_pass2(
             // every atom `DEL` without an explicit spoken cancel cue.
             if edited.trim().is_empty() && !should_allow_noop(draft) {
                 let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
-                let final_text = utt.pack_rag.apply_exact_phonetic_repairs(&fallback);
+                let final_text = finalize_pass2_text(utt, rag_hits, &fallback);
                 return Some(DeliverPass2Outcome {
                     text: final_text,
                     replace_prev: false,
@@ -1255,7 +1375,7 @@ fn try_edit_tagger_pass2(
                     post_guard_text: fallback,
                 });
             }
-            let final_text = utt.pack_rag.apply_exact_phonetic_repairs(&edited);
+            let final_text = finalize_pass2_text(utt, rag_hits, &edited);
             Some(DeliverPass2Outcome {
                 text: final_text,
                 replace_prev: false,
@@ -1283,7 +1403,7 @@ fn try_edit_tagger_pass2(
                 });
             }
             let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
-            let final_text = utt.pack_rag.apply_exact_phonetic_repairs(&fallback);
+            let final_text = finalize_pass2_text(utt, rag_hits, &fallback);
             Some(DeliverPass2Outcome {
                 text: final_text,
                 replace_prev: false,
@@ -1407,8 +1527,7 @@ fn execute_deliver_pass2(
     };
 
     let text = raw_guarded.map_or_else(String::new, |guarded| {
-        utt.pack_rag
-            .apply_exact_phonetic_repairs(&clean_deliver_residual_artifacts(&guarded))
+        finalize_pass2_text(utt, &rag_hits, &clean_deliver_residual_artifacts(&guarded))
     });
 
     DeliverPass2Outcome {
@@ -1429,6 +1548,7 @@ struct ActiveUtterance {
     system_prompt: String,
     phonetic_memory: Arc<PhoneticMemoryIndex>,
     pack_rag: Arc<PackDictRag>,
+    en_dict: Option<Arc<CompiledDict>>,
     debug_dir: Option<PathBuf>,
     prev_commit: String,
     live_preview: bool,
@@ -1456,13 +1576,14 @@ impl ActiveUtterance {
     ) -> Self {
         let clamped_secs = max_record_secs.clamp(10, 1800);
         let max_samples = usize::try_from(clamped_secs).unwrap_or(600) * SAMPLE_RATE;
-        let (pass1_prompt, phonetic_memory, debug_dir, pack_rag) =
+        let (pass1_prompt, phonetic_memory, debug_dir, pack_rag, en_dict) =
             prompt_cache.resolve(system_prompt);
         Self {
             session_id,
             system_prompt: pass1_prompt,
             phonetic_memory,
             pack_rag,
+            en_dict,
             debug_dir,
             prev_commit: prev_commit.trim().to_string(),
             live_preview,
@@ -1619,6 +1740,10 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 }
             }
         });
+
+    // Note: the voice worker is an isolated ephemeral child process that auto-exits after 120s
+    // idle (reclaiming 100% of unified memory), so we intentionally do NOT impose a tight MLX
+    // buffer-cache cap here that would cause mid-utterance Metal reallocation spikes.
 
     let mut stdout = io::stdout().lock();
     let mut loaded_dir: Option<PathBuf> = None;
@@ -2615,5 +2740,37 @@ mod tests {
             "删掉前半句",
             "把前面的那句说错的给回退。"
         ));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn doubled_letter_english_typo_repair_fixes_improove_without_touching_valid_words() {
+        use chime_lexicon::{CompiledDictBuilder, Lexicon};
+        let mut lex = Lexicon::new();
+        lex.insert_english_term("improve", -5.2, false);
+        lex.insert_english_term("commit", -5.8, false);
+        lex.insert_english_term("screen", -5.9, false);
+        lex.insert_english_term("bellow", -8.5, false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("en.imedict");
+        CompiledDictBuilder::from_lexicon(&lex)
+            .write_to_file(&path)
+            .expect("build dict");
+        let dict = CompiledDict::open_mmap(&path).expect("open mmap");
+
+        assert_eq!(
+            repair_doubled_letter_english_typos("然后可以去improove的。", &dict, &[]),
+            "然后可以去improve的。"
+        );
+        // Valid English words (`commit`, `screen`, `bellow`) and unknown proper nouns
+        // (`clickhouse`) MUST remain 100% untouched.
+        assert_eq!(
+            repair_doubled_letter_english_typos(
+                "check commit screen bellow clickhouse",
+                &dict,
+                &[]
+            ),
+            "check commit screen bellow clickhouse"
+        );
     }
 }
