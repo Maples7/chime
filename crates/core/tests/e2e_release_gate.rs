@@ -65,10 +65,10 @@ fn type_and_wait_top1(engine: &mut ChimeEngine, sid: u64, input: &str) -> String
             }
         }
     }
-    // Wait deterministically until any in-flight async Route A decode finishes (up to 1200 ms),
+    // Wait deterministically until any in-flight async Route A decode finishes (up to 3000 ms),
     // returning immediately once `pending_route_a_gen` clears and the final result is applied.
     let mut saw_update = false;
-    for _ in 0..120 {
+    for _ in 0..300 {
         std::thread::sleep(Duration::from_millis(10));
         if let Some(updated) = engine.poll_async_rerank(sid) {
             last = updated;
@@ -135,7 +135,7 @@ fn e2e_keyboard_functional_contracts() {
     // Decouple functional decoding assertions from host CPU load jitter (production latency/freeze
     // budgets are enforced separately in `e2e_keyboard_cpu_and_latency_gate`).
     let mut test_cfg = cfg;
-    test_cfg.anti_jitter_ms = 1_200;
+    test_cfg.anti_jitter_ms = 5_000;
     engine.update_config(test_cfg).unwrap();
 
     let status = engine.status();

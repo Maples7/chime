@@ -73,9 +73,15 @@ struct ChimeIOSApp: App {
                 handleIncomingURL(url)
             }
             .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .background {
+                if newPhase == .active {
+                    CloudSyncManager.shared.syncIfEnabled()
+                } else if newPhase == .background {
+                    CloudSyncManager.shared.scheduleBackgroundRefresh()
                     BackgroundVoiceDaemon.shared.resumeKeepaliveIfNeeded()
                 }
+            }
+            .task {
+                CloudSyncManager.shared.syncIfEnabled()
             }
         }
     }

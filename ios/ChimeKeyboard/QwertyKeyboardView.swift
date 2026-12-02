@@ -75,6 +75,37 @@ final class QwertyKeyboardView: UIView {
             }
         }
     }
+    /// 26-bit lowercase ASCII mask (`bit 0 = 'a' .. bit 25 = 'z'`) of valid next Pinyin/Shuangpin
+    /// continuation letters fed by `ChimeEngineBridge` (`0` = neutral, no prior bonus).
+    var validNextKeyMask: UInt32 = 0
+    /// Active Pinyin / Shuangpin scheme; when not `.full` on the `.letters` page, keycaps show
+    /// subtle top-right corner Shuangpin final/initial sub-labels.
+    var shuangpinScheme: ChimePinyinScheme = .full {
+        didSet {
+            if oldValue != shuangpinScheme {
+                updateDynamicLabels()
+            }
+        }
+    }
+
+    // Online per-key thumb-offset EMA calibration (`DES-370`: alpha=0.04, clamped to ±0.25w / ±0.28h).
+    private struct KeyOffsetEMA: Codable, Equatable {
+        var muX: Double
+        var muY: Double
+    }
+    private struct PendingTouchSample {
+        let key: String
+        let normDX: Double
+        let normDY: Double
+    }
+    static let touchCalibrationDefaultsKey = "touchCalibrationV1"
+    private static let calibrationEMAAlpha: Double = 0.04
+    private static let maxCalibratedNormOffsetX: Double = 0.25
+    private static let maxCalibratedNormOffsetY: Double = 0.28
+
+    private var keyCalibration: [String: KeyOffsetEMA] = [:]
+    private var pendingTouchSamples: [PendingTouchSample] = []
+    private var sequenceHadBackspace: Bool = false
 
     private var currentPage: Page = .letters
     private var shiftState: ShiftState = .off
@@ -83,6 +114,7 @@ final class QwertyKeyboardView: UIView {
     private final class KeyCapView: UIView {
         let spec: KeySpec
         let label = UILabel()
+        let subLabel = UILabel()
         let iconView = UIImageView()
 
         init(spec: KeySpec) {
@@ -100,6 +132,13 @@ final class QwertyKeyboardView: UIView {
             label.minimumScaleFactor = 0.72
             addSubview(label)
 
+            subLabel.textAlignment = .right
+            subLabel.font = .systemFont(ofSize: 8.5, weight: .regular)
+            subLabel.adjustsFontSizeToFitWidth = true
+            subLabel.minimumScaleFactor = 0.62
+            subLabel.isHidden = true
+            addSubview(subLabel)
+
             iconView.contentMode = .scaleAspectFit
             addSubview(iconView)
         }
@@ -112,7 +151,12 @@ final class QwertyKeyboardView: UIView {
         override func layoutSubviews() {
             super.layoutSubviews()
             layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
-            label.frame = bounds.insetBy(dx: 2, dy: 2)
+            if subLabel.isHidden {
+                label.frame = bounds.insetBy(dx: 2, dy: 2)
+            } else {
+                subLabel.frame = CGRect(x: 2, y: 1.5, width: max(0, bounds.width - 4.5), height: 10)
+                label.frame = CGRect(x: 2, y: 8, width: max(0, bounds.width - 4), height: max(0, bounds.height - 10))
+            }
             let iconSide = min(bounds.width, bounds.height) * 0.48
             iconView.frame = CGRect(
                 x: (bounds.width - iconSide) * 0.5,
@@ -158,6 +202,7 @@ final class QwertyKeyboardView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
+        reloadTouchCalibration()
         impactGenerator.prepare()
         setupPopupBubble()
         rebuildKeys()
@@ -335,8 +380,10 @@ final class QwertyKeyboardView: UIView {
         popupBubble.textColor = fg
         popupBubble.layer.borderColor = (isDark ? UIColor.white : UIColor.black).withAlphaComponent(0.18).cgColor
 
+        let subFg: UIColor = isDark ? UIColor.white.withAlphaComponent(0.55) : UIColor.secondaryLabel
         for cap in keyCaps {
             cap.backgroundColor = baseBackgroundColor(for: cap)
+            cap.subLabel.textColor = subFg
             switch cap.spec.kind {
             case .returnKey:
                 cap.label.textColor = .white
@@ -352,12 +399,20 @@ final class QwertyKeyboardView: UIView {
 
     private func updateDynamicLabels() {
         let iconCfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        let showShuangpinHints = currentPage == .letters && !isEnglishMode && shuangpinScheme != .full
         for cap in keyCaps {
+            cap.subLabel.text = nil
+            cap.subLabel.isHidden = true
             switch cap.spec.kind {
             case .letter(let ch):
                 cap.iconView.image = nil
                 cap.label.text = (shiftState == .off) ? ch : ch.uppercased()
-                cap.label.font = .systemFont(ofSize: 22, weight: .regular)
+                cap.label.font = .systemFont(ofSize: showShuangpinHints ? 20 : 22, weight: .regular)
+                if showShuangpinHints, let hint = Self.shuangpinSubLabel(for: ch, scheme: shuangpinScheme) {
+                    cap.subLabel.text = hint
+                    cap.subLabel.isHidden = false
+                }
+                cap.setNeedsLayout()
             case .symbol(let s):
                 cap.iconView.image = nil
                 cap.label.text = s
@@ -400,6 +455,129 @@ final class QwertyKeyboardView: UIView {
         applyTheme()
     }
 
+    // MARK: - Shuangpin Keycap Sub-Labels
+
+    private static func shuangpinSubLabel(for letter: String, scheme: ChimePinyinScheme) -> String? {
+        let key = letter.lowercased()
+        switch scheme.rawValue.lowercased() {
+        case "xiaohe":
+            return xiaoheSubLabels[key]
+        case "ziranma":
+            return ziranmaSubLabels[key]
+        case "microsoft":
+            return microsoftSubLabels[key]
+        case "smartabc", "abc":
+            return smartABCSubLabels[key]
+        case "sogou":
+            return sogouSubLabels[key]
+        default:
+            return nil
+        }
+    }
+
+    private static let xiaoheSubLabels: [String: String] = [
+        "q": "iu", "w": "ei", "r": "uan", "t": "ue", "y": "un", "u": "sh", "i": "ch", "o": "uo", "p": "ie",
+        "s": "ong", "d": "ai", "f": "en", "g": "eng", "h": "ang", "j": "an", "k": "ing", "l": "iang",
+        "z": "ou", "x": "ia", "c": "ao", "v": "zh·ui", "b": "in", "n": "iao", "m": "ian",
+    ]
+
+    private static let ziranmaSubLabels: [String: String] = [
+        "q": "iu", "w": "ia", "r": "uan", "t": "ue", "y": "ing", "u": "sh", "i": "ch", "o": "uo", "p": "un",
+        "s": "ong", "d": "iang", "f": "en", "g": "eng", "h": "ang", "j": "an", "k": "ao", "l": "ai",
+        "z": "ei", "x": "ie", "c": "iao", "v": "zh·ui", "b": "ou", "n": "in", "m": "ian",
+    ]
+
+    private static let microsoftSubLabels: [String: String] = [
+        "q": "iu", "w": "ia", "r": "uan", "t": "ve", "y": "uai", "u": "sh", "i": "ch", "o": "uo", "p": "un",
+        "s": "ong", "d": "iang", "f": "en", "g": "eng", "h": "ang", "j": "an", "k": "ao", "l": "ai",
+        "z": "ei", "x": "ie", "c": "iao", "v": "zh·ui", "b": "ou", "n": "in", "m": "ian",
+    ]
+
+    private static let smartABCSubLabels: [String: String] = [
+        "q": "ei", "w": "ian", "e": "ch", "r": "iu", "t": "iang", "y": "ing", "o": "uo", "p": "uan",
+        "a": "zh", "s": "ong", "d": "ia", "f": "en", "g": "eng", "h": "ang", "j": "an", "k": "ao", "l": "ai",
+        "z": "iao", "x": "ie", "c": "in", "v": "sh", "b": "ou", "n": "un", "m": "ue",
+    ]
+
+    private static let sogouSubLabels: [String: String] = [
+        "q": "iu", "w": "ia", "r": "uan", "t": "ue", "y": "uai", "u": "sh", "i": "ch", "o": "uo", "p": "un",
+        "s": "ong", "d": "iang", "f": "en", "g": "eng", "h": "ang", "j": "an", "k": "ao", "l": "ai",
+        "z": "ei", "x": "ie", "c": "iao", "v": "zh·ui", "b": "ou", "n": "in", "m": "ian",
+    ]
+
+    // MARK: - Online Per-Key Thumb-Offset EMA Calibration
+
+    /// Commits buffered tap offsets into per-key EMA calibration when a candidate sequence
+    /// commits cleanly without Backspace corrections (`DES-370`).
+    func recordCleanCommitTouchSamples() {
+        defer {
+            pendingTouchSamples.removeAll(keepingCapacity: true)
+            sequenceHadBackspace = false
+        }
+        guard !sequenceHadBackspace, !pendingTouchSamples.isEmpty else { return }
+
+        let alpha = Self.calibrationEMAAlpha
+        for sample in pendingTouchSamples {
+            var cur = keyCalibration[sample.key] ?? KeyOffsetEMA(muX: 0, muY: 0)
+            let nextX = cur.muX + alpha * (sample.normDX - cur.muX)
+            let nextY = cur.muY + alpha * (sample.normDY - cur.muY)
+            cur.muX = min(Self.maxCalibratedNormOffsetX, max(-Self.maxCalibratedNormOffsetX, nextX))
+            cur.muY = min(Self.maxCalibratedNormOffsetY, max(-Self.maxCalibratedNormOffsetY, nextY))
+            keyCalibration[sample.key] = cur
+        }
+        persistTouchCalibration()
+    }
+
+    /// Marks the active composition sequence as corrected via Backspace so noisy tap offsets are
+    /// excluded from EMA calibration.
+    func markBackspaceInCurrentSequence() {
+        sequenceHadBackspace = true
+        pendingTouchSamples.removeAll(keepingCapacity: true)
+    }
+
+    /// Drops buffered tap samples without updating calibration (e.g. session reset or secure field).
+    func discardPendingTouchSamples() {
+        pendingTouchSamples.removeAll(keepingCapacity: true)
+        sequenceHadBackspace = false
+    }
+
+    /// Resets all persisted per-key thumb-offset EMA calibration back to geometric key centers.
+    func resetTouchCalibration() {
+        keyCalibration.removeAll(keepingCapacity: true)
+        pendingTouchSamples.removeAll(keepingCapacity: true)
+        sequenceHadBackspace = false
+        ChimeAppGroup.sharedDefaults.removeObject(forKey: Self.touchCalibrationDefaultsKey)
+    }
+
+    /// Reloads persisted per-key thumb-offset EMA calibration from the shared App Group defaults.
+    func reloadTouchCalibration() {
+        guard let data = ChimeAppGroup.sharedDefaults.data(forKey: Self.touchCalibrationDefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: KeyOffsetEMA].self, from: data)
+        else {
+            keyCalibration.removeAll(keepingCapacity: true)
+            return
+        }
+        keyCalibration = decoded
+    }
+
+    private func persistTouchCalibration() {
+        guard let data = try? JSONEncoder().encode(keyCalibration) else { return }
+        ChimeAppGroup.sharedDefaults.set(data, forKey: Self.touchCalibrationDefaultsKey)
+    }
+
+    private func calibratedCenter(
+        for cap: KeyCapView,
+        key: String,
+        keyPitchX: CGFloat,
+        keyPitchY: CGFloat
+    ) -> CGPoint {
+        guard let cal = keyCalibration[key] else { return cap.center }
+        return CGPoint(
+            x: cap.center.x + CGFloat(cal.muX) * keyPitchX,
+            y: cap.center.y + CGFloat(cal.muY) * keyPitchY
+        )
+    }
+
     // MARK: - Touch Handling & 2D Spatial Key-Error Model
 
     private func hitKey(at point: CGPoint) -> KeyCapView? {
@@ -421,19 +599,26 @@ final class QwertyKeyboardView: UIView {
         return bestDistSq <= (64 * 64) ? best : nil
     }
 
-    /// Computes up to 3 nearest neighboring letter keys weighted by 2D Gaussian proximity from the
-    /// actual finger contact point (`DES-359 §4.2`).
+    /// Computes up to 2 nearest neighboring letter keys weighted by 2D Gaussian proximity from the
+    /// calibrated finger contact point (`DES-359 §4.2` + `DES-370` EMA calibration & phonotactic
+    /// `validNextKeyMask` prior bonus).
     private func compute2DTouchNeighbors(for primary: KeyCapView, at touchPoint: CGPoint) -> [ChimeTouchNeighbor] {
         guard case .letter(let primaryChar) = primary.spec.kind else { return [] }
         let keyPitchX = max(primary.bounds.width, 24)
         let keyPitchY = max(primary.bounds.height, 36)
 
-        // Normalized offset from primary key center.
-        let pdx = (touchPoint.x - primary.center.x) / keyPitchX
-        let pdy = (touchPoint.y - primary.center.y) / keyPitchY
+        // Normalized offset from calibrated primary key center.
+        let primaryCenter = calibratedCenter(
+            for: primary,
+            key: primaryChar,
+            keyPitchX: keyPitchX,
+            keyPitchY: keyPitchY
+        )
+        let pdx = (touchPoint.x - primaryCenter.x) / keyPitchX
+        let pdy = (touchPoint.y - primaryCenter.y) / keyPitchY
         let primaryDistSq = pdx * pdx + pdy * pdy
 
-        // Center taps (< 0.28 key pitch from center) are unambiguous — emit zero neighbor overhead!
+        // Center taps (< 0.28 key pitch from calibrated center) are unambiguous — emit zero neighbor overhead!
         if primaryDistSq < 0.078 {
             return []
         }
@@ -444,13 +629,28 @@ final class QwertyKeyboardView: UIView {
 
         for cap in keyCaps {
             guard case .letter(let ch) = cap.spec.kind, ch != primaryChar else { continue }
-            let dx = (touchPoint.x - cap.center.x) / keyPitchX
-            let dy = (touchPoint.y - cap.center.y) / keyPitchY
+            let neighborCenter = calibratedCenter(
+                for: cap,
+                key: ch,
+                keyPitchX: keyPitchX,
+                keyPitchY: keyPitchY
+            )
+            let dx = (touchPoint.x - neighborCenter.x) / keyPitchX
+            let dy = (touchPoint.y - neighborCenter.y) / keyPitchY
             let distSq = dx * dx + dy * dy
             // Consider immediate 2D neighborhood within ~1.45 key pitches of touch point.
             guard distSq <= 2.10 else { continue }
             let deltaSq = max(0.05, distSq - primaryDistSq)
-            let cost = Float(deltaSq / twoSigmaSq)
+            var cost = Float(deltaSq / twoSigmaSq)
+            if validNextKeyMask != 0,
+               let ascii = ch.utf8.first,
+               ascii >= 97 && ascii <= 122
+            {
+                let bit: UInt32 = 1 << UInt32(ascii - 97)
+                if (validNextKeyMask & bit) != 0 {
+                    cost = max(0.05, cost - 0.25)
+                }
+            }
             if cost <= 1.85 {
                 ranked.append((ch, (cost * 100).rounded() / 100))
             }
@@ -477,6 +677,7 @@ final class QwertyKeyboardView: UIView {
                 showPopup(for: cap)
             case .backspace:
                 backspaceTouch = touch
+                markBackspaceInCurrentSequence()
                 onBackspaceTap?(false)
                 startBackspaceRepeat()
             case .space:
@@ -620,6 +821,17 @@ final class QwertyKeyboardView: UIView {
             let shifted = shiftState != .off
             let emitChar = shifted ? ch.uppercased() : ch
             if let ascii = emitChar.utf8.first {
+                if !shifted && !sequenceHadBackspace {
+                    let keyPitchX = max(cap.bounds.width, 24)
+                    let keyPitchY = max(cap.bounds.height, 36)
+                    let rawDX = Double((pt.x - cap.center.x) / keyPitchX)
+                    let rawDY = Double((pt.y - cap.center.y) / keyPitchY)
+                    if abs(rawDX) <= 0.65 && abs(rawDY) <= 0.65 {
+                        pendingTouchSamples.append(
+                            PendingTouchSample(key: ch, normDX: rawDX, normDY: rawDY)
+                        )
+                    }
+                }
                 let neighbors = shifted ? [] : compute2DTouchNeighbors(for: cap, at: pt)
                 onLetterTap?(ascii, shifted, neighbors)
             }

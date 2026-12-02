@@ -1090,6 +1090,7 @@ fn run_non_canonical_rescues(
             .split('\'')
             .any(|seg| seg.len() == 1 && seg.bytes().all(|b| b.is_ascii_lowercase()));
     let no_exact_primary = !primary_out.cands.iter().any(|c| c.is_exact);
+    let has_ascii_cs = has_ascii_code_switch_cand(primary_out, bcfg);
     if env.scheme == ShuangpinScheme::Full
         && !env.is_pinyin_conditioned
         && n >= 3
@@ -1098,7 +1099,7 @@ fn run_non_canonical_rescues(
             || no_exact_primary
             || has_apostrophe_initial
             || is_ppl_catastrophic(primary_out, bcfg)
-            || primary_out.top_spike1.surprisal >= 9.5)
+            || (!has_ascii_cs && primary_out.top_spike1.surprisal >= 9.5))
     {
         let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
         opts.channel_cfg = ChannelConfig {

@@ -1,0 +1,349 @@
+//! Qwen3 Instruct `/no_think` `ChatML` prompt construction and post-generation safety guards.
+
+use serde::{Deserialize, Serialize};
+
+/// One completed follow-up refinement turn in a multi-turn rewrite session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUpTurn {
+    /// Spoken or typed instruction for that turn.
+    pub instruction: String,
+    /// Model's rewritten output produced for that turn.
+    pub response: String,
+}
+
+/// System prompt instructing Qwen3 Instruct to output strictly the rewritten text with zero
+/// conversational wrapper while preserving technical tokens.
+pub const REWRITE_SYSTEM_PROMPT: &str =
+    "\
+You are an inline text rewriting engine inside a keyboard input method.\nOutput ONLY the rewritten \
+     text—no greetings, explanations, labels, or surrounding quotes.\nPreserve code blocks, \
+     inline code, URLs, file paths, numbers, identifiers, and technical casing unless the \
+     instruction explicitly asks to change them.\nKeep the original language unless the \
+     instruction asks to translate.";
+
+/// Builds a Qwen3 Instruct `/no_think` `ChatML` prompt for single-turn or multi-turn follow-up
+/// rewriting.
+///
+/// The prompt ends with `<|im_start|>assistant\n<think>\n\n</think>\n` so Qwen3 skips chain-of-
+/// thought tokens and streams the final rewritten text on token 0.
+#[must_use]
+pub fn build_qwen3_chatml_prompt(
+    selected_text: &str,
+    instruction: &str,
+    follow_up_history: &[FollowUpTurn],
+) -> String {
+    let mut out = String::with_capacity(selected_text.len() + instruction.len() + 512);
+    out.push_str("<|im_start|>system\n");
+    out.push_str(REWRITE_SYSTEM_PROMPT);
+    out.push_str("<|im_end|>\n");
+
+    if follow_up_history.is_empty() {
+        out.push_str("<|im_start|>user\n");
+        append_initial_user_turn(&mut out, selected_text, instruction);
+        out.push_str("<|im_end|>\n");
+    } else {
+        for (idx, turn) in follow_up_history.iter().enumerate() {
+            out.push_str("<|im_start|>user\n");
+            if idx == 0 {
+                append_initial_user_turn(&mut out, selected_text, &turn.instruction);
+            } else {
+                out.push_str(turn.instruction.trim());
+            }
+            out.push_str("<|im_end|>\n");
+
+            out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n");
+            out.push_str(turn.response.trim());
+            out.push_str("<|im_end|>\n");
+        }
+
+        out.push_str("<|im_start|>user\n");
+        out.push_str(instruction.trim());
+        out.push_str("<|im_end|>\n");
+    }
+
+    out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n");
+    out
+}
+
+fn append_initial_user_turn(out: &mut String, selected_text: &str, instruction: &str) {
+    let instr = instruction.trim();
+    if instr.is_empty() {
+        out.push_str("Rewrite the following text cleanly:\n\n");
+    } else {
+        out.push_str("Instruction: ");
+        out.push_str(instr);
+        out.push_str("\n\nText:\n");
+    }
+    out.push_str(selected_text);
+}
+
+/// Strips accidental conversational preambles (`好的，以下是...：`, `Sure, here is...:`, etc.),
+/// stray `<think>...</think>` blocks, and wrapping quotes when `original` was not wrapped in them.
+#[must_use]
+pub fn strip_conversational_wrapper(original: &str, output: &str) -> String {
+    let mut text = strip_think_block(output).trim();
+
+    // Strip at most two layers of conversational preamble lines/prefixes.
+    for _ in 0..2 {
+        let next = strip_leading_preamble(text).trim();
+        if next == text {
+            break;
+        }
+        text = next;
+    }
+
+    text = strip_unrequested_wrapping_quotes(original.trim(), text).trim();
+    text.to_owned()
+}
+
+fn strip_think_block(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("<think>")
+        && let Some(end) = rest.find("</think>")
+    {
+        return &rest[end + "</think>".len()..];
+    }
+    s
+}
+
+fn strip_leading_preamble(s: &str) -> &str {
+    // Check if the first line (or prefix up to `:` / `：`) is a conversational lead-in.
+    if let Some(after) = strip_chinese_preamble(s) {
+        return after;
+    }
+    if let Some(after) = strip_english_preamble(s) {
+        return after;
+    }
+    s
+}
+
+fn strip_chinese_preamble(s: &str) -> Option<&str> {
+    let colon_idx = s
+        .find('：')
+        .map(|i| (i, '：'.len_utf8()))
+        .or_else(|| s.find(':').map(|i| (i, 1)));
+    let (idx, delim_len) = colon_idx?;
+    let head = s[..idx].trim();
+    // Guard: preambles are short lead-ins, never full multi-sentence paragraphs.
+    if head.is_empty() || head.chars().count() > 36 || head.contains('\n') {
+        return None;
+    }
+    let has_lead_cue = [
+        "好的",
+        "当然",
+        "没问题",
+        "以下",
+        "改写",
+        "润色",
+        "翻译",
+        "总结",
+        "精简",
+        "扩写",
+        "整理",
+        "结果如下",
+        "版本如下",
+        "修改后",
+        "为您",
+        "帮你",
+    ]
+    .iter()
+    .any(|cue| head.contains(cue));
+    let has_connector = [
+        "以下是",
+        "如下",
+        "结果",
+        "改写后",
+        "翻译后",
+        "润色后",
+        "精简后",
+        "修改后",
+        "版本",
+    ]
+    .iter()
+    .any(|cue| head.contains(cue));
+
+    if has_lead_cue && has_connector {
+        Some(s[idx + delim_len..].trim_start())
+    } else {
+        None
+    }
+}
+
+fn strip_english_preamble(s: &str) -> Option<&str> {
+    let colon_idx = s.find(':')?;
+    let head = s[..colon_idx].trim();
+    if head.is_empty() || head.len() > 72 || head.contains('\n') {
+        return None;
+    }
+    let lower = head.to_ascii_lowercase();
+    let is_preamble = lower.starts_with("sure")
+        || lower.starts_with("certainly")
+        || lower.starts_with("of course")
+        || lower.starts_with("here is")
+        || lower.starts_with("here's")
+        || lower.starts_with("below is")
+        || lower.starts_with("rewritten")
+        || lower.starts_with("revised")
+        || lower.starts_with("polished")
+        || lower.starts_with("translation")
+        || lower.starts_with("summary")
+        || lower.starts_with("output");
+    if is_preamble {
+        Some(s[colon_idx + 1..].trim_start())
+    } else {
+        None
+    }
+}
+
+fn strip_unrequested_wrapping_quotes<'a>(original: &str, text: &'a str) -> &'a str {
+    const QUOTE_PAIRS: &[(&str, &str)] = &[
+        ("\"", "\""),
+        ("'", "'"),
+        ("“", "”"),
+        ("「", "」"),
+        ("『", "』"),
+    ];
+    for &(open, close) in QUOTE_PAIRS {
+        let orig_wrapped = original.starts_with(open) && original.ends_with(close);
+        if !orig_wrapped
+            && text.len() > open.len() + close.len()
+            && text.starts_with(open)
+            && text.ends_with(close)
+        {
+            let inner = &text[open.len()..text.len() - close.len()];
+            // Only strip outer quotes if the same delimiter does not appear broken inside (e.g.,
+            // `"foo" and "bar"` should NOT have its outer quotes stripped).
+            if !inner.contains(close) {
+                return inner;
+            }
+        }
+    }
+    text
+}
+
+/// Detects degenerate quantized 4-gram repetition loops: returns `true` if any 4-gram repeats at
+/// least 3 times consecutively (`[a, b, c, d, a, b, c, d, a, b, c, d]`).
+#[must_use]
+pub fn has_repetition_loop(tokens: &[u32]) -> bool {
+    const NGRAM: usize = 4;
+    const MIN_LEN: usize = NGRAM * 3;
+    if tokens.len() < MIN_LEN {
+        return false;
+    }
+    for start in 0..=tokens.len() - MIN_LEN {
+        let g1 = &tokens[start..start + NGRAM];
+        let g2 = &tokens[start + NGRAM..start + 2 * NGRAM];
+        let g3 = &tokens[start + 2 * NGRAM..start + 3 * NGRAM];
+        if g1 == g2 && g2 == g3 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes the dynamic generation token cap `(input_tokens * 5 / 2 + 64).clamp(128, 2048)`.
+#[must_use]
+pub const fn compute_max_tokens(input_tokens: usize) -> usize {
+    let raw = (input_tokens.saturating_mul(5) / 2).saturating_add(64);
+    if raw < 128 {
+        128
+    } else if raw > 2048 {
+        2048
+    } else {
+        raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chatml_prompt_single_turn_uses_no_think_scaffold() {
+        let prompt = build_qwen3_chatml_prompt("今天天气很好", "翻译成英文", &[]);
+        assert!(prompt.starts_with("<|im_start|>system\n"));
+        assert!(prompt.contains("Instruction: 翻译成英文\n\nText:\n今天天气很好"));
+        assert!(prompt.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n"));
+    }
+
+    #[test]
+    fn chatml_prompt_multi_turn_preserves_history_and_ends_with_no_think() {
+        let history = vec![FollowUpTurn {
+            instruction: "翻译成英文".into(),
+            response: "The weather is very nice today.".into(),
+        }];
+        let prompt = build_qwen3_chatml_prompt("今天天气很好", "更简洁一点", &history);
+        assert!(prompt.contains("Instruction: 翻译成英文\n\nText:\n今天天气很好"));
+        assert!(prompt.contains(
+            "<|im_start|>assistant\n<think>\n\n</think>\nThe weather is very nice \
+             today.<|im_end|>\n"
+        ));
+        assert!(prompt.contains("<|im_start|>user\n更简洁一点<|im_end|>\n"));
+        assert!(prompt.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n"));
+    }
+
+    #[test]
+    fn strip_wrapper_removes_zh_and_en_preambles() {
+        assert_eq!(
+            strip_conversational_wrapper("你好", "好的，以下是改写后的内容：\n您好！"),
+            "您好！"
+        );
+        assert_eq!(
+            strip_conversational_wrapper("hello", "Sure, here is the polished version:\nHello!"),
+            "Hello!"
+        );
+        assert_eq!(
+            strip_conversational_wrapper("hello", "Here's the translation: 你好"),
+            "你好"
+        );
+        assert_eq!(
+            strip_conversational_wrapper("hello", "<think>\nreasoning\n</think>\nHello world"),
+            "Hello world"
+        );
+    }
+
+    #[test]
+    fn strip_wrapper_removes_unrequested_quotes_but_keeps_original_or_multi_quotes() {
+        assert_eq!(
+            strip_conversational_wrapper("Hello world", "\"Hello, world!\""),
+            "Hello, world!"
+        );
+        assert_eq!(strip_conversational_wrapper("你好", "“您好”"), "您好");
+        assert_eq!(
+            strip_conversational_wrapper("\"Hello\"", "\"Hello, world!\""),
+            "\"Hello, world!\""
+        );
+        assert_eq!(
+            strip_conversational_wrapper("a and b", "\"a\" and \"b\""),
+            "\"a\" and \"b\""
+        );
+    }
+
+    #[test]
+    fn strip_wrapper_preserves_legitimate_colons_in_rewritten_text() {
+        let out = "Note: update `Cargo.toml` before merging.";
+        assert_eq!(strip_conversational_wrapper("update Cargo.toml", out), out);
+        let zh = "时间：下午三点\n地点：二号会议室";
+        assert_eq!(strip_conversational_wrapper("下午三点二号会议室", zh), zh);
+    }
+
+    #[test]
+    fn repetition_loop_triggers_only_on_three_consecutive_4grams() {
+        assert!(!has_repetition_loop(&[1, 2, 3, 4, 1, 2, 3, 4]));
+        assert!(!has_repetition_loop(&[1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 5]));
+        assert!(has_repetition_loop(&[1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4]));
+        assert!(has_repetition_loop(&[
+            99, 100, 10, 20, 30, 40, 10, 20, 30, 40, 10, 20, 30, 40, 7
+        ]));
+    }
+
+    #[test]
+    fn compute_max_tokens_clamps_correctly() {
+        assert_eq!(compute_max_tokens(0), 128);
+        assert_eq!(compute_max_tokens(10), 128);
+        assert_eq!(compute_max_tokens(40), 164);
+        assert_eq!(compute_max_tokens(200), 564);
+        assert_eq!(compute_max_tokens(1000), 2048);
+        assert_eq!(compute_max_tokens(usize::MAX), 2048);
+    }
+}

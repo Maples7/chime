@@ -283,6 +283,11 @@ enum ChimeBootstrap {
             let status = chime_voice_worker_main(120)
             exit(status)
         }
+        // Isolated offline MLX selection-rewrite worker subprocess (`DES-370 §2.1`).
+        if args.contains("--rewrite-worker") {
+            let status = chime_rewrite_worker_main()
+            exit(status)
+        }
         if let regIdx = args.firstIndex(of: "--reregister") {
             let targetPath = (regIdx + 1 < args.count) ? args[regIdx + 1] : Bundle.main.bundleURL.path
             let url = URL(fileURLWithPath: targetPath, isDirectory: true)
@@ -299,7 +304,7 @@ enum ChimeBootstrap {
         // never spawn a duplicate IMKServer and clobber the live XPC endpoint (`clade:PM-14`).
         let knownFlags: Set<String> = ["--activate-on-install"]
         if args.dropFirst().contains(where: { $0.hasPrefix("--") && !knownFlags.contains($0) }) {
-            fputs("Chime is a macOS InputMethodKit daemon. Supported flags: --register, --reregister, --activate-on-install, --voice-worker\n", stderr)
+            fputs("Chime is a macOS InputMethodKit daemon. Supported flags: --register, --reregister, --activate-on-install, --voice-worker, --rewrite-worker\n", stderr)
             exit(2)
         }
 
@@ -329,6 +334,7 @@ enum ChimeBootstrap {
         server = IMKServer(name: connectionName, bundleIdentifier: bundleId)
         ChimeInputSourceRegistrar.scheduleDaemonRegistration(tryAutoEnable: tryAutoEnable)
         ChimeUpdateManager.shared.startBackgroundScheduler()
+        CloudSyncManager.shared.startPeriodicSyncIfEnabled()
 
         let wsCenter = NSWorkspace.shared.notificationCenter
         sleepObserver = wsCenter.addObserver(
@@ -338,6 +344,8 @@ enum ChimeBootstrap {
         ) { _ in
             MainActor.assumeIsolated {
                 ChimeVoiceController.shared.shutdownWorker()
+                RewriteManager.shared.shutdownWorker()
+                RewritePreviewPanel.shared.dismiss()
                 CandidatePanel.shared.hide()
                 StatusToastPanel.shared.hide()
             }

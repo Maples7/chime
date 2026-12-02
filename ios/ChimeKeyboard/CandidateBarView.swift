@@ -16,6 +16,8 @@ final class CandidateBarView: UIView {
     private let preeditLabel = UILabel()
     private let scrollView = UIScrollView()
     private let candidateStack = UIStackView()
+    private let rightAccessoryStack = UIStackView()
+    private let composingGhostChip = UIButton(type: .system)
 
     // Idle quick toolbar (shown when not composing)
     private let toolbarStack = UIStackView()
@@ -28,6 +30,11 @@ final class CandidateBarView: UIView {
     private let expandButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
+    private struct IndexedCandidate: Equatable {
+        let engineIndex: Int
+        let candidate: ChimeCandidate
+    }
+
     private final class CandidatePillButton: UIButton {
         override var intrinsicContentSize: CGSize {
             let base = super.intrinsicContentSize
@@ -36,7 +43,7 @@ final class CandidateBarView: UIView {
     }
 
     private var candidateButtons: [CandidatePillButton] = []
-    private var currentCandidates: [ChimeCandidate] = []
+    private var currentCandidates: [IndexedCandidate] = []
     private var lastHighlightedIndex: Int = -1
     private var isGridExpanded = false
     private var isSecureEntry = false
@@ -49,6 +56,7 @@ final class CandidateBarView: UIView {
     private var lastExpandedIconState: Bool?
     private var lastPreeditText: String = ""
     private var lastGhostText: String = ""
+    private var lastComposingGhostText: String = ""
     private var lastIsComposing: Bool?
     private let chevronDownImage = UIImage(
         systemName: "chevron.down",
@@ -125,11 +133,22 @@ final class CandidateBarView: UIView {
 
         var ghostCfg = UIButton.Configuration.plain()
         ghostCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        ghostCfg.titleLineBreakMode = .byTruncatingTail
         ghostButton.configuration = ghostCfg
         ghostButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
         ghostButton.layer.cornerRadius = 10
         ghostButton.isHidden = true
         ghostButton.addTarget(self, action: #selector(handleGhostTap), for: .touchUpInside)
+
+        var composingGhostCfg = UIButton.Configuration.plain()
+        composingGhostCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+        composingGhostCfg.titleLineBreakMode = .byTruncatingTail
+        composingGhostChip.configuration = composingGhostCfg
+        composingGhostChip.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+        composingGhostChip.layer.cornerRadius = 9
+        composingGhostChip.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        composingGhostChip.isHidden = true
+        composingGhostChip.addTarget(self, action: #selector(handleGhostTap), for: .touchUpInside)
 
         hintLabel.font = .systemFont(ofSize: 12, weight: .regular)
         hintLabel.lineBreakMode = .byTruncatingTail
@@ -154,11 +173,18 @@ final class CandidateBarView: UIView {
         toolbarStack.addArrangedSubview(modeButton)
         toolbarStack.addArrangedSubview(punctButton)
         toolbarStack.addArrangedSubview(schemeBadge)
-        toolbarStack.addArrangedSubview(ghostButton)
         toolbarStack.addArrangedSubview(hintLabel)
         toolbarStack.addArrangedSubview(spacer)
+        toolbarStack.addArrangedSubview(ghostButton)
         toolbarStack.addArrangedSubview(micButton)
         toolbarStack.addArrangedSubview(dismissButton)
+
+        rightAccessoryStack.translatesAutoresizingMaskIntoConstraints = false
+        rightAccessoryStack.axis = .horizontal
+        rightAccessoryStack.alignment = .center
+        rightAccessoryStack.spacing = 4
+        rightAccessoryStack.isHidden = true
+        addSubview(rightAccessoryStack)
 
         expandButton.translatesAutoresizingMaskIntoConstraints = false
         let chevronCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
@@ -169,7 +195,9 @@ final class CandidateBarView: UIView {
         expandButton.accessibilityLabel = "展开更多候选"
         expandButton.isHidden = true
         expandButton.addTarget(self, action: #selector(handleExpandTap), for: .touchUpInside)
-        addSubview(expandButton)
+
+        rightAccessoryStack.addArrangedSubview(composingGhostChip)
+        rightAccessoryStack.addArrangedSubview(expandButton)
 
         NSLayoutConstraint.activate([
             separatorLine.topAnchor.constraint(equalTo: topAnchor),
@@ -179,12 +207,12 @@ final class CandidateBarView: UIView {
 
             preeditLabel.topAnchor.constraint(equalTo: topAnchor, constant: 2),
             preeditLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            preeditLabel.trailingAnchor.constraint(equalTo: expandButton.leadingAnchor, constant: -6),
+            preeditLabel.trailingAnchor.constraint(equalTo: rightAccessoryStack.leadingAnchor, constant: -6),
             preeditLabel.heightAnchor.constraint(equalToConstant: 14),
 
             scrollView.topAnchor.constraint(equalTo: preeditLabel.bottomAnchor, constant: 0),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            scrollView.trailingAnchor.constraint(equalTo: expandButton.leadingAnchor, constant: -4),
+            scrollView.trailingAnchor.constraint(equalTo: rightAccessoryStack.leadingAnchor, constant: -4),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
 
             candidateStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
@@ -193,8 +221,9 @@ final class CandidateBarView: UIView {
             candidateStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
             candidateStack.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor),
 
-            expandButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            expandButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            rightAccessoryStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            rightAccessoryStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            composingGhostChip.widthAnchor.constraint(lessThanOrEqualToConstant: 148),
             expandButton.widthAnchor.constraint(equalToConstant: 36),
             expandButton.heightAnchor.constraint(equalToConstant: 36),
 
@@ -203,6 +232,7 @@ final class CandidateBarView: UIView {
             toolbarStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             toolbarStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
 
+            ghostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 168),
             micButton.widthAnchor.constraint(equalToConstant: 34),
             dismissButton.widthAnchor.constraint(equalToConstant: 34),
         ])
@@ -217,6 +247,10 @@ final class CandidateBarView: UIView {
         button.layer.cornerRadius = 8
     }
 
+    private static func isCompletionCandidate(_ candidate: ChimeCandidate) -> Bool {
+        candidate.kind.caseInsensitiveCompare("Completion") == .orderedSame
+    }
+
     func update(
         response: ChimeEngineResponse,
         settings: ChimeSharedSettings,
@@ -228,15 +262,35 @@ final class CandidateBarView: UIView {
         self.voiceEnabled = settings.voiceEnabled
         self.isGridExpanded = isGridExpanded
 
-        let isComposing = !response.preeditText.isEmpty || !response.candidates.isEmpty
+        // PM-24 Bar Exactness: ghost/completion suggestions NEVER enter primary candidate cells;
+        // filter any `Completion` items out of primary cells and isolate them strictly in the
+        // dedicated right-side ghost chip.
+        var primaryCandidates: [IndexedCandidate] = []
+        primaryCandidates.reserveCapacity(response.candidates.count)
+        var completionFallbackGhost = ""
+        for (idx, candidate) in response.candidates.enumerated() {
+            if Self.isCompletionCandidate(candidate) {
+                if completionFallbackGhost.isEmpty {
+                    completionFallbackGhost = candidate.text
+                }
+                continue
+            }
+            primaryCandidates.append(IndexedCandidate(engineIndex: idx, candidate: candidate))
+        }
+
+        let rawGhost = response.ghostText.isEmpty ? completionFallbackGhost : response.ghostText
+        let effectiveGhost = (!rawGhost.isEmpty && !isSecureEntry) ? rawGhost : ""
+
+        let isComposing = !response.preeditText.isEmpty || !primaryCandidates.isEmpty
         if lastIsComposing != isComposing {
             lastIsComposing = isComposing
             toolbarStack.isHidden = isComposing
             preeditLabel.isHidden = !isComposing
             scrollView.isHidden = !isComposing
+            rightAccessoryStack.isHidden = !isComposing
         }
 
-        let shouldHideExpand = !isComposing || response.candidates.count <= 3
+        let shouldHideExpand = !isComposing || primaryCandidates.count <= 3
         if expandButton.isHidden != shouldHideExpand {
             expandButton.isHidden = shouldHideExpand
         }
@@ -246,6 +300,10 @@ final class CandidateBarView: UIView {
         }
 
         if !isComposing {
+            if !composingGhostChip.isHidden {
+                composingGhostChip.isHidden = true
+                lastComposingGhostText = ""
+            }
             if lastInlineEnglish != response.inlineEnglishMode {
                 lastInlineEnglish = response.inlineEnglishMode
                 modeButton.setTitle(response.inlineEnglishMode ? "En" : "中", for: .normal)
@@ -266,7 +324,6 @@ final class CandidateBarView: UIView {
                 micButton.isHidden = hideMic
             }
             micButton.tintColor = hasFullAccess ? .systemBlue : .secondaryLabel
-            let effectiveGhost = (!response.ghostText.isEmpty && !isSecureEntry) ? response.ghostText : ""
             if lastGhostText != effectiveGhost {
                 lastGhostText = effectiveGhost
                 if !effectiveGhost.isEmpty {
@@ -285,16 +342,25 @@ final class CandidateBarView: UIView {
         if !hintLabel.isHidden {
             hintLabel.isHidden = true
         }
+        if lastComposingGhostText != effectiveGhost {
+            lastComposingGhostText = effectiveGhost
+            if !effectiveGhost.isEmpty {
+                composingGhostChip.setTitle("⇥ \(effectiveGhost)", for: .normal)
+                composingGhostChip.isHidden = false
+            } else {
+                composingGhostChip.isHidden = true
+            }
+        }
         if lastPreeditText != response.preeditText {
             lastPreeditText = response.preeditText
             preeditLabel.text = response.preeditText
         }
 
-        let candidatesChanged = currentCandidates != response.candidates || lastHighlightedIndex != response.highlightedIndex
+        let candidatesChanged = currentCandidates != primaryCandidates || lastHighlightedIndex != response.highlightedIndex
         if candidatesChanged {
-            currentCandidates = response.candidates
+            currentCandidates = primaryCandidates
             lastHighlightedIndex = response.highlightedIndex
-            rebuildCandidateButtons(candidates: response.candidates, highlighted: response.highlightedIndex)
+            rebuildCandidateButtons(candidates: primaryCandidates, highlighted: response.highlightedIndex)
             if scrollView.contentOffset.x != 0 {
                 scrollView.setContentOffset(.zero, animated: false)
             }
@@ -319,7 +385,7 @@ final class CandidateBarView: UIView {
         }
     }
 
-    private func rebuildCandidateButtons(candidates: [ChimeCandidate], highlighted: Int) {
+    private func rebuildCandidateButtons(candidates: [IndexedCandidate], highlighted: Int) {
         let count = candidates.count
         while candidateButtons.count < count {
             let btn = CandidatePillButton(type: .custom)
@@ -338,13 +404,14 @@ final class CandidateBarView: UIView {
 
         for (idx, btn) in candidateButtons.enumerated() {
             if idx < count {
+                let item = candidates[idx]
                 if btn.isHidden { btn.isHidden = false }
-                btn.tag = idx
-                let title = candidates[idx].text
+                btn.tag = item.engineIndex
+                let title = item.candidate.text
                 if btn.currentTitle != title {
                     btn.setTitle(title, for: .normal)
                 }
-                let isPrimary = idx == highlighted
+                let isPrimary = item.engineIndex == highlighted
                 btn.titleLabel?.font = isPrimary ? primaryCandidateFont : regularCandidateFont
                 btn.setTitleColor(isPrimary ? .systemBlue : normalTextColor, for: .normal)
                 btn.backgroundColor = isPrimary ? highlightBg : .clear
@@ -370,8 +437,11 @@ final class CandidateBarView: UIView {
             btn.backgroundColor = pillBg
             btn.setTitleColor(fg, for: .normal)
         }
-        ghostButton.backgroundColor = UIColor.systemBlue.withAlphaComponent(isDark ? 0.28 : 0.14)
-        ghostButton.setTitleColor(.systemBlue, for: .normal)
+        let ghostBg = UIColor.systemBlue.withAlphaComponent(isDark ? 0.28 : 0.14)
+        for chip in [ghostButton, composingGhostChip] {
+            chip.backgroundColor = ghostBg
+            chip.setTitleColor(.systemBlue, for: .normal)
+        }
 
         preeditLabel.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
         schemeBadge.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
@@ -509,19 +579,27 @@ final class CandidateGridOverlayView: UIView {
         let cellBg = isDark ? UIColor(white: 0.24, alpha: 1.0) : .white
         let fg: UIColor = isDark ? .white : .label
 
+        // PM-24 Bar Exactness: exclude any `Completion` items from the candidate grid while
+        // preserving exact engine selection indices in `btn.tag`.
+        let filtered: [(engineIndex: Int, candidate: ChimeCandidate)] = candidates
+            .enumerated()
+            .filter { $0.element.kind.caseInsensitiveCompare("Completion") != .orderedSame }
+            .map { ($0.offset, $0.element) }
+
         let columns = 4
         var idx = 0
-        while idx < candidates.count {
+        while idx < filtered.count {
             let row = UIStackView()
             row.axis = .horizontal
             row.distribution = .fillEqually
             row.spacing = 6
             for col in 0..<columns {
                 let cIdx = idx + col
-                if cIdx < candidates.count {
+                if cIdx < filtered.count {
+                    let entry = filtered[cIdx]
                     let btn = UIButton(type: .system)
-                    btn.tag = cIdx
-                    btn.setTitle(candidates[cIdx].text, for: .normal)
+                    btn.tag = entry.engineIndex
+                    btn.setTitle(entry.candidate.text, for: .normal)
                     btn.setTitleColor(fg, for: .normal)
                     btn.titleLabel?.font = .systemFont(ofSize: 18, weight: .regular)
                     btn.titleLabel?.adjustsFontSizeToFitWidth = true

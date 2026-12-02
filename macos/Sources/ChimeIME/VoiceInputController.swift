@@ -498,8 +498,26 @@ public final class ChimeVoiceController {
     private var lastReplacePrev = false
     private var activeNativeWritten = false
     private var activeSelectedText: String?
+    private var activeSelectedRange: NSRange?
+    private var activeCaretRect: NSRect = .zero
+    private var activeExplicitRewrite = false
     private var activePrevCommit: RecentVoiceCommit?
     private var lastVoiceCommit: RecentVoiceCommit?
+
+    private struct ActiveRewriteSession {
+        let controllerKey: ObjectIdentifier
+        let client: IMKTextInput
+        let originalRange: NSRange
+        let originalText: String
+        let anchorCaret: NSRect
+        var rawSpokenText: String
+        var latestInstruction: String
+        var latestOutput: String
+        var history: [RewriteFollowUpTurn]
+    }
+    private var activeRewriteSession: ActiveRewriteSession?
+    private var rewriteFollowUpArmed = false
+    private static let tabKeyCode: UInt16 = 48
     /// Rolling finalized segments already committed during the current long dictation session.
     private var sessionCommittedText = ""
     /// RAM-only copy of the most recent completed dictation transcript (never persisted to disk)
@@ -508,6 +526,129 @@ public final class ChimeVoiceController {
 
     private init() {
         handle = chime_voice_new()
+    }
+
+    /// Classifies `(selectedText, utterance)` via the shared Rust deterministic router.
+    private func shouldRouteToRewrite(selectedText: String, utterance: String, explicit: Bool) -> Bool {
+        selectedText.withCString { selC in
+            utterance.withCString { uttC in
+                chime_classify_selection_intent(selC, uttC, explicit) == 1
+            }
+        }
+    }
+
+    /// Streams an offline rewrite inside `RewritePreviewPanel` without mutating the host document
+    /// until the user explicitly confirms (`Enter`), guaranteeing atomic 1-step `Cmd+Z` Undo.
+    private func launchRewritePreview(session: ActiveRewriteSession) {
+        if RewriteManager.shouldEvictVoiceWorkerBeforeRewrite(), let handle {
+            chime_voice_shutdown_worker(handle)
+        }
+
+        let panel = RewritePreviewPanel.shared
+        panel.onAcceptReplace = { [weak self] finalText in
+            self?.commitRewriteAtomically(finalText: finalText)
+        }
+        panel.onFollowUpVoice = { [weak self] in
+            guard let self else { return }
+            self.rewriteFollowUpArmed = true
+            let hotkey = VoiceHotkeySpec.spec(for: ChimeEngineBridge.shared.currentConfig.voice.hotkey).label
+            StatusToastPanel.shared.show(badge: "按住 \(hotkey) 说出微调指令", caretRect: session.anchorCaret)
+        }
+        panel.onInsertRawSpeech = { [weak self] in
+            self?.fallbackInsertRawSpokenText()
+        }
+        panel.onCopy = { [weak self] finalText in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(finalText, forType: .string)
+            self?.activeRewriteSession = nil
+            self?.rewriteFollowUpArmed = false
+            RewritePreviewPanel.shared.dismiss()
+            StatusToastPanel.shared.show(badge: "已复制改写结果", caretRect: session.anchorCaret)
+        }
+        panel.onCancel = { [weak self] in
+            RewriteManager.shared.cancelActiveRewrite()
+            self?.activeRewriteSession = nil
+            self?.rewriteFollowUpArmed = false
+            RewritePreviewPanel.shared.dismiss()
+        }
+
+        panel.present(
+            anchor: session.anchorCaret,
+            instruction: session.latestInstruction,
+            statusText: "正在本地流式改写…"
+        )
+
+        let manager = RewriteManager.shared
+        manager.onDelta = { [weak self] _, accumulated, tokens, tokPerSec in
+            self?.activeRewriteSession?.latestOutput = accumulated
+            RewritePreviewPanel.shared.updateStreaming(
+                text: accumulated,
+                tokensGenerated: tokens,
+                tokensPerSecond: tokPerSec
+            )
+        }
+        manager.onDone = { [weak self] _, stats in
+            self?.activeRewriteSession?.latestOutput = stats.finalText
+            RewritePreviewPanel.shared.markCompleted(
+                finalText: stats.finalText,
+                tokensGenerated: stats.tokensGenerated,
+                ttftMs: stats.ttftMs,
+                totalMs: stats.totalMs
+            )
+        }
+        manager.onError = { _, message in
+            RewritePreviewPanel.shared.showError(message)
+        }
+
+        _ = manager.startRewrite(
+            selectedText: session.originalText,
+            instruction: session.latestInstruction,
+            followUpHistory: session.history
+        )
+    }
+
+    private func commitRewriteAtomically(finalText: String) {
+        guard let session = activeRewriteSession else {
+            RewritePreviewPanel.shared.dismiss()
+            return
+        }
+        activeRewriteSession = nil
+        rewriteFollowUpArmed = false
+        RewritePreviewPanel.shared.dismiss()
+
+        let currentSel = session.client.selectedRange()
+        let currentSelectedText = (currentSel.location != NSNotFound && currentSel.length > 0)
+            ? session.client.attributedSubstring(from: currentSel)?.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+
+        // Three-tuple WYSIWYG safety verification: refuse to overwrite if selection moved or changed!
+        if currentSel == session.originalRange && currentSelectedText == session.originalText {
+            session.client.insertText(finalText, replacementRange: session.originalRange)
+            ChimeEngineBridge.shared.recordVoiceCommit(controllerKey: session.controllerKey, committed: finalText)
+        } else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(finalText, forType: .string)
+            StatusToastPanel.shared.show(badge: "选区已变化，改写结果已复制到剪贴板", caretRect: session.anchorCaret)
+        }
+    }
+
+    private func fallbackInsertRawSpokenText() {
+        guard let session = activeRewriteSession else {
+            RewritePreviewPanel.shared.dismiss()
+            return
+        }
+        RewriteManager.shared.cancelActiveRewrite()
+        activeRewriteSession = nil
+        rewriteFollowUpArmed = false
+        RewritePreviewPanel.shared.dismiss()
+        insertTextSafely(session.rawSpokenText, into: session.client)
+        if session.originalText.utf16.count <= 80 {
+            ChimeEngineBridge.shared.recordVoiceCorrection(
+                controllerKey: session.controllerKey,
+                oldText: session.originalText,
+                newText: session.rawSpokenText
+            )
+        }
     }
 
     public static func hotkeyLabel(_ hotkey: String) -> String {
@@ -596,6 +737,15 @@ public final class ChimeVoiceController {
             if keyCode == Self.escKeyCode {
                 holdDisarmed = true
                 cancelSession()
+            } else if keyCode == Self.tabKeyCode,
+                      activeSelectedText != nil,
+                      RewriteManager.shared.installedPackDirectory() != nil
+            {
+                activeExplicitRewrite.toggle()
+                StatusToastPanel.shared.show(
+                    badge: activeExplicitRewrite ? "已切换至选区改写模式" : "已切回语音直接输入",
+                    caretRect: activeCaretRect
+                )
             }
             return true
         case .finishing:
@@ -802,16 +952,21 @@ public final class ChimeVoiceController {
 
         // Single-shot pre-speech context inspection at hotkey down (zero per-keystroke cost):
         // 1. Read up to ~200 UTF-16 chars around the caret for pre-speech document context immunity.
-        // 2. Capture active selection for Selection-as-Replace closed-loop learning.
+        // 2. Capture active selection up to 4,000 UTF-16 chars via zero-TCC IMK `selectedRange()`
+        //    for both Selection-as-Replace (<= 80 chars) and offline Voice Rewrite (`DES-370 §2.2`).
         // 3. Verify whether the immediately preceding voice commit (<= 25s) is still intact right
         //    before the caret to enable pure-voice `[REPLACE]` in-place repair.
         let selRange = active.client.selectedRange()
         let surroundingText = Self.readSurroundingContext(client: active.client, selection: selRange)
-        let selectedText: String? = if selRange.location != NSNotFound && selRange.length > 0 && selRange.length <= 80 {
+        let selectedText: String? = if selRange.location != NSNotFound && selRange.length > 0 && selRange.length <= 4_000 {
             active.client.attributedSubstring(from: selRange)?.string.trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
             nil
         }
+        activeSelectedRange = (selRange.location != NSNotFound && selRange.length > 0) ? selRange : nil
+        activeCaretRect = active.caret
+        activeExplicitRewrite = rewriteFollowUpArmed
+            || NSEvent.modifierFlags.contains(.shift)
         let eligiblePrev: RecentVoiceCommit? = if selectedText?.isEmpty != false,
             let recent = lastVoiceCommit,
             recent.controllerKey == active.key,
@@ -1109,6 +1264,9 @@ public final class ChimeVoiceController {
         let priorCommitted = sessionCommittedText
         let prevCommit = activePrevCommit
         let selectedBefore = activeSelectedText
+        let selectedRangeBefore = activeSelectedRange
+        let caretBefore = activeCaretRect
+        let explicitRewrite = activeExplicitRewrite
         let nativeWritten = activeNativeWritten
         let pendingSpec = pendingReArmSpec
         let finishStart = finishStartedAt
@@ -1121,6 +1279,8 @@ public final class ChimeVoiceController {
         activeSpec = nil
         activePrevCommit = nil
         activeSelectedText = nil
+        activeSelectedRange = nil
+        activeExplicitRewrite = false
         activeNativeWritten = false
         phase = .idle
         if let finishStart {
@@ -1180,6 +1340,73 @@ public final class ChimeVoiceController {
         let isInPlaceReplace = replacePrev && prevCommit != nil && priorCommitted.isEmpty
         var deletedPrevious = false
 
+        // Offline Selected-Text Voice Rewrite (`DES-370 §2.2–2.3`):
+        // Route into the non-activating floating `RewritePreviewPanel` when a Rewrite Pack is
+        // installed and either (a) this is a follow-up refinement on an open preview, or (b) text
+        // is selected and the deterministic Rust intent router classifies `committed` as a rewrite
+        // command (strictly preserving classic Selection-as-Replace for short typo replacements!).
+        if priorCommitted.isEmpty,
+           !committed.isEmpty,
+           RewriteManager.shared.installedPackDirectory() != nil,
+           let client,
+           let targetKey
+        {
+            if rewriteFollowUpArmed, var followUp = activeRewriteSession {
+                rewriteFollowUpArmed = false
+                if !followUp.latestOutput.isEmpty {
+                    followUp.history.append(
+                        RewriteFollowUpTurn(instruction: followUp.latestInstruction, response: followUp.latestOutput)
+                    )
+                }
+                followUp.latestInstruction = committed
+                followUp.latestOutput = ""
+                followUp.rawSpokenText = committed
+                activeRewriteSession = followUp
+                VoiceInputPanel.shared.dismiss()
+                if hasMarkedText {
+                    client.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: NSRange(location: NSNotFound, length: 0)
+                    )
+                    hasMarkedText = false
+                }
+                launchRewritePreview(session: followUp)
+                return
+            }
+
+            if let selText = selectedBefore,
+               !selText.isEmpty,
+               let selRange = selectedRangeBefore,
+               shouldRouteToRewrite(selectedText: selText, utterance: committed, explicit: explicitRewrite)
+            {
+                let session = ActiveRewriteSession(
+                    controllerKey: targetKey,
+                    client: client,
+                    originalRange: selRange,
+                    originalText: selText,
+                    anchorCaret: caretBefore,
+                    rawSpokenText: committed,
+                    latestInstruction: committed,
+                    latestOutput: "",
+                    history: []
+                )
+                activeRewriteSession = session
+                VoiceInputPanel.shared.dismiss()
+                if hasMarkedText {
+                    client.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: NSRange(location: NSNotFound, length: 0)
+                    )
+                    hasMarkedText = false
+                }
+                launchRewritePreview(session: session)
+                return
+            }
+        }
+        rewriteFollowUpArmed = false
+
         if let client {
             if isInPlaceReplace, let prev = prevCommit {
                 if hasMarkedText {
@@ -1233,7 +1460,7 @@ public final class ChimeVoiceController {
                 let toInsert = needsLeadingSpace ? " \(committed)" : committed
                 insertTextSafely(toInsert, into: client)
 
-                if let oldSel = selectedBefore {
+                if let oldSel = selectedBefore, oldSel.utf16.count <= 80 {
                     ChimeEngineBridge.shared.recordVoiceCorrection(
                         controllerKey: targetKey,
                         oldText: oldSel,

@@ -194,6 +194,7 @@ name = "chime-ffi"
 version = "0.27.0"
 dependencies = [
  "chime-core",
+ "chime-rewrite",
  "chime-voice",
  "mlx-rs",
  "serde",
@@ -250,6 +251,19 @@ dependencies = [
  "rstest",
  "serde",
  "smallvec",
+]
+
+[[package]]
+name = "chime-rewrite"
+version = "0.27.0"
+dependencies = [
+ "chime-mlx",
+ "mlx-rs",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

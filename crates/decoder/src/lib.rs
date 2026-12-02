@@ -205,6 +205,77 @@ const fn fnv1a_char(mut hash: u64, ch: char) -> u64 {
     hash
 }
 
+#[inline]
+const fn fnv1a_byte(mut hash: u64, byte: u8) -> u64 {
+    hash ^= byte as u64;
+    hash.wrapping_mul(FNV_PRIME)
+}
+
+#[inline]
+const fn fnv1a_u32(mut hash: u64, val: u32) -> u64 {
+    let bytes = val.to_le_bytes();
+    hash = fnv1a_byte(hash, bytes[0]);
+    hash = fnv1a_byte(hash, bytes[1]);
+    hash = fnv1a_byte(hash, bytes[2]);
+    fnv1a_byte(hash, bytes[3])
+}
+
+#[inline]
+const fn fnv1a_u64(mut hash: u64, val: u64) -> u64 {
+    let bytes = val.to_le_bytes();
+    hash = fnv1a_byte(hash, bytes[0]);
+    hash = fnv1a_byte(hash, bytes[1]);
+    hash = fnv1a_byte(hash, bytes[2]);
+    hash = fnv1a_byte(hash, bytes[3]);
+    hash = fnv1a_byte(hash, bytes[4]);
+    hash = fnv1a_byte(hash, bytes[5]);
+    hash = fnv1a_byte(hash, bytes[6]);
+    fnv1a_byte(hash, bytes[7])
+}
+
+#[inline]
+fn extend_touch_hint_fp(mut hash: u64, pos: usize, hint: &TouchKeyHint) -> u64 {
+    hash = fnv1a_u64(hash, u64::try_from(pos).unwrap_or(u64::MAX));
+    hash = fnv1a_u32(
+        hash,
+        u32::try_from(hint.neighbors.len()).unwrap_or(u32::MAX),
+    );
+    for alt in &hint.neighbors {
+        hash = fnv1a_byte(hash, alt.key.to_ascii_lowercase());
+        let cost_bits = if alt.cost.is_nan() {
+            u32::MAX
+        } else if alt.cost == 0.0 {
+            0
+        } else {
+            alt.cost.to_bits()
+        };
+        hash = fnv1a_u32(hash, cost_bits);
+    }
+    hash
+}
+
+/// Computes cumulative FNV-1a prefix fingerprints (`fps[k]` = fingerprint of positions `0..k`)
+/// aligned to `input_len`. When `hints.len() != input_len`, every position hashes as an empty hint
+/// to match [`LatticeDecoder::build_syllable_spans`].
+fn compute_touch_hint_prefix_fps(hints: &[TouchKeyHint], input_len: usize) -> Vec<u64> {
+    let mut fps = Vec::with_capacity(input_len + 1);
+    let mut h = FNV_OFFSET_BASIS;
+    fps.push(h);
+    if hints.len() == input_len {
+        for (pos, hint) in hints.iter().enumerate() {
+            h = extend_touch_hint_fp(h, pos, hint);
+            fps.push(h);
+        }
+    } else {
+        let empty = TouchKeyHint::default();
+        for pos in 0..input_len {
+            h = extend_touch_hint_fp(h, pos, &empty);
+            fps.push(h);
+        }
+    }
+    fps
+}
+
 /// Session-scoped incremental lattice & beam cache for monotonic keystroke appending.
 #[derive(Debug, Default, Clone)]
 pub struct IncrementalDecodeCache {
@@ -216,6 +287,9 @@ pub struct IncrementalDecodeCache {
     pangu_spacing: bool,
     english_auto_correct: bool,
     full_is_canonical: bool,
+    touch_hints_prefix_fp: Vec<u64>,
+    last_reuse_until: usize,
+    node_count_before_pos: Vec<usize>,
     edges_by_start: Vec<Vec<LatticeEdge>>,
     nodes: Vec<BeamNode>,
     beams: Vec<Vec<u32>>,
@@ -225,9 +299,19 @@ impl IncrementalDecodeCache {
     /// Clears all cached lattice edges and beam states (e.g. on session commit or reset).
     pub fn clear(&mut self) {
         self.raw_input.clear();
+        self.touch_hints_prefix_fp.clear();
+        self.last_reuse_until = 0;
+        self.node_count_before_pos.clear();
         self.edges_by_start.clear();
         self.nodes.clear();
         self.beams.clear();
+    }
+
+    /// Returns the prefix byte offset reused from cached lattice/beam state on the most recent
+    /// [`LatticeDecoder::decode_incremental`] call (`0` indicates a full recomputation).
+    #[must_use]
+    pub const fn last_reuse_until(&self) -> usize {
+        self.last_reuse_until
     }
 }
 
@@ -364,18 +448,25 @@ impl LatticeDecoder {
             || (ctx.scheme == ShuangpinScheme::Full && is_mid_syllable_canonical_long(&lower_all));
 
         // Reuse prefix lattice edges & beam states when monotonically appending to a cached long
-        // sentence with identical context/settings!
+        // sentence with identical context/settings and matching 2D touch-hint prefix fingerprint!
         // Another key can change admissible Shuangpin abbreviations at the very start.
         let has_final_reranker = self
             .reranker
             .as_ref()
             .is_some_and(|r| r.supports_final_rerank());
+        let touch_fps = compute_touch_hint_prefix_fps(ctx.touch_hints, n);
+        let cached_len = cache.raw_input.len();
+        let touch_prefix_matches = cache
+            .touch_hints_prefix_fp
+            .get(cached_len)
+            .zip(touch_fps.get(cached_len))
+            .is_some_and(|(cached_fp, cur_fp)| cached_fp == cur_fp);
         let can_reuse = ctx.scheme == ShuangpinScheme::Full
-            && ctx.touch_hints.is_empty()
             && !has_final_reranker
             && !cache.raw_input.is_empty()
-            && raw_input.len() > cache.raw_input.len()
+            && raw_input.len() > cached_len
             && raw_input.starts_with(&cache.raw_input)
+            && touch_prefix_matches
             && cache.left_context == ctx.left_context
             && cache.app_bundle_id == ctx.app_bundle_id
             && cache.scheme == ctx.scheme
@@ -383,10 +474,10 @@ impl LatticeDecoder {
             && cache.pangu_spacing == ctx.pangu_spacing
             && cache.english_auto_correct == ctx.english_auto_correct
             && cache.full_is_canonical == effectively_canonical
-            && cache.raw_input.len() > 14;
+            && cached_len > 18;
 
         let reuse_until = if can_reuse {
-            cache.raw_input.len().saturating_sub(14)
+            cached_len.saturating_sub(18)
         } else {
             0
         };
@@ -427,12 +518,34 @@ impl LatticeDecoder {
         let mut next_cp_idx = checkpoints.partition_point(|&cp| cp < reuse_until);
 
         let (seed_prev_content, seed_last_word) = extract_context_anchors(ctx.left_context);
-        let (mut nodes, mut beams) = if reuse_until > 0 && cache.beams.len() > reuse_until {
-            let nodes = std::mem::take(&mut cache.nodes);
+        let (mut nodes, mut beams, mut node_count_before_pos) = if reuse_until > 0
+            && cache.beams.len() > reuse_until
+            && cache.node_count_before_pos.len() > reuse_until
+        {
+            let mut nodes = std::mem::take(&mut cache.nodes);
             let mut beams = std::mem::take(&mut cache.beams);
+            let mut node_counts = std::mem::take(&mut cache.node_count_before_pos);
+            let keep_nodes = node_counts[reuse_until].min(nodes.len());
+            nodes.truncate(keep_nodes);
             beams.truncate(reuse_until + 1);
             beams.resize_with(n + 1, Vec::new);
-            (nodes, beams)
+            // Restore beam transitions created at `edge_start < reuse_until` whose span crosses
+            // past `reuse_until` (e.g. a 12-byte 4-char phrase at `0..12` when `reuse_until = 2`).
+            for (nid_usize, nd) in nodes.iter().enumerate().skip(1) {
+                let es = usize::from(nd.edge_start);
+                let ei = usize::from(nd.edge_idx);
+                if es < reuse_until
+                    && let Some(edge) = edges_by_start.get(es).and_then(|v| v.get(ei))
+                    && edge.end > reuse_until
+                    && edge.end <= n
+                    && let Ok(nid) = u32::try_from(nid_usize)
+                {
+                    beams[edge.end].push(nid);
+                }
+            }
+            node_counts.truncate(reuse_until + 1);
+            node_counts.resize(n + 1, nodes.len());
+            (nodes, beams, node_counts)
         } else {
             let mut nodes = Vec::with_capacity(n * 32 + 64);
             nodes.push(BeamNode {
@@ -455,11 +568,13 @@ impl LatticeDecoder {
             });
             let mut beams: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
             beams[0].push(0);
-            (nodes, beams)
+            let node_counts = vec![1; n + 1];
+            (nodes, beams, node_counts)
         };
 
         let mut prune_scratch = PruneScratch::with_capacity(40);
         for i in reuse_until..=n {
+            node_count_before_pos[i] = nodes.len();
             if beams[i].is_empty() {
                 continue;
             }
@@ -744,6 +859,9 @@ impl LatticeDecoder {
             cache.pangu_spacing = ctx.pangu_spacing;
             cache.english_auto_correct = ctx.english_auto_correct;
             cache.full_is_canonical = effectively_canonical;
+            cache.touch_hints_prefix_fp = touch_fps;
+            cache.last_reuse_until = reuse_until;
+            cache.node_count_before_pos = node_count_before_pos;
             cache.edges_by_start = std::mem::take(&mut edges_by_start);
             cache.nodes = nodes;
             cache.beams = beams;
@@ -1385,6 +1503,7 @@ impl LatticeDecoder {
         Self::populate_mandarin_edges(
             lower,
             &syl_edges,
+            full_is_canonical,
             start_from,
             lexicon,
             user_store,
@@ -2026,6 +2145,7 @@ impl LatticeDecoder {
     fn populate_mandarin_edges(
         lower: &str,
         syl_edges: &[Vec<(usize, SyllableId, f32, MatchKind)>],
+        full_is_canonical: bool,
         start_from: usize,
         lexicon: &Lexicon,
         user_store: &UserStore,
@@ -2036,7 +2156,7 @@ impl LatticeDecoder {
     ) {
         type EdgeVisit = (usize, usize, SmallVec<[SyllableId; 16]>, f32, MatchKind);
         let n = lower.len();
-        let full_exact_seg = n >= 6 && chime_phonetics::can_segment_exact(lower);
+        let full_exact_seg = n >= 6 && full_is_canonical;
         for start in start_from..n {
             let mut stack: Vec<EdgeVisit> = Vec::new();
             for &(end1, id1, cost1, kind1) in &syl_edges[start] {
@@ -2391,6 +2511,153 @@ fn materialize_node_text(
         prev_is_english = edge.is_english;
     }
     out
+}
+
+#[inline]
+const fn ascii_letter_bit(byte: u8) -> u32 {
+    if byte.is_ascii_lowercase() {
+        1_u32 << (byte - b'a')
+    } else {
+        0
+    }
+}
+
+/// Computes the 26-bit mask of lowercase ASCII letters that can start a canonical Full Pinyin
+/// syllable (all letters except `'i'`, `'u'`, and `'v'`).
+fn full_pinyin_start_mask() -> u32 {
+    let mut mask = 0_u32;
+    for b in b'a'..=b'z' {
+        let buf = [b];
+        if let Ok(s) = std::str::from_utf8(&buf)
+            && (chime_phonetics::is_valid_syllable(s)
+                || chime_phonetics::is_proper_syllable_prefix(s))
+        {
+            mask |= ascii_letter_bit(b);
+        }
+    }
+    mask
+}
+
+/// Computes the 26-bit mask of lowercase ASCII letters `c` such that `prefix + c` is either a
+/// valid Mandarin Pinyin syllable (including `lue`/`nue`) or a proper prefix of one.
+fn full_pinyin_continuation_mask(prefix: &str) -> u32 {
+    if prefix.is_empty() || prefix.len() > 5 {
+        return 0;
+    }
+    let mut buf = [0_u8; 6];
+    let len = prefix.len();
+    buf[..len].copy_from_slice(prefix.as_bytes());
+    let mut mask = 0_u32;
+    for b in b'a'..=b'z' {
+        buf[len] = b;
+        if let Ok(cand) = std::str::from_utf8(&buf[..=len])
+            && (chime_phonetics::is_valid_syllable(cand)
+                || matches!(cand, "lue" | "nue")
+                || chime_phonetics::is_proper_syllable_prefix(cand))
+        {
+            mask |= ascii_letter_bit(b);
+        }
+    }
+    mask
+}
+
+/// Computes a 26-bit lowercase ASCII mask (`bit 0 = 'a' .. bit 25 = 'z'`) of letters that can
+/// validly continue the trailing partial syllable in `raw_buffer` under `scheme` (or start a new
+/// syllable when `raw_buffer` ends at a complete syllable boundary).
+///
+/// Returns `0` when `raw_buffer` is empty or represents non-Pinyin / uppercase / code-switch
+/// input so callers apply zero Pinyin bias in neutral or English contexts.
+#[must_use]
+pub fn valid_next_pinyin_keys(raw_buffer: &str, scheme: ShuangpinScheme) -> u32 {
+    if raw_buffer.is_empty() || raw_buffer.bytes().any(|b| b.is_ascii_uppercase()) {
+        return 0;
+    }
+    let allow_semicolon = scheme == ShuangpinScheme::Microsoft;
+    if !raw_buffer
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b == b'\'' || (allow_semicolon && b == b';'))
+    {
+        return 0;
+    }
+
+    let tail = raw_buffer.rsplit('\'').next().unwrap_or("");
+    if scheme != ShuangpinScheme::Full {
+        let mut mask = 0_u32;
+        if tail.len() & 1 == 1 {
+            let first = tail.as_bytes()[tail.len() - 1];
+            for second in b'a'..=b'z' {
+                if !expand_shuangpin_pair(scheme, first, second).is_empty() {
+                    mask |= ascii_letter_bit(second);
+                }
+            }
+        } else {
+            for first in b'a'..=b'z' {
+                if !expand_shuangpin_initial(scheme, first).is_empty() {
+                    mask |= ascii_letter_bit(first);
+                }
+            }
+        }
+        return mask;
+    }
+
+    let start_mask = full_pinyin_start_mask();
+    if tail.is_empty() {
+        return start_mask;
+    }
+
+    let bytes = tail.as_bytes();
+    let len = bytes.len();
+    let mut reach = vec![0_u8; len + 1];
+    reach[0] = 1;
+    for i in 0..len {
+        let state = reach[i];
+        if state == 0 {
+            continue;
+        }
+        let max_l = (len - i).min(6);
+        for l in 1..=max_l {
+            let sub = &tail[i..i + l];
+            if !(chime_phonetics::is_valid_syllable(sub) || matches!(sub, "lue" | "nue")) {
+                continue;
+            }
+            if l == 1 && matches!(bytes[i], b'a' | b'e' | b'o') && (state & 1) == 0 {
+                continue;
+            }
+            let ends_vowel = matches!(bytes[i + l - 1], b'a' | b'e' | b'i' | b'o' | b'u' | b'v');
+            reach[i + l] |= if ends_vowel { 2 } else { 1 };
+        }
+    }
+
+    let mut mask = 0_u32;
+    for s in len.saturating_sub(5)..len {
+        if reach[s] == 0 {
+            continue;
+        }
+        if matches!(bytes[s], b'a' | b'e' | b'o') && (reach[s] & 1) == 0 {
+            continue;
+        }
+        mask |= full_pinyin_continuation_mask(&tail[s..len]);
+    }
+    if reach[len] != 0 {
+        mask |= start_mask;
+    }
+    if mask != 0 {
+        return mask;
+    }
+
+    for s in len.saturating_sub(5)..len {
+        let cont = full_pinyin_continuation_mask(&tail[s..len]);
+        if cont != 0 {
+            return cont;
+        }
+    }
+    for s in len.saturating_sub(6)..len {
+        let sub = &tail[s..len];
+        if chime_phonetics::is_valid_syllable(sub) || matches!(sub, "lue" | "nue") {
+            return start_mask;
+        }
+    }
+    0
 }
 
 /// Returns `true` when a long lowercase Full-Pinyin string (`n >= 9`) consists of a canonically
@@ -2828,5 +3095,178 @@ mod tests {
                 .iter()
                 .any(|c| c.text == "犇")
         );
+    }
+
+    #[test]
+    fn test_incremental_decode_cache_with_touch_hints_matches_uncached() {
+        let mut lex = Lexicon::with_builtin_seed();
+        for (surf, py, lp) in [
+            ("今天", "jin tian", -2.40),
+            ("今天下午", "jin tian xia wu", -3.00),
+            ("我们", "wo men", -2.20),
+            ("一起", "yi qi", -2.50),
+            ("去", "qu", -2.10),
+            ("公园", "gong yuan", -2.90),
+            ("散步", "san bu", -3.10),
+            ("吃饭", "chi fan", -2.70),
+            ("我的", "wo de", -2.05),
+            ("我大", "wo da", -6.40),
+        ] {
+            lex.insert_pinyin_word(surf, py, lp, false);
+        }
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let full_input = "jintianxiawuwomenyiqiqugongyuansanbu";
+        let mut hints = vec![TouchKeyHint::default(); full_input.len()];
+        // Sprinkle realistic 2D touch-zone neighbors across both early (cached) and late spans.
+        hints[2] = TouchKeyHint {
+            neighbors: SmallVec::from_slice(&[chime_phonetics::TouchKeyAlt {
+                key: b'm',
+                cost: 0.35,
+            }]),
+        };
+        hints[10] = TouchKeyHint {
+            neighbors: SmallVec::from_slice(&[chime_phonetics::TouchKeyAlt {
+                key: b'q',
+                cost: 0.40,
+            }]),
+        };
+        hints[22] = TouchKeyHint {
+            neighbors: SmallVec::from_slice(&[chime_phonetics::TouchKeyAlt {
+                key: b'i',
+                cost: 0.30,
+            }]),
+        };
+        hints[30] = TouchKeyHint {
+            neighbors: SmallVec::from_slice(&[chime_phonetics::TouchKeyAlt {
+                key: b'm',
+                cost: 0.25,
+            }]),
+        };
+
+        let mut cache = IncrementalDecodeCache::default();
+        let mut saw_cache_reuse = false;
+        for len in 1..=full_input.len() {
+            let prefix = &full_input[..len];
+            let ctx = DecodeContext {
+                touch_hints: &hints[..len],
+                ..DecodeContext::default()
+            };
+            let cached = dec.decode_incremental(prefix, &lex, &store, &ctx, &mut cache);
+            let uncached = dec.decode(prefix, &lex, &store, &ctx);
+            if cache.last_reuse_until() > 0 {
+                saw_cache_reuse = true;
+            }
+            assert_eq!(
+                cached, uncached,
+                "cached vs uncached diverged with touch_hints at prefix `{prefix}` (len={len})"
+            );
+        }
+        assert!(
+            saw_cache_reuse,
+            "expected IncrementalDecodeCache to reuse prefix state with non-empty touch_hints"
+        );
+
+        // Mutating an earlier touch hint must invalidate the cache instead of serving stale state.
+        let mut mutated_hints = hints.clone();
+        mutated_hints[2] = TouchKeyHint {
+            neighbors: SmallVec::from_slice(&[chime_phonetics::TouchKeyAlt {
+                key: b'b',
+                cost: 0.15,
+            }]),
+        };
+        let extended = format!("{full_input}a");
+        mutated_hints.push(TouchKeyHint::default());
+        let mutated_ctx = DecodeContext {
+            touch_hints: &mutated_hints,
+            ..DecodeContext::default()
+        };
+        let cached_after_mutation =
+            dec.decode_incremental(&extended, &lex, &store, &mutated_ctx, &mut cache);
+        assert_eq!(
+            cache.last_reuse_until(),
+            0,
+            "mutated prefix touch_hints must invalidate cached prefix state"
+        );
+        let uncached_after_mutation = dec.decode(&extended, &lex, &store, &mutated_ctx);
+        assert_eq!(cached_after_mutation, uncached_after_mutation);
+    }
+
+    #[test]
+    fn test_valid_next_pinyin_keys_full_and_shuangpin() {
+        let mask_of = |chars: &str| -> u32 {
+            chars
+                .bytes()
+                .fold(0_u32, |acc, b| acc | (1_u32 << (b - b'a')))
+        };
+
+        // Empty and uppercase/English code-switch inputs stay neutral (`0`).
+        assert_eq!(valid_next_pinyin_keys("", ShuangpinScheme::Full), 0);
+        assert_eq!(valid_next_pinyin_keys("Hello", ShuangpinScheme::Full), 0);
+        assert_eq!(valid_next_pinyin_keys("v1.0", ShuangpinScheme::Full), 0);
+
+        // Full Pinyin unfinished partial syllables.
+        assert_eq!(
+            valid_next_pinyin_keys("zh", ShuangpinScheme::Full),
+            mask_of("aeiou")
+        );
+        assert_eq!(
+            valid_next_pinyin_keys("zho", ShuangpinScheme::Full),
+            mask_of("nu")
+        );
+        assert_eq!(
+            valid_next_pinyin_keys("zhon", ShuangpinScheme::Full),
+            mask_of("g")
+        );
+        assert_eq!(
+            valid_next_pinyin_keys("jintia", ShuangpinScheme::Full),
+            mask_of("no")
+        );
+        assert_eq!(
+            valid_next_pinyin_keys("j", ShuangpinScheme::Full),
+            mask_of("iu")
+        );
+
+        // Complete syllable that cannot extend further (`zhong`) accepts any valid syllable start
+        // (every letter except `i`, `u`, `v`).
+        let zhong_mask = valid_next_pinyin_keys("zhong", ShuangpinScheme::Full);
+        assert_eq!(zhong_mask & mask_of("iuv"), 0);
+        assert_eq!(zhong_mask & mask_of("zgbshaoe"), mask_of("zgbshaoe"));
+
+        // Explicit apostrophe boundary starts a fresh syllable.
+        assert_eq!(
+            valid_next_pinyin_keys("xi'", ShuangpinScheme::Full),
+            zhong_mask
+        );
+
+        // Typo earlier in buffer still falls back to trailing partial syllable (`zhon` -> `g`).
+        assert_eq!(
+            valid_next_pinyin_keys("xxzhon", ShuangpinScheme::Full),
+            mask_of("g")
+        );
+
+        // Xiaohe Shuangpin: after initial `a` (zero-initial lead), only `a/i/n/h/o` are valid.
+        assert_eq!(
+            valid_next_pinyin_keys("a", ShuangpinScheme::Xiaohe),
+            mask_of("ainho")
+        );
+        // Xiaohe Shuangpin: after initial `u` (`sh`), `l` (`shuang`) is valid while `b` (`in`)
+        // and `t` (`ue`) are invalid.
+        let xh_u = valid_next_pinyin_keys("u", ShuangpinScheme::Xiaohe);
+        assert_ne!(xh_u & mask_of("l"), 0);
+        assert_eq!(xh_u & mask_of("bmnpqst"), 0);
+        // After a completed Xiaohe pair (`ul` = `shuang`), next key starts a new pair.
+        let xh_ul = valid_next_pinyin_keys("ul", ShuangpinScheme::Xiaohe);
+        assert_ne!(xh_ul & mask_of("vuiab"), 0);
+
+        // Microsoft Shuangpin: after zero-initial `o`,
+        // `a`/`e`/`o`/`r`/`l`/`j`/`h`/`k`/`z`/`f`/`g`/`b` are valid; at even boundary, `a` and `e`
+        // cannot start a Microsoft pair.
+        let ms_o = valid_next_pinyin_keys("o", ShuangpinScheme::Microsoft);
+        assert_eq!(ms_o, mask_of("aeorljhkzfgb"));
+        let ms_even = valid_next_pinyin_keys("ud", ShuangpinScheme::Microsoft);
+        assert_eq!(ms_even & mask_of("ae"), 0);
+        assert_ne!(ms_even & mask_of("ovui"), 0);
     }
 }

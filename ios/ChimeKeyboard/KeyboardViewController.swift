@@ -29,6 +29,10 @@ final class KeyboardViewController: UIInputViewController {
     private var habitsSyncedObserver: ChimeDarwinNotifier?
     private var lastSyncedContext: String = ""
     private var lastReturnKeyType: UIReturnKeyType?
+    private var microRerankGen: UInt64 = 0
+    private var microRerankWork: DispatchWorkItem?
+    private var microRerankedEngineIndices: [Int]?
+    private var hadBackspaceDuringComposition: Bool = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -62,9 +66,13 @@ final class KeyboardViewController: UIInputViewController {
         super.textDidChange(textInput)
         updateReturnKeyAppearance()
         if isSecureTextField {
+            cancelPendingMicroRerank()
             engineBridge?.resetSession()
             lastResponse = .empty
             lastSyncedContext = ""
+            hadBackspaceDuringComposition = false
+            qwertyView.discardPendingTouchSamples()
+            qwertyView.validNextKeyMask = 0
             isGridExpanded = false
             gridOverlay.isHidden = true
             refreshUI()
@@ -78,7 +86,9 @@ final class KeyboardViewController: UIInputViewController {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        // Immediately drop transient caches & trim SQLite page cache to stay well under Jetsam.
+        // Immediately drop transient caches, CoreML ANE model & trim SQLite page cache to stay well under Jetsam.
+        cancelPendingMicroRerank()
+        CoreMLMicroReranker.shared.handleMemoryWarning()
         engineBridge?.handleMemoryWarning()
         candidateBar.trimTransientCaches()
         if isGridExpanded {
@@ -242,6 +252,8 @@ final class KeyboardViewController: UIInputViewController {
     private func applyCurrentSettings() {
         qwertyView.hapticsEnabled = settings.hapticsEnabled
         qwertyView.isChinesePunctuation = settings.chinesePunctuation
+        qwertyView.shuangpinScheme = settings.scheme
+        qwertyView.reloadTouchCalibration()
         engineBridge?.applySharedSettings(settings)
     }
 
@@ -338,6 +350,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleBackspaceTap(deleteWord: Bool) {
+        hadBackspaceDuringComposition = true
+        qwertyView.markBackspaceInCurrentSequence()
         if isSecureTextField {
             textDocumentProxy.deleteBackward()
             return
@@ -379,7 +393,14 @@ final class KeyboardViewController: UIInputViewController {
 
     private func selectCandidate(at index: Int) {
         guard let bridge = engineBridge else { return }
-        let resp = bridge.selectCandidate(at: index)
+        let engineIndex: Int
+        if let map = microRerankedEngineIndices, index >= 0, index < map.count {
+            engineIndex = map[index]
+        } else {
+            engineIndex = index
+        }
+        cancelPendingMicroRerank()
+        let resp = bridge.selectCandidate(at: engineIndex)
         setGridExpanded(false)
         applyEngineResponse(resp, fallbackInsert: nil)
     }
@@ -439,23 +460,135 @@ final class KeyboardViewController: UIInputViewController {
         }
         if !resp.committedText.isEmpty {
             textDocumentProxy.insertText(resp.committedText)
+            if !hadBackspaceDuringComposition && resp.replacePrevChars == 0 && !isSecureTextField {
+                qwertyView.recordCleanCommitTouchSamples()
+            } else {
+                qwertyView.discardPendingTouchSamples()
+            }
         } else if let fallback = fallbackInsert, !fallback.isEmpty {
             textDocumentProxy.insertText(fallback)
         }
+        if resp.preeditText.isEmpty {
+            hadBackspaceDuringComposition = false
+        }
         lastResponse = resp
+        microRerankedEngineIndices = nil
+        updateValidNextKeyMask(for: resp)
         if resp.candidates.isEmpty && isGridExpanded {
             isGridExpanded = false
             gridOverlay.isHidden = true
         }
         refreshUI()
+        scheduleMicroRerankIfEligible(for: resp)
+    }
+
+    /// Updates `qwertyView.validNextKeyMask` from the active engine preedit state (`DES-370 §1.1`).
+    private func updateValidNextKeyMask(for resp: ChimeEngineResponse) {
+        guard !isSecureTextField, !resp.inlineEnglishMode, !resp.preeditText.isEmpty else {
+            qwertyView.validNextKeyMask = 0
+            return
+        }
+        qwertyView.validNextKeyMask = engineBridge?.validNextPinyinKeyMask() ?? 0
+    }
+
+    private func cancelPendingMicroRerank() {
+        microRerankGen &+= 1
+        microRerankWork?.cancel()
+        microRerankWork = nil
+        microRerankedEngineIndices = nil
+        CoreMLMicroReranker.shared.cancelPending()
+    }
+
+    /// Schedules an optional `45 ms` debounced Stage-2 CoreML ANE rescore over the top-6 exact
+    /// candidates (`DES-370 §1.3`), preserving PM-24 WYSIWYG freeze when the grid is expanded.
+    private func scheduleMicroRerankIfEligible(for resp: ChimeEngineResponse) {
+        microRerankGen &+= 1
+        microRerankWork?.cancel()
+        microRerankWork = nil
+
+        guard !isSecureTextField,
+              !resp.inlineEnglishMode,
+              !isGridExpanded,
+              resp.preeditText.count >= 2,
+              resp.candidates.count >= 2,
+              CoreMLMicroReranker.shared.isAvailable
+        else {
+            CoreMLMicroReranker.shared.cancelPending()
+            return
+        }
+
+        let gen = microRerankGen
+        let leftContext = lastSyncedContext
+        let snapshotCandidates = resp.candidates
+        let topK = min(CoreMLMicroReranker.maxCandidates, snapshotCandidates.count)
+        let texts = snapshotCandidates.prefix(topK).map(\.text)
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let strongSelf = self else { return }
+            CoreMLMicroReranker.shared.rescore(
+                leftContext: leftContext,
+                candidates: texts,
+                generation: gen
+            ) { [weak strongSelf] reorderedPrefix in
+                guard let self = strongSelf,
+                      self.microRerankGen == gen,
+                      !self.isGridExpanded,
+                      !self.isSecureTextField,
+                      let reorderedPrefix,
+                      reorderedPrefix.count == topK
+                else { return }
+
+                // Skip UI update if order is unchanged.
+                if reorderedPrefix == Array(0..<topK) { return }
+
+                var newCandidates: [ChimeCandidate] = []
+                newCandidates.reserveCapacity(snapshotCandidates.count)
+                var indexMap: [Int] = []
+                indexMap.reserveCapacity(snapshotCandidates.count)
+
+                for origIdx in reorderedPrefix {
+                    newCandidates.append(snapshotCandidates[origIdx])
+                    indexMap.append(origIdx)
+                }
+                for tailIdx in topK..<snapshotCandidates.count {
+                    newCandidates.append(snapshotCandidates[tailIdx])
+                    indexMap.append(tailIdx)
+                }
+
+                self.lastResponse = ChimeEngineResponse(
+                    handled: resp.handled,
+                    committedText: "",
+                    preeditText: resp.preeditText,
+                    candidates: newCandidates,
+                    highlightedIndex: 0,
+                    pageIndex: resp.pageIndex,
+                    totalPages: resp.totalPages,
+                    inlineEnglishMode: resp.inlineEnglishMode,
+                    chinesePunctuation: resp.chinesePunctuation,
+                    gridExpanded: resp.gridExpanded,
+                    ghostText: resp.ghostText,
+                    replacePrevChars: 0,
+                    toastOverride: resp.toastOverride,
+                    generationID: resp.generationID
+                )
+                self.microRerankedEngineIndices = indexMap
+                self.refreshUI()
+            }
+        }
+        microRerankWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45), execute: work)
     }
 
     private func flushMarkedPreeditIfNeeded() {
+        cancelPendingMicroRerank()
         guard !lastResponse.preeditText.isEmpty, let bridge = engineBridge else { return }
         let resp = bridge.commitCompositionIfActive()
         if !resp.committedText.isEmpty {
             textDocumentProxy.insertText(resp.committedText)
         }
+        hadBackspaceDuringComposition = false
+        qwertyView.discardPendingTouchSamples()
+        qwertyView.validNextKeyMask = 0
         lastResponse = .empty
         setGridExpanded(false)
     }

@@ -87,6 +87,8 @@ struct ChimeSettingsView: View {
     @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     @ObservedObject private var updater = ChimeUpdateManager.shared
     @ObservedObject private var voiceModels = VoiceModelManager.shared
+    @ObservedObject private var cloudSync = CloudSyncManager.shared
+    @ObservedObject private var rewriteManager = RewriteManager.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -646,6 +648,22 @@ struct ChimeSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                Divider()
+
+                Toggle("iCloud 私有词库自动同步（Mac ↔ iPhone，默认关闭）", isOn: $cloudSync.isEnabled)
+                HStack(spacing: 10) {
+                    Text(cloudSync.statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if cloudSync.isEnabled {
+                        Button(cloudSync.isSyncing ? "同步中…" : "立即同步") {
+                            Task { await cloudSync.syncNow() }
+                        }
+                        .disabled(cloudSync.isSyncing)
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -933,6 +951,30 @@ struct ChimeSettingsView: View {
                     in: 10...1800,
                     step: 30
                 )
+                Section("离线选区语音改写（Qwen3-Instruct MLX）") {
+                    if let pack = rewriteManager.installedPack() {
+                        HStack {
+                            Label("已安装：\(pack.displayName)", systemImage: "sparkles")
+                            Spacer()
+                            Button("卸载模型", role: .destructive) {
+                                try? rewriteManager.deleteInstalledPack(pack.id)
+                            }
+                        }
+                    } else {
+                        Text("未安装改写模型（默认不随主包捆绑；导入本地 Qwen3-1.7B / 4B MLX 4-bit 目录即可启用 100% 离线选区改写）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 10) {
+                        Button("导入本地 Qwen3 改写模型目录…") {
+                            presentRewriteModelImportPanel()
+                        }
+                        Spacer()
+                    }
+                    Text("用法：选中文本后按住 Shift + 语音热键（或录音中按 Tab）口述指令，在悬浮窗内按 Enter 原子替换（支持单步 Cmd+Z）、Tab 语音追问、R 原话直出、Esc 取消。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
@@ -950,6 +992,18 @@ struct ChimeSettingsView: View {
             }
         } message: {
             Text("仅删除按需下载的语音权重，不影响拼音输入、词库或个人习惯。以后可随时重新下载。")
+        }
+    }
+
+    private func presentRewriteModelImportPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地 MLX 4-bit Qwen3-Instruct 改写模型目录（含 config.json / safetensors / tokenizer）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            try? rewriteManager.importPackFromLocalDirectory(url, packId: RewriteManager.availablePacks[0].id)
         }
     }
 

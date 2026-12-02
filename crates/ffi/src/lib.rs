@@ -853,6 +853,72 @@ pub unsafe extern "C" fn chime_voice_record_debug_event(
     }
 }
 
+/// Returns a 26-bit lowercase ASCII bitmask (`bit 0 = 'a' .. bit 25 = 'z'`) of keys that can
+/// validly continue `session_id`'s trailing syllable (`DES-370 §1.1`).
+///
+/// # Safety
+///
+/// `engine` must be null or a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `engine` is valid when non-null.
+    let eng = unsafe { &*engine };
+    eng.inner.valid_next_pinyin_keys(session_id)
+}
+
+/// Runs the isolated offline MLX selection-rewrite worker (`Chime --rewrite-worker`, `DES-370
+/// §2.1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn chime_rewrite_worker_main() -> i32 {
+    #[cfg(feature = "rewrite-mlx")]
+    {
+        chime_rewrite::run_worker_main()
+    }
+    #[cfg(not(feature = "rewrite-mlx"))]
+    {
+        1
+    }
+}
+
+/// Classifies whether `(selected_text, spoken_utterance)` should route to offline voice rewrite
+/// (`1`) or classic Selection-as-Replace (`0`) (`DES-370 §2.2`).
+///
+/// # Safety
+///
+/// `selected_text` and `spoken_utterance` must be null or valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_classify_selection_intent(
+    selected_text: *const c_char,
+    spoken_utterance: *const c_char,
+    explicit_rewrite: bool,
+) -> i32 {
+    #[cfg(feature = "rewrite-mlx")]
+    {
+        if selected_text.is_null() || spoken_utterance.is_null() {
+            return i32::from(explicit_rewrite);
+        }
+        // SAFETY: Caller guarantees valid NUL-terminated UTF-8 strings when non-null.
+        let sel = unsafe { CStr::from_ptr(selected_text) }.to_string_lossy();
+        // SAFETY: Caller guarantees valid NUL-terminated UTF-8 strings when non-null.
+        let utt = unsafe { CStr::from_ptr(spoken_utterance) }.to_string_lossy();
+        match chime_rewrite::classify_selection_intent(&sel, &utt, explicit_rewrite) {
+            chime_rewrite::SelectionIntent::Rewrite { .. } => 1,
+            chime_rewrite::SelectionIntent::DirectReplace => 0,
+        }
+    }
+    #[cfg(not(feature = "rewrite-mlx"))]
+    {
+        let _ = (selected_text, spoken_utterance);
+        i32::from(explicit_rewrite)
+    }
+}
+
 /// Frees a C string returned by any `chime_*` FFI function.
 ///
 /// # Safety

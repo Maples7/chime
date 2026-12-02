@@ -33,6 +33,10 @@ pub struct UserSyncSnapshot {
     pub version: u32,
     /// Unix timestamp (seconds) when this snapshot was exported.
     pub exported_at_secs: u64,
+    /// Tombstone watermark (Unix epoch seconds): habits and bigrams last used strictly before
+    /// this timestamp were explicitly cleared on a device and must not resurrect during sync.
+    #[serde(default)]
+    pub cleared_before_epoch: u64,
     /// Personal learned words & phrases.
     #[serde(default)]
     pub habits: Vec<UserSyncHabit>,
@@ -143,6 +147,8 @@ pub struct UserStore {
     /// Online user contextual transitions: `prev_surface -> Vec<(next_surface, count,
     /// last_used_secs)>`.
     user_bigrams: HashMap<String, Vec<(String, u32, u64)>>,
+    /// Tombstone watermark (Unix epoch seconds) from the latest clear or peer sync.
+    cleared_before_epoch: u64,
     /// Optional durable `SQLite` WAL connection.
     conn: Option<Connection>,
 }
@@ -153,6 +159,7 @@ impl std::fmt::Debug for UserStore {
             .field("habits_len", &self.habits.len())
             .field("negative_overrides_len", &self.negative_overrides.len())
             .field("app_affinity_len", &self.app_affinity.len())
+            .field("cleared_before_epoch", &self.cleared_before_epoch)
             .field("persistent", &self.conn.is_some())
             .finish_non_exhaustive()
     }
@@ -175,6 +182,7 @@ impl UserStore {
             negative_overrides: HashMap::new(),
             app_affinity: HashMap::new(),
             user_bigrams: HashMap::new(),
+            cleared_before_epoch: 0,
             conn: None,
         }
     }
@@ -258,6 +266,10 @@ impl UserStore {
                  diff_old TEXT NOT NULL DEFAULT '',
                  diff_new TEXT NOT NULL DEFAULT '',
                  voice_log_id INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS sync_meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )?;
         // Non-destructive schema migration for existing `voice_debug_log` databases.
@@ -282,6 +294,17 @@ impl UserStore {
         self.negative_overrides.clear();
         self.app_affinity.clear();
         self.user_bigrams.clear();
+        self.cleared_before_epoch = 0;
+
+        {
+            let mut stmt =
+                conn.prepare("SELECT value FROM sync_meta WHERE key = 'cleared_before_epoch'")?;
+            let mut rows = stmt.query([])?;
+            if let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                self.cleared_before_epoch = raw.parse::<u64>().unwrap_or(0);
+            }
+        }
 
         {
             let mut stmt = conn.prepare(
@@ -997,6 +1020,13 @@ impl UserStore {
         self.habits.len()
     }
 
+    /// Returns the tombstone watermark (Unix epoch seconds) before which cleared habits and
+    /// bigrams are suppressed during cross-device `.chimesync` merges.
+    #[must_use]
+    pub const fn cleared_before_epoch(&self) -> u64 {
+        self.cleared_before_epoch
+    }
+
     /// Releases SQLite page cache and runs a passive WAL checkpoint to stay within iOS keyboard
     /// extension Jetsam memory limits.
     pub fn trim_memory(&self) {
@@ -1010,14 +1040,25 @@ impl UserStore {
     }
 
     /// Clears all learned personal word habits, negative feedback overrides, per-app affinities,
-    /// and user bigrams from both RAM and `SQLite` WAL storage.
+    /// and user bigrams from both RAM and `SQLite` WAL storage, stamping `cleared_before_epoch`
+    /// with the current Unix epoch so older peer snapshots never resurrect cleared items.
     pub fn clear_all(&mut self) {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.clear_all_at(now_secs);
+    }
+
+    /// Clears all learned personal word habits, negative feedback overrides, per-app affinities,
+    /// and user bigrams while stamping `cleared_before_epoch` to at least `clear_epoch_secs`.
+    pub fn clear_all_at(&mut self, clear_epoch_secs: u64) {
         self.habits.clear();
         self.custom_words.clear();
         self.reading_trie = Cedar::new();
         self.negative_overrides.clear();
         self.app_affinity.clear();
         self.user_bigrams.clear();
+        self.cleared_before_epoch = self.cleared_before_epoch.max(clear_epoch_secs);
         if let Some(conn) = &self.conn {
             let _ = conn.execute_batch(
                 "DELETE FROM user_habits;
@@ -1025,6 +1066,29 @@ impl UserStore {
                  DELETE FROM app_affinity;
                  DELETE FROM user_bigrams;",
             );
+            let _ = Self::persist_cleared_before(conn, self.cleared_before_epoch);
+        }
+    }
+
+    fn persist_cleared_before(conn: &Connection, epoch_secs: u64) -> rusqlite::Result<()> {
+        conn.prepare_cached(
+            "INSERT INTO sync_meta (key, value) VALUES ('cleared_before_epoch', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )?
+        .execute(params![epoch_secs.to_string()])?;
+        Ok(())
+    }
+
+    fn rebuild_custom_phrase_index(&mut self) {
+        self.custom_words.clear();
+        self.reading_trie = Cedar::new();
+        let entries: Vec<(String, String, f32)> = self
+            .habits
+            .iter()
+            .map(|(PairKey(r, s), h)| (r.clone(), s.clone(), h.weight))
+            .collect();
+        for (reading, surface, weight) in entries {
+            self.index_custom_phrase(&reading, &surface, weight);
         }
     }
 
@@ -1109,6 +1173,7 @@ impl UserStore {
         UserSyncSnapshot {
             version: 1,
             exported_at_secs,
+            cleared_before_epoch: self.cleared_before_epoch,
             habits,
             user_bigrams,
             app_affinity,
@@ -1118,7 +1183,8 @@ impl UserStore {
 
     /// Performs an idempotent, lossless incremental merge of a `.chimesync` [`UserSyncSnapshot`]
     /// into both RAM indexes and `SQLite` WAL storage using element-wise `max` semantics so
-    /// repeated `AirDrop` syncs between Mac and iPhone never double-count frequencies.
+    /// repeated `AirDrop` or iCloud syncs between Mac and iPhone never double-count frequencies
+    /// and never resurrect habits cleared before `cleared_before_epoch`.
     ///
     /// # Errors
     ///
@@ -1133,13 +1199,42 @@ impl UserStore {
         let mut app_affinity_merged = 0usize;
         let mut negative_feedback_merged = 0usize;
 
+        let local_cleared_before = self.cleared_before_epoch;
+        let effective_clear = local_cleared_before.max(snapshot.cleared_before_epoch);
+
         if let Some(conn) = &self.conn {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
         }
 
         let merge_result: rusqlite::Result<()> = (|| {
+            if effective_clear > local_cleared_before {
+                self.cleared_before_epoch = effective_clear;
+                let before_len = self.habits.len();
+                self.habits
+                    .retain(|_, habit| habit.last_used_epoch_secs >= effective_clear);
+                if self.habits.len() != before_len {
+                    self.rebuild_custom_phrase_index();
+                }
+                self.user_bigrams.retain(|_, list| {
+                    list.retain(|(_, _, ts)| *ts >= effective_clear);
+                    !list.is_empty()
+                });
+                if let Some(conn) = &self.conn {
+                    Self::persist_cleared_before(conn, effective_clear)?;
+                    let cutoff = i64::try_from(effective_clear).unwrap_or(i64::MAX);
+                    conn.prepare_cached("DELETE FROM user_habits WHERE last_used_secs < ?1")?
+                        .execute(params![cutoff])?;
+                    conn.prepare_cached("DELETE FROM user_bigrams WHERE last_used_secs < ?1")?
+                        .execute(params![cutoff])?;
+                }
+            }
+
             for h in snapshot.habits {
-                if h.reading.is_empty() || h.surface.is_empty() || !h.weight.is_finite() {
+                if h.reading.is_empty()
+                    || h.surface.is_empty()
+                    || !h.weight.is_finite()
+                    || h.last_used_secs < effective_clear
+                {
                     continue;
                 }
                 let weight = h.weight.clamp(0.0, 20.0);
@@ -1181,7 +1276,11 @@ impl UserStore {
             }
 
             for b in snapshot.user_bigrams {
-                if b.prev_surface.is_empty() || b.next_surface.is_empty() || b.count == 0 {
+                if b.prev_surface.is_empty()
+                    || b.next_surface.is_empty()
+                    || b.count == 0
+                    || b.last_used_secs < effective_clear
+                {
                     continue;
                 }
                 let list = self.user_bigrams.entry(b.prev_surface.clone()).or_default();
@@ -1425,5 +1524,141 @@ mod tests {
             .unwrap_or_else(|_| std::process::abort());
         assert_eq!(live_kbd.habit_count(), 2);
         assert_eq!(live_kbd.lookup_custom_phrases("shoujinti")[0].0, "瘦金体");
+    }
+
+    #[test]
+    fn test_should_suppress_cleared_habits_and_bigrams_across_sync() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        let mac_db = dir.path().join("mac_tombstone.db");
+        let ios_db = dir.path().join("ios_tombstone.db");
+
+        // 1. Both devices start with old habits/bigrams from t = 1_000.
+        let mut mac = UserStore::open_sqlite(&mac_db).unwrap_or_else(|_| std::process::abort());
+        mac.record_commit("jiuci", "旧词", "com.apple.Notes", 1_000);
+        mac.record_bigram("昨天", "旧词", 1_000);
+        let stale_mac_snapshot = mac.export_sync_snapshot();
+
+        let mut ios = UserStore::open_sqlite(&ios_db).unwrap_or_else(|_| std::process::abort());
+        ios.record_commit("jiuci", "旧词", "ios.keyboard", 1_000);
+        ios.record_bigram("昨天", "旧词", 1_000);
+        ios.record_commit("xinci", "新词", "ios.keyboard", 3_000);
+        ios.record_bigram("明天", "新词", 3_000);
+
+        // 2. Mac clears all habits at t = 2_000, then learns a post-clear habit at t = 2_500.
+        mac.clear_all_at(2_000);
+        assert_eq!(mac.cleared_before_epoch(), 2_000);
+        assert_eq!(mac.habit_count(), 0);
+        mac.record_commit("houxu", "后续词", "com.apple.Notes", 2_500);
+        let cleared_mac_snapshot = mac.export_sync_snapshot();
+        assert_eq!(cleared_mac_snapshot.cleared_before_epoch, 2_000);
+
+        // 3. Re-importing stale snapshot into Mac must NOT resurrect pre-clear items.
+        let stale_res = mac
+            .import_sync_snapshot(stale_mac_snapshot.clone())
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(stale_res.habits_merged, 0);
+        assert_eq!(stale_res.bigrams_merged, 0);
+        assert_eq!(mac.habit_count(), 1);
+        assert_eq!(mac.lookup_custom_phrases("jiuci"), []);
+        assert_eq!(mac.bigram_boost("昨天", "旧词"), 0.0);
+
+        // 4. iPhone imports Mac's post-clear snapshot: local items < 2_000 are pruned, items >=
+        //    2_000 survive, and Mac's new item at 2_500 merges cleanly.
+        let ios_res = ios
+            .import_sync_snapshot(cleared_mac_snapshot)
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(ios_res.habits_merged, 1);
+        assert_eq!(ios.cleared_before_epoch(), 2_000);
+        assert_eq!(ios.habit_count(), 2);
+        assert_eq!(ios.lookup_custom_phrases("jiuci"), []);
+        assert_eq!(ios.lookup_custom_phrases("xinci")[0].0, "新词");
+        assert_eq!(ios.lookup_custom_phrases("houxu")[0].0, "后续词");
+        assert_eq!(ios.bigram_boost("昨天", "旧词"), 0.0);
+        assert!(ios.bigram_boost("明天", "新词") > 0.0);
+
+        // 5. Reopening SQLite preserves `cleared_before_epoch` and pruned rows durably.
+        drop(ios);
+        let mut reopened_ios =
+            UserStore::open_sqlite(&ios_db).unwrap_or_else(|_| std::process::abort());
+        assert_eq!(reopened_ios.cleared_before_epoch(), 2_000);
+        assert_eq!(reopened_ios.habit_count(), 2);
+        let after_reopen = reopened_ios
+            .import_sync_snapshot(stale_mac_snapshot)
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(after_reopen.habits_merged, 0);
+        assert_eq!(after_reopen.bigrams_merged, 0);
+        assert_eq!(reopened_ios.lookup_custom_phrases("jiuci"), []);
+    }
+
+    #[test]
+    fn test_should_deserialize_v1_sync_payload_without_cleared_before_epoch() {
+        use serde::{
+            Deserialize as _,
+            de::{
+                DeserializeSeed, MapAccess,
+                value::{Error as DeError, MapAccessDeserializer},
+            },
+        };
+
+        struct LegacyV1Map {
+            step: u8,
+        }
+
+        impl<'de> MapAccess<'de> for LegacyV1Map {
+            type Error = DeError;
+
+            fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+            where
+                K: DeserializeSeed<'de>,
+            {
+                let key = match self.step {
+                    0 => "version",
+                    1 => "exported_at_secs",
+                    _ => return Ok(None),
+                };
+                self.step += 1;
+                seed.deserialize(serde::de::value::StrDeserializer::new(key))
+                    .map(Some)
+            }
+
+            fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+            where
+                V: DeserializeSeed<'de>,
+            {
+                match self.step {
+                    1 => seed.deserialize(serde::de::value::U32Deserializer::new(1)),
+                    2 => seed.deserialize(serde::de::value::U64Deserializer::new(1_700_000_000)),
+                    _ => Err(serde::de::Error::custom("unexpected step")),
+                }
+            }
+        }
+
+        let mut snapshot =
+            UserSyncSnapshot::deserialize(MapAccessDeserializer::new(LegacyV1Map { step: 0 }))
+                .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(snapshot.version, 1);
+        assert_eq!(snapshot.exported_at_secs, 1_700_000_000);
+        assert_eq!(snapshot.cleared_before_epoch, 0);
+        assert_eq!(snapshot.habits.len(), 0);
+
+        snapshot.habits.push(UserSyncHabit {
+            reading: "chime".to_string(),
+            surface: "清鸣".to_string(),
+            weight: 2.5,
+            last_used_secs: 1_699_999_900,
+            commit_count: 3,
+        });
+
+        let mut store = UserStore::new();
+        let report = store
+            .import_sync_snapshot(snapshot)
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(report.habits_merged, 1);
+        assert_eq!(store.lookup_custom_phrases("chime")[0].0, "清鸣");
+
+        // `clear_all()` stamps a non-zero current epoch watermark.
+        store.clear_all();
+        assert!(store.cleared_before_epoch() > 0);
+        assert_eq!(store.habit_count(), 0);
     }
 }

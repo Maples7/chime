@@ -50,6 +50,7 @@ chime-neural = { version = "0.27.0", path = "crates/neural" }
 chime-decoder = { version = "0.27.0", path = "crates/decoder" }
 chime-core = { version = "0.27.0", path = "crates/core" }
 chime-voice = { version = "0.27.0", path = "crates/voice" }
+chime-rewrite = { version = "0.27.0", path = "crates/rewrite" }
 
 [patch.crates-io]
 mlx-sys = { path = "ios/vendor/mlx-sys" }

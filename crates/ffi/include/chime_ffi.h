@@ -132,6 +132,14 @@ char *chime_voice_inprocess_flush(
 bool chime_voice_inprocess_set_cpu_mode(bool use_cpu);
 void chime_voice_inprocess_destroy(ChimeInProcessVoiceHandle *handle);
 
+uint32_t chime_engine_valid_next_pinyin_keys(ChimeEngineHandle *engine, uint64_t session_id);
+int32_t chime_rewrite_worker_main(void);
+int32_t chime_classify_selection_intent(
+    const char *selected_text,
+    const char *spoken_utterance,
+    bool explicit_rewrite
+);
+
 void chime_string_free(char *ptr);
 
 #ifdef __cplusplus

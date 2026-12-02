@@ -1204,7 +1204,9 @@ impl ChimeEngine {
                 || self.sessions[pos].selected_global_idx != 0
                 || self.sessions[pos].grid_expanded
             {
-                self.sessions[pos].pending_route_a_gen = None;
+                if self.sessions[pos].pending_route_a_gen == Some(ra.generation_id) {
+                    self.sessions[pos].pending_route_a_gen = None;
+                }
                 continue;
             }
             let app_bundle_id = self.sessions[pos].app_bundle_id.clone();
@@ -1263,6 +1265,19 @@ impl ChimeEngine {
         } else {
             None
         }
+    }
+
+    /// Returns a 26-bit lowercase ASCII bitmask (`bit 0 = 'a' .. bit 25 = 'z'`) of keys that can
+    /// validly continue the active session's trailing syllable (`DES-370 §1.1`).
+    #[must_use]
+    pub fn valid_next_pinyin_keys(&self, session_id: u64) -> u32 {
+        let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) else {
+            return 0;
+        };
+        if sess.raw_buffer.is_empty() {
+            return 0;
+        }
+        chime_decoder::valid_next_pinyin_keys(&sess.raw_buffer, self.config.scheme)
     }
 
     /// Processes a single key event synchronously on the hot path.
@@ -2606,6 +2621,8 @@ impl ChimeEngine {
         // Route-A neural decode is still coalescing, wake the coalesce sleep and wait briefly
         // (`<= 140 ms`). Explicit number-key/mouse selection (`allow_route_a_flush == false`) or
         // pausing `> 180 ms` to read the candidate bar NEVER alters the visible selection!
+        #[cfg(not(feature = "neural-mlx"))]
+        let _ = allow_route_a_flush;
         #[cfg(feature = "neural-mlx")]
         if allow_route_a_flush
             && global_idx == 0

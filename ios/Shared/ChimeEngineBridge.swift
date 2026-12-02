@@ -276,6 +276,11 @@ public final class ChimeEngineBridge {
         }
     }
 
+    public func validNextPinyinKeyMask() -> UInt32 {
+        guard let engine, sessionID != 0 else { return 0 }
+        return chime_engine_valid_next_pinyin_keys(engine, sessionID)
+    }
+
     public func selectCandidate(at index: Int) -> ChimeEngineResponse {
         guard let engine, sessionID != 0, index >= 0 else { return .empty }
         return decodeResponse(chime_select_candidate(engine, sessionID, index))

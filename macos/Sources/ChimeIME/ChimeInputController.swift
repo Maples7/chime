@@ -239,6 +239,7 @@ public final class ChimeInputController: IMKInputController {
         let flags = input.flags
         let shiftDown = flags.contains(.shift)
         let hasCmdOrCtrl = !flags.isDisjoint(with: [.command, .control, .option])
+        let charsIgnoringMods = event.charactersIgnoringModifiers
         let secure = IsSecureEventInputEnabled()
 
         // Hold-to-talk offline voice dictation observes modifier changes and owns keyboard events
@@ -251,6 +252,12 @@ public final class ChimeInputController: IMKInputController {
             }
             if ChimeVoiceController.shared.isActive {
                 return ChimeVoiceController.shared.interceptKeyDown(keyCode: keyCode, flags: flags)
+            }
+            if type == .keyDown && RewritePreviewPanel.shared.isVisible {
+                return RewritePreviewPanel.shared.handleKeyDown(
+                    keyCode: keyCode,
+                    chars: charsIgnoringMods
+                )
             }
             return false
         }

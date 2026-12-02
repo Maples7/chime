@@ -13,10 +13,13 @@ struct SettingsView: View {
     @State private var engineStatus: ChimeEngineStatus?
     @State private var showClearHabitsConfirm: Bool = false
     @State private var clearedNotice: Bool = false
+    @State private var calibrationResetNotice: Bool = false
     @State private var showSyncImporter: Bool = false
     @State private var syncStatusMessage: String?
     @State private var syncStatusIsError: Bool = false
     @State private var exportedSyncURL: URL?
+    @State private var cloudSync = CloudSyncManager.shared
+    @StateObject private var microModelStore = MicroModelStore()
 
     var body: some View {
         NavigationStack {
@@ -36,6 +39,18 @@ struct SettingsView: View {
                     Toggle("离线 Emoji 候选建议", isOn: $settings.emojiSuggestions)
                     Toggle("离线颜文字建议", isOn: $settings.kaomojiSuggestions)
                     Toggle("轻度触觉反馈（Haptics）", isOn: $settings.hapticsEnabled)
+
+                    Button {
+                        resetTouchCalibration()
+                    } label: {
+                        Label("重置 2D 触控偏移校准", systemImage: "hand.tap")
+                    }
+
+                    if calibrationResetNotice {
+                        Label("已重置 2D 触控偏移校准", systemImage: "checkmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.green)
+                    }
                 }
                 .onChange(of: settings) { _, _ in
                     settings.save()
@@ -56,6 +71,68 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    if !microModelStore.isSupportedOnCurrentOS {
+                        Label("需要 iOS 18 及以上系统以启用 CoreML ANE 状态化神经重排", systemImage: "cpu")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        switch microModelStore.state {
+                        case .notInstalled:
+                            Button {
+                                Task { await microModelStore.startDownload() }
+                            } label: {
+                                Label("下载超轻神经重排模型 (Chime-iOS-4L · ~9 MB)", systemImage: "arrow.down.circle")
+                            }
+                        case .checkingManifest:
+                            HStack {
+                                ProgressView()
+                                Text("正在检查模型清单…").font(.footnote).foregroundStyle(.secondary)
+                            }
+                        case .downloading(let progress, _, _):
+                            VStack(alignment: .leading, spacing: 6) {
+                                ProgressView(value: progress)
+                                HStack {
+                                    Text("下载中 \(Int(progress * 100))%")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("取消") { microModelStore.cancelDownload() }
+                                        .font(.footnote)
+                                }
+                            }
+                        case .verifyingSHA256:
+                            HStack {
+                                ProgressView()
+                                Text("正在校验 SHA-256…").font(.footnote).foregroundStyle(.secondary)
+                            }
+                        case .extracting:
+                            HStack {
+                                ProgressView()
+                                Text("正在解压安装…").font(.footnote).foregroundStyle(.secondary)
+                            }
+                        case .installed(let version, _):
+                            LabeledContent("模型状态", value: "已安装 v\(version)（\(microModelStore.formattedDiskUsage)）")
+                            Button(role: .destructive) {
+                                microModelStore.deleteInstalledModel()
+                            } label: {
+                                Label("移除超轻神经模型（释放空间）", systemImage: "trash")
+                            }
+                        case .failed(let message):
+                            Label(message, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                            Button("重试下载") {
+                                Task { await microModelStore.startDownload() }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("端侧神经整句重排（CoreML ANE）")
+                } footer: {
+                    Text("可选 4 层 4-bit 微型神经模型（~9 MB），仅在 Apple Neural Engine 运行 Top-6 整句重排（3–6 ms），低内存时自动无缝退回纯词库解码。")
+                }
+
+                Section {
                     if let status = engineStatus {
                         LabeledContent("索引拼音键", value: "\(status.pinyinKeys)")
                         LabeledContent("词条总量", value: "\(status.wordEntries)")
@@ -64,6 +141,47 @@ struct SettingsView: View {
                         Text("词库在首次加载时自动挂载（零网络，mmap 只读映射）。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                    }
+
+                    Toggle(
+                        "iCloud 私有词库自动同步（Mac ↔ iPhone）",
+                        isOn: Binding(
+                            get: { cloudSync.isEnabled },
+                            set: { cloudSync.isEnabled = $0 }
+                        )
+                    )
+
+                    Button {
+                        cloudSync.syncNow()
+                    } label: {
+                        HStack {
+                            Label("立即同步", systemImage: "icloud.and.arrow.up")
+                            Spacer()
+                            if cloudSync.isSyncing {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(!cloudSync.isEnabled || cloudSync.isSyncing)
+
+                    if !cloudSync.lastStatusMessage.isEmpty || cloudSync.lastSyncDate != nil {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if !cloudSync.lastStatusMessage.isEmpty {
+                                Label(
+                                    cloudSync.lastStatusMessage,
+                                    systemImage: cloudSync.lastStatusIsError
+                                        ? "exclamationmark.triangle.fill"
+                                        : "icloud.fill"
+                                )
+                                .font(.footnote)
+                                .foregroundStyle(cloudSync.lastStatusIsError ? .orange : .secondary)
+                            }
+                            if let lastSync = cloudSync.lastSyncDate {
+                                Text("上次同步：\(lastSync.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
                     }
 
                     Button {
@@ -111,8 +229,16 @@ struct SettingsView: View {
             .onAppear {
                 refreshEngineStatus()
                 prepareExportSnapshot()
+                microModelStore.refreshInstalledState()
+            }
+            .task {
+                await microModelStore.fetchManifest()
             }
             .onChange(of: syncGeneration) { _, _ in
+                refreshEngineStatus()
+                prepareExportSnapshot()
+            }
+            .onChange(of: cloudSync.syncCompletedGeneration) { _, _ in
                 refreshEngineStatus()
                 prepareExportSnapshot()
             }
@@ -139,6 +265,14 @@ struct SettingsView: View {
                 Button("取消", role: .cancel) {}
             }
         }
+    }
+
+    private func resetTouchCalibration() {
+        let defaults = ChimeAppGroup.sharedDefaults
+        defaults.removeObject(forKey: "touchCalibrationV1")
+        defaults.synchronize()
+        ChimeDarwinNotifier.post(ChimeAppGroup.settingsChangedNotificationName)
+        calibrationResetNotice = true
     }
 
     private func refreshEngineStatus() {
