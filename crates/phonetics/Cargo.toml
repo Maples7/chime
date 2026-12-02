@@ -10,6 +10,7 @@ description = "Mandarin syllable algebra, fuzzy pinyin, Shuangpin schemes, QWERT
 workspace = true
 
 [dependencies]
+pinyin = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
 

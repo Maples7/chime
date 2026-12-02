@@ -714,7 +714,17 @@ impl LatticeDecoder {
         } else {
             None
         };
-        let is_single_syllable_input = single_exact_syl.is_some();
+        let shuangpin_single_syls = if ctx.scheme != ShuangpinScheme::Full
+            && lower_all.len() == 2
+            && !raw_input.contains('\'')
+        {
+            let b = lower_all.as_bytes();
+            expand_shuangpin_pair(ctx.scheme, b[0], b[1])
+        } else {
+            SmallVec::new()
+        };
+        let is_single_syllable_input =
+            single_exact_syl.is_some() || !shuangpin_single_syls.is_empty();
 
         let best_single_exact_score = if is_single_syllable_input {
             terminal_beams
@@ -1176,11 +1186,105 @@ impl LatticeDecoder {
         }
 
         for sc in single_char_cands {
-            if full_candidates.len() >= 50 {
+            if !is_single_syllable_input && full_candidates.len() >= 180 {
                 break;
             }
             if !full_candidates.iter().any(|c| c.text == sc.text) {
                 full_candidates.push(sc);
+            }
+        }
+
+        // Complete single-character homophone tail: high-density Mandarin syllables (`yi`, `ji`,
+        // `shi`, `yan`, `yu`, `xian`, ...) contain 40-150 legitimate everyday & given-name
+        // characters (`妍`, `嫣`, `琰`, `闫`, `砚`, `檐`, `熠`, `懿`, ...). Append EVERY
+        // remaining exact single character from the mmap lexicon strictly below the top scored
+        // frontier so no character in `core.imedict` is ever cut off when paging or expanding the
+        // 5x5 grid!
+        let mut full_tail_syls: SmallVec<[(SyllableId, usize); 2]> = SmallVec::new();
+        if let Some(sid) = single_exact_syl {
+            full_tail_syls.push((sid, n));
+        } else if !shuangpin_single_syls.is_empty() {
+            for sid in &shuangpin_single_syls {
+                full_tail_syls.push((*sid, n));
+            }
+        } else if let Some(lead) = leading_edges.iter().find(|e| {
+            !e.is_english
+                && e.surface.chars().count() == 1
+                && e.kind == MatchKind::Exact
+                && e.end <= lower_all.len()
+                && (!full_is_canonical_pinyin
+                    || e.end == n
+                    || chime_phonetics::can_segment_exact(&lower_all[e.end..]))
+        }) {
+            if ctx.scheme == ShuangpinScheme::Full {
+                if let Some(sid) = ctx.fuzzy.lookup_exact(&lower_all[..lead.end]) {
+                    full_tail_syls.push((sid, lead.end));
+                }
+            } else if lead.end == 2 {
+                let b = lower_all.as_bytes();
+                for sid in expand_shuangpin_pair(ctx.scheme, b[0], b[1]) {
+                    full_tail_syls.push((sid, 2));
+                }
+            }
+        }
+        if !full_tail_syls.is_empty() {
+            let mut seen: std::collections::HashSet<String> =
+                full_candidates.iter().map(|c| c.text.clone()).collect();
+            let tail_cap = if is_single_syllable_input {
+                usize::MAX
+            } else {
+                180
+            };
+            for &(sid, consumed) in &full_tail_syls {
+                // Tier 2: EVERY single character present in `core.imedict` / mounted `.imepack`
+                // layers in strict descending corpus frequency order (zero truncation on single
+                // syllables!).
+                let lex_limit = if is_single_syllable_input {
+                    usize::MAX
+                } else {
+                    256
+                };
+                for entry in lexicon.lookup_exact_with_limit(&[sid], lex_limit) {
+                    if full_candidates.len() >= tail_cap {
+                        break;
+                    }
+                    if entry.surface.chars().count() != 1 {
+                        continue;
+                    }
+                    if seen.insert(entry.surface.clone()) {
+                        let cb = cross_boundary_map
+                            .get(&entry.surface)
+                            .copied()
+                            .unwrap_or(0.0);
+                        full_candidates.push(Candidate {
+                            text: entry.surface,
+                            score: entry.log_prob + cb - 10.0,
+                            kind: MatchKind::Exact,
+                            consumed_bytes: consumed,
+                        });
+                    }
+                }
+            }
+            // Tier 3 (single-syllable exhaustive fallback): append any remaining Unicode CJK
+            // Unified Ideographs (`U+4E00..=U+9FFF`, e.g. `玙`, `晟`, `晗`, `煊`, `犇`, `骉`)
+            // strictly AFTER all corpus-ranked lexicon characters so common characters always
+            // lead while every single Chinese character can be paged through in order.
+            if is_single_syllable_input {
+                let mut rank_step = 0.0_f32;
+                for &(sid, consumed) in &full_tail_syls {
+                    for &ch in chime_phonetics::unicode_chars_for_syllable(sid) {
+                        let text = ch.to_string();
+                        if seen.insert(text.clone()) {
+                            rank_step += 0.001;
+                            full_candidates.push(Candidate {
+                                text,
+                                score: -24.0 - rank_step,
+                                kind: MatchKind::Exact,
+                                consumed_bytes: consumed,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -2467,5 +2571,67 @@ mod tests {
         );
         assert_eq!(long_cands[1].text, "今天下午");
         assert_eq!(long_cands[2].text, "今天");
+    }
+
+    #[test]
+    fn test_single_syllable_exposes_all_homophones_beyond_top_36() {
+        let mut lex = Lexicon::new();
+        let yan_chars = [
+            "言", "演", "烟", "眼", "盐", "严", "沿", "研", "验", "岩", "艳", "颜", "延", "铅",
+            "厌", "炎", "彦", "燕", "焉", "宴", "淹", "阎", "腌", "晏", "殷", "阉", "掩", "咽",
+            "谚", "雁", "妍", "谳", "衍", "焰", "闫", "俨", "偃", "檐", "砚", "嫣", "兖", "湮",
+            "奄", "魇", "堰", "咽", "琰",
+        ];
+        for (i, &ch) in yan_chars.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            lex.insert_pinyin_word(ch, "yan", -3.0 - (i as f32) * 0.05, false);
+        }
+        // Also populate 2-syllable completions to ensure they never push out #31+ single chars.
+        for (i, &w) in [
+            "研究", "严重", "颜色", "眼睛", "延迟", "延续", "严格", "验证",
+        ]
+        .iter()
+        .enumerate()
+        {
+            #[allow(clippy::cast_precision_loss)]
+            lex.insert_pinyin_word(w, "yan jiu", -2.5 - (i as f32) * 0.1, false);
+        }
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext::default();
+        let cands = dec.decode("yan", &lex, &store, &ctx);
+        for target in ["言", "妍", "衍", "焰", "闫", "檐", "砚", "嫣", "堰", "琰"] {
+            assert!(
+                cands.iter().any(|c| c.text == target),
+                "expected single-syllable yan to include `{target}`, total={}",
+                cands.len()
+            );
+        }
+        // Exhaustive Unicode CJK fallback: characters not even in `lex` (`玙`, `晟`, `晗`, `犇`)
+        // remain reachable strictly AFTER corpus-ranked characters!
+        let yan_idx_yan = cands.iter().position(|c| c.text == "言").unwrap_or(999);
+        let yan_idx_nv = cands.iter().position(|c| c.text == "妍").unwrap_or(999);
+        assert!(yan_idx_yan < yan_idx_nv);
+        assert!(
+            dec.decode("yu", &lex, &store, &ctx)
+                .iter()
+                .any(|c| c.text == "玙")
+        );
+        assert!(
+            dec.decode("sheng", &lex, &store, &ctx)
+                .iter()
+                .any(|c| c.text == "晟")
+        );
+        assert!(
+            dec.decode("han", &lex, &store, &ctx)
+                .iter()
+                .any(|c| c.text == "晗")
+        );
+        assert!(
+            dec.decode("ben", &lex, &store, &ctx)
+                .iter()
+                .any(|c| c.text == "犇")
+        );
     }
 }

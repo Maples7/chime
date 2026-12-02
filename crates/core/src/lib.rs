@@ -1745,6 +1745,24 @@ impl ChimeEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn is_single_syllable_query(&self, lower_raw: &str) -> bool {
+        if lower_raw.contains('\'') {
+            return false;
+        }
+        if self.config.scheme == ShuangpinScheme::Full {
+            self.config.fuzzy.lookup_exact(lower_raw).is_some()
+        } else {
+            lower_raw.len() == 2
+                && !chime_phonetics::expand_shuangpin_pair(
+                    self.config.scheme,
+                    lower_raw.as_bytes()[0],
+                    lower_raw.as_bytes()[1],
+                )
+                .is_empty()
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn merge_route_a_candidates(
         &self,
         app_bundle_id: &str,
@@ -1824,9 +1842,11 @@ impl ChimeEngine {
         } else {
             -100.0
         };
+        let mut merged_seen: std::collections::HashSet<String> =
+            merged_full.iter().map(|c| c.text.clone()).collect();
         let mut tail_step = 0.0_f32;
         for s1 in stage1_full {
-            if !merged_full.iter().any(|c| c.text == s1.text) {
+            if merged_seen.insert(s1.text.clone()) {
                 tail_step += 0.01;
                 merged_full.push(Candidate {
                     text: s1.text,
@@ -1847,7 +1867,9 @@ impl ChimeEngine {
             promote_top_completion_into_bar(&mut merged_full);
         }
 
-        let keep_full = if middle_partial.is_empty() {
+        let is_single_syl_input = self.is_single_syllable_query(&lower_raw);
+
+        let keep_full = if middle_partial.is_empty() || is_single_syl_input {
             merged_full.len()
         } else {
             lead_full_count.max(1).min(merged_full.len())
@@ -1957,17 +1979,16 @@ impl ChimeEngine {
             }
         }
 
-        let is_single_syl_ctx = has_left_ctx
-            && middle_partial.is_empty()
-            && all_full
-                .iter()
-                .any(|c| c.kind == MatchKind::Exact && c.text.chars().count() == 1);
+        let is_single_syl_query = all_full
+            .iter()
+            .any(|c| c.kind == MatchKind::Exact && c.text.chars().count() == 1);
+        let is_single_syl_ctx = has_left_ctx && middle_partial.is_empty() && is_single_syl_query;
 
         let reassemble = |mut full: Vec<Candidate>,
                           middle: Vec<Candidate>,
                           raw: Vec<Candidate>|
          -> Vec<Candidate> {
-            let keep_full = if middle.is_empty() {
+            let keep_full = if middle.is_empty() || is_single_syl_query {
                 full.len()
             } else {
                 lead_full_count.max(1).min(full.len())
