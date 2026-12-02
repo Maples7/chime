@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.26.3 · 键盘拼音 + 双档离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.27.0 · 键盘拼音 + 双档离线语音）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -504,8 +504,25 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.26.3</span>
+                <span class="release-tag">v0.27.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-02</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.27.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>无 Shift 中英无缝混输、Tab 专属续写与所见即所得选词锁、常驻内存大降 8×</h3>
+            <ul class="release-list">
+              <li><strong>无 Shift 中英无缝混输（Zero-Shift Bilingual Mixing）</strong>：直接连打 <code>bangworeviewzhegepr</code> → <code>帮我 review 这个 PR</code>、<code>yongrustxiegecli</code> → <code>用 Rust 写个 CLI</code>、<code>qwenmoxingzhichiduoyuyantuili</code> → <code>Qwen 模型支持多语言推理</code>；内置精选工程与 AI 大小写词库，866 条中英混输压测 Top-1 达 <strong><code>95.61%</code></strong>（Hit@3 <code>99.19%</code>），盲测 <code>Holdout-1010</code> 创 <strong><code>92.28%</code></strong> 历史新高。</li>
+              <li><strong>候选栏严格纯净性（Tab 专属续写）与所见即所得选词锁</strong>：普通数字候选栏严格只展示用户已输入的拼音候选，所有长句/诗词续写仅通过 <code>Tab</code> 触发；显式选词（数字键、<code>;</code>、<code>'</code>、点击、<code>Tab</code>）及翻页/移动高亮时冻结异步重排，彻底杜绝上屏瞬间候选跳变。</li>
+              <li><strong>常驻内存下降 ~8×（<code>~210–245 MB</code>）与零空闲功耗</strong>：为常驻神经解码器启用 <code>64 MiB</code> MLX Metal 缓存上限与 10 秒空闲自动 <code>trim_memory()</code>，告别长时间使用后的 Metal 缓冲膨胀；空闲 CPU <strong><code>0.0%</code></strong>，190 键双节奏长句连打总 CPU 仅 <strong><code>6.4%</code></strong>（<code>p50 = 2.43 ms</code>）。</li>
+              <li><strong>离线语音口误自修正与中英标点强化</strong>：支持平行结构口误回溯（如 <code>在不同的输入法下面不是，不同的字体下面</code> → <code>在不同的字体下面</code>）、叠词完整保护、实体替换数字保留不变量、纯英文标点空格规范化及双写字母拼写修复（<code>improove</code> → <code>improve</code>），全部 15 条冻结语音黄金回归 100% 通过（Pass 2 <code>p50 = 5 ms</code>）。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.26.3</span>
                 <span class="release-date">2026-12-02</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.26.3" target="_blank" rel="noopener">GitHub ↗</a>
