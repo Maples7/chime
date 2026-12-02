@@ -993,6 +993,20 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
             );
         }
         ActorCmd::Ghost(job) => {
+            // Brief 60 ms pause debounce before firing lowest-priority post-commit ghost inference
+            // so continuous multi-sentence typing skips wasted MLX work whenever the user begins
+            // typing the next sentence immediately after pressing Space.
+            if !ctx.queue.is_empty() {
+                return false;
+            }
+            match ctx.cmd_rx.recv_timeout(Duration::from_millis(60)) {
+                Ok(next_cmd) => {
+                    ctx.queue.push_back(next_cmd);
+                    return false;
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => return true,
+                Err(flume::RecvTimeoutError::Timeout) => {}
+            }
             if let Some(ghost_text) = ctx.reranker.predict_post_commit_ghost(
                 &job.left_context,
                 job.enable_eagle,

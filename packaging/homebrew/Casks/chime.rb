@@ -1,8 +1,8 @@
 cask "chime" do
   arch arm: "arm64"
 
-  version "0.26.1"
-  sha256 "af2c4a12aa098196f5d613ac8fbb634b50ebaa74de3c60197e1587810b9b86cf"
+  version "0.26.2"
+  sha256 "ec52c574195e8a76c60bf056ee39f75acf87c0fdba330d76f45b458feab93d61"
 
   url "https://github.com/tyrchen/chime/releases/download/v#{version}/Chime-v#{version}-macos-#{arch}.pkg",
       verified: "github.com/tyrchen/chime/"

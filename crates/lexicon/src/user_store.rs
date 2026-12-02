@@ -724,7 +724,20 @@ impl UserStore {
         now_secs: u64,
         limit: usize,
     ) -> Vec<(String, String, f32)> {
-        if limit == 0 || self.habits.is_empty() {
+        self.matching_personal_entities("", now_secs, limit)
+    }
+
+    /// Substring-filtered variant of [`Self::active_personal_entities`]: when `raw_clean` is
+    /// non-empty, only evaluates habits whose compact Pinyin actually appears inside `raw_clean`,
+    /// avoiding per-keystroke allocations and BPE tokenization of unrelated personal entities.
+    #[must_use]
+    pub fn matching_personal_entities(
+        &self,
+        raw_clean: &str,
+        now_secs: u64,
+        limit: usize,
+    ) -> Vec<(String, String, f32)> {
+        if limit == 0 || self.habits.is_empty() || (!raw_clean.is_empty() && raw_clean.len() < 4) {
             return Vec::new();
         }
         let mut ranked: Vec<(f32, String, String, f32)> = Vec::new();
@@ -732,6 +745,7 @@ impl UserStore {
             let char_cnt = surface.chars().count();
             if !(2..=6).contains(&char_cnt)
                 || reading.len() < 4
+                || (!raw_clean.is_empty() && !raw_clean.contains(reading.as_str()))
                 || !reading.bytes().all(|b| b.is_ascii_lowercase())
             {
                 continue;

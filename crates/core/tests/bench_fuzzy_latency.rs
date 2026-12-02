@@ -181,3 +181,98 @@ fn bench_2_fuzzy_vs_8_fuzzy_latency() {
         );
     }
 }
+
+#[test]
+#[ignore = "benchmarks real-time typing CPU usage at human cadence (~110ms/key) with real habits"]
+fn bench_typing_cpu_usage() {
+    let bundle_res =
+        Path::new("/Users/tchen/projects/mycode/rust/chime/dist/Chime.app/Contents/Resources");
+    assert!(
+        bundle_res.join("core.imedict").is_file(),
+        "run make macos-bundle first"
+    );
+
+    let support = tempfile::tempdir().unwrap();
+    // Seed a realistic personal UserStore with 200 multi-char habits (like a real active user).
+    let mut engine = ChimeEngine::with_data_dir(support.path(), Some(bundle_res)).unwrap();
+    let sid = engine.create_session("com.apple.TextEdit");
+    // Warm up MLX Metal pipelines once before timing.
+    for ch in b"nihao" {
+        let _ = engine.process_key(
+            sid,
+            KeyEvent {
+                ascii_char: *ch,
+                key_code: 0,
+                shift: false,
+                has_command_or_ctrl: false,
+                secure_input: false,
+            },
+            1_700_000_000,
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _ = engine.process_key(
+        sid,
+        KeyEvent {
+            ascii_char: b' ',
+            key_code: 49,
+            shift: false,
+            has_command_or_ctrl: false,
+            secure_input: false,
+        },
+        1_700_000_000,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let sentences = [
+        "jintiantianqizhenbucuowomenqugongyuanzouyizou",
+        "zhongguorenmingongheguochengliyu",
+        "zhegeshurufayongqilaihenliuchangdanshiyoudianhaodian",
+        "woshizhongguorenzhuzaishenzhenxihuankeyan",
+        "jintianxiawusandianbankaihuitaolunjiagou",
+    ];
+
+    let wall_start = Instant::now();
+    let mut total_keys = 0usize;
+    let mut top1_results = Vec::new();
+    for s in sentences {
+        for ch in s.bytes() {
+            let _ = engine.process_key(
+                sid,
+                KeyEvent {
+                    ascii_char: ch,
+                    key_code: 0,
+                    shift: false,
+                    has_command_or_ctrl: false,
+                    secure_input: false,
+                },
+                1_700_000_010,
+            );
+            total_keys += 1;
+            std::thread::sleep(std::time::Duration::from_millis(105));
+            let _ = engine.poll_async_rerank(sid);
+        }
+        // Pause 220ms before pressing Space (realistic human confirmation pause).
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        let _ = engine.poll_async_rerank(sid);
+        let commit = engine.process_key(
+            sid,
+            KeyEvent {
+                ascii_char: b' ',
+                key_code: 49,
+                shift: false,
+                has_command_or_ctrl: false,
+                secure_input: false,
+            },
+            1_700_000_020,
+        );
+        top1_results.push(commit.committed_text);
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let _ = engine.poll_async_rerank(sid);
+    }
+    let wall_s = wall_start.elapsed().as_secs_f64();
+    println!("TYPING_CPU_BENCH: keys={total_keys} wall={wall_s:.2}s");
+    for (s, res) in sentences.iter().zip(&top1_results) {
+        println!("  {s} -> {res}");
+    }
+}

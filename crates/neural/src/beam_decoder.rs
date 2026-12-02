@@ -628,6 +628,9 @@ pub struct RouteABeamCache {
     full_is_canonical: bool,
     beam_width: usize,
     raw_input: String,
+    /// Sorted `(pinyin, surface)` signature of dynamic personal/session entities active when this
+    /// cache snapshot was recorded so `RouteABeamCache` stays active even with personal entities.
+    dyn_keys: Vec<(String, String)>,
     /// Outgoing `(dst_byte, BeamHyp)` transitions emitted from each source byte `src in
     /// 0..raw_input.len()`. Replaying `src in 0..reuse_until` for `dst >= reuse_until` preserves
     /// every multi-character token spanning across `reuse_until`.
@@ -640,6 +643,7 @@ impl RouteABeamCache {
     /// Clears all cached beam states and KV handles.
     pub fn clear(&mut self) {
         self.raw_input.clear();
+        self.dyn_keys.clear();
         self.saved_outgoing.clear();
         self.saved_root_kv = None;
     }
@@ -949,9 +953,7 @@ pub fn decode_constrained_beam_cancellable(
         cancel,
     };
 
-    let primary_reuse = match beam_cache
-        .filter(|_| scheme == ShuangpinScheme::Full && dynamic_entities.is_empty())
-    {
+    let primary_reuse = match beam_cache.filter(|_| scheme == ShuangpinScheme::Full) {
         Some(cache) => PrefixReuse::IncrementalCache(cache),
         None => PrefixReuse::Fresh,
     };
@@ -1482,6 +1484,12 @@ fn decode_constrained_beam_single(
         && cache.pangu_spacing == pangu_spacing
         && cache.full_is_canonical == full_is_canonical
         && cache.beam_width == beam_width
+        && cache.dyn_keys.len() == dynamic_entities.len()
+        && cache
+            .dyn_keys
+            .iter()
+            .zip(dynamic_entities.iter())
+            .all(|((py, s), e)| py == &e.pinyin && s == &e.surface)
         && cache.saved_root_kv.is_some()
         && (raw_input.starts_with(&cache.raw_input) || cache.raw_input.starts_with(raw_input))
     {
@@ -1769,6 +1777,12 @@ fn decode_constrained_beam_single(
                 cache.beam_width = beam_width;
                 cache.raw_input.clear();
                 cache.raw_input.push_str(raw_input);
+                cache.dyn_keys.clear();
+                cache.dyn_keys.extend(
+                    dynamic_entities
+                        .iter()
+                        .map(|e| (e.pinyin.clone(), e.surface.clone())),
+                );
                 cache.saved_outgoing = snap.clone();
                 cache.saved_root_kv = Some(root_kv.clone());
             }

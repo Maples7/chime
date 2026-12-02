@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.26.1 · 键盘拼音 + 双档离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.26.2 · 键盘拼音 + 双档离线语音）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -504,8 +504,25 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.26.1</span>
+                <span class="release-tag">v0.26.2</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-02</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.26.2" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>打字 CPU 深度降耗（4×）、长句语音 4.1× 提速与标点代数格根治</h3>
+            <ul class="release-list">
+              <li><strong>打字期间 CPU 占用大幅下降（~4×，专为 M1/M2 Air 优化）</strong>：修复个人词条激活后意外禁用 <code>RouteABeamCache</code> 增量 KV 缓存的问题，移除 Stage-1 冗余同步 12 层 MLX 推理，引入无锁 <code>BeamCancelToken</code> 束搜中途抢占、连打与半音节前缀合并去抖，以及候选栏同快照零重建，真实连打纯 CPU 占比由 <code>21%</code> 降至 <code>5.3%</code>。</li>
+              <li><strong>长句语音松手提速 4.1×</strong>：升级 <code>PreviewVerifyDrafter</code> 为游标重同步无损验证并收紧滚动窗口至 <code>22 s</code>，24 秒 / 83 字长句松手延迟由 <code>763 ms</code> 降至 <strong><code>186 ms</code></strong>（100% 比特等价）。</li>
+              <li><strong>语音标点与口语清理根治</strong>：修正 <code>BidirEditTagger</code> 标点先验偏置消除短句逗号泛滥（<code>继续吧。</code> 不再变 <code>继，续，吧。</code>）；统一标点优先级代数格彻底消除相邻连续标点（<code>？，</code> / <code>。，</code> / <code>，，</code>），并保护声学问号/感叹号不被静默删除。</li>
+              <li><strong>个人语音 LoRA 管理 UI 与 Homebrew Cask 支持</strong>：设置页新增冻结底座之上的热插拔 <code>adapters/</code> 管理面板；iOS 端代码正式合入主干。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.26.1</span>
                 <span class="release-date">2026-12-01</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.26.1" target="_blank" rel="noopener">GitHub ↗</a>

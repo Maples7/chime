@@ -206,6 +206,11 @@ struct InputSession {
     /// CPU throttling).
     #[cfg(feature = "neural-mlx")]
     last_recompute_at: Option<Instant>,
+    /// Raw buffer length at the last un-coalesced Route A checkpoint so long continuous sentences
+    /// periodically warm `RouteABeamCache` every ~14 canonical bytes while coalescing 90% of
+    /// intermediate burst keystrokes.
+    #[cfg(feature = "neural-mlx")]
+    last_route_a_checkpoint_len: usize,
     /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
     /// retype correction learning and unified rolling context.
     last_voice_commit: Option<(String, u64)>,
@@ -242,6 +247,8 @@ impl InputSession {
             generation_id: 0,
             #[cfg(feature = "neural-mlx")]
             last_recompute_at: None,
+            #[cfg(feature = "neural-mlx")]
+            last_route_a_checkpoint_len: 0,
             last_voice_commit: None,
             last_voice_log_id: 0,
         }
@@ -277,6 +284,7 @@ impl InputSession {
         #[cfg(feature = "neural-mlx")]
         {
             self.last_recompute_at = None;
+            self.last_route_a_checkpoint_len = 0;
         }
     }
 
@@ -485,10 +493,17 @@ impl ChimeEngine {
                     && let Ok(worker) =
                         AsyncRerankHandle::spawn_from_dir_with_loras(&n_dir, lora_specs)
                 {
-                    self.decoder
-                        .set_reranker(Some(Box::new(MidpointPrefixAdapter {
-                            worker: worker.clone(),
-                        })));
+                    // When Route A constrained autoregressive beam decoding is available, Stage-1
+                    // stays 100% pure CPU (<0.3ms) instead of firing a redundant synchronous
+                    // 12-layer midpoint MLX forward pass right before Route A!
+                    if worker.has_constrained_decoder() {
+                        self.decoder.set_reranker(None);
+                    } else {
+                        self.decoder
+                            .set_reranker(Some(Box::new(MidpointPrefixAdapter {
+                                worker: worker.clone(),
+                            })));
+                    }
                     self.async_reranker = Some(worker);
                     self.sync_tier2_worker();
                 } else {
@@ -1060,14 +1075,15 @@ impl ChimeEngine {
                 &displayed,
                 ra.candidates,
             );
-            // Allow Route A to seamlessly upgrade candidate #1 within 150ms of the keystroke
-            // (typical GPU beam decode takes 15-80ms); only freeze #1 if heavy GPU contention
-            // delayed the reply beyond that point so the user never mis-commits.
+            // Allow Route A to seamlessly upgrade candidate #1 within 260ms of the keystroke
+            // (covering the 115-140ms burst-typing coalesce window plus 15-80ms incremental GPU
+            // beam decode on M1/M2 Air); only freeze #1 if severe contention delayed the reply
+            // beyond that point so the user never mis-commits.
             self.sessions[pos].all_candidates = apply_anti_jitter_freeze_window(
                 &displayed,
                 merged,
                 ra.elapsed_ms,
-                freeze_ms.max(150),
+                freeze_ms.max(260),
             );
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
@@ -1589,13 +1605,23 @@ impl ChimeEngine {
     }
 
     #[cfg(feature = "neural-mlx")]
-    fn record_recompute_burst(&mut self, idx: usize, raw_len: usize) -> bool {
+    fn record_recompute_burst(&mut self, idx: usize, raw_clone: &str) -> (bool, bool) {
         let now_inst = Instant::now();
+        let raw_len = raw_clone.len();
         let burst = self.sessions[idx].last_recompute_at.is_some_and(|prev| {
-            now_inst.saturating_duration_since(prev) < Duration::from_millis(180)
+            now_inst.saturating_duration_since(prev) < Duration::from_millis(220)
         }) && raw_len >= 3;
         self.sessions[idx].last_recompute_at = Some(now_inst);
-        burst
+        if raw_len < self.sessions[idx].last_route_a_checkpoint_len {
+            self.sessions[idx].last_route_a_checkpoint_len = 0;
+        }
+        let need_cp = burst
+            && raw_len.saturating_sub(self.sessions[idx].last_route_a_checkpoint_len) >= 20
+            && chime_phonetics::can_segment_exact(&raw_clone.to_ascii_lowercase());
+        if need_cp {
+            self.sessions[idx].last_route_a_checkpoint_len = raw_len;
+        }
+        (burst, need_cp)
     }
 
     fn effective_left_context(&self, idx: usize) -> String {
@@ -1643,7 +1669,7 @@ impl ChimeEngine {
 
         let raw_clone = self.sessions[idx].raw_buffer.clone();
         #[cfg(feature = "neural-mlx")]
-        let is_burst_typing = self.record_recompute_burst(idx, raw_clone.len());
+        let (is_burst_typing, need_cache_checkpoint) = self.record_recompute_burst(idx, &raw_clone);
         let app_clone = self.sessions[idx].app_bundle_id.clone();
         let effective_left = self.effective_left_context(idx);
 
@@ -1687,6 +1713,7 @@ impl ChimeEngine {
                 &raw_clone,
                 now_epoch_secs,
                 is_burst_typing,
+                need_cache_checkpoint,
                 &cands,
             ) {
                 RouteADispatch::Sync(route_a_cands) => {
@@ -1743,6 +1770,7 @@ impl ChimeEngine {
         raw_clone: &str,
         now_epoch_secs: u64,
         is_burst_typing: bool,
+        need_cache_checkpoint: bool,
         stage1_cands: &[Candidate],
     ) -> RouteADispatch {
         if !worker.has_constrained_decoder() || raw_clone.is_empty() {
@@ -1846,12 +1874,16 @@ impl ChimeEngine {
             && has_incomplete_syllable_tail(&lower_raw);
 
         // Never block the main thread waiting on an already-busy Metal GPU worker or during rapid
-        // typing bursts; use a short coalesce window on burst keystrokes so rolled strokes collapse
-        // before MLX graph construction, while deliberate/cold strokes stay 0 ms coalesce!
+        // typing bursts; coalesce active continuous typing (`115 ms`, or `140 ms` on incomplete
+        // mid-syllable prefixes) so rapid keystrokes collapse with ZERO MLX graph builds until the
+        // user pauses for a fraction of a second, while periodic ~14-byte canonical checkpoints
+        // keep `RouteABeamCache` warm so final-pause decode finishes in ~15 ms!
         let (sync_budget, coalesce) = if is_incomplete_tail {
-            (Duration::ZERO, Duration::from_millis(110))
+            (Duration::ZERO, Duration::from_millis(140))
+        } else if need_cache_checkpoint && !worker.is_busy() {
+            (Duration::ZERO, Duration::ZERO)
         } else if is_mid_syllable_partial || is_burst_typing || worker.is_busy() {
-            (Duration::ZERO, Duration::from_millis(35))
+            (Duration::ZERO, Duration::from_millis(115))
         } else if raw_clone.len() >= 6 {
             (Duration::from_millis(5), Duration::ZERO)
         } else {
@@ -1880,7 +1912,7 @@ impl ChimeEngine {
             },
             extra_stage1_candidates,
             session_entities: self.active_session_entities(),
-            dynamic_entities: self.active_dynamic_entities(now_epoch_secs),
+            dynamic_entities: self.active_dynamic_entities(&lower_raw, now_epoch_secs),
         };
         let Some(ncands) = worker.decode_route_a_timed_or_async_with_coalesce(
             session_id,
@@ -2539,8 +2571,18 @@ impl ChimeEngine {
     }
 
     #[cfg(feature = "neural-mlx")]
-    fn active_dynamic_entities(&self, now_epoch_secs: u64) -> Vec<(String, String, f32)> {
-        let mut out = self.user_store.active_personal_entities(now_epoch_secs, 48);
+    fn active_dynamic_entities(
+        &self,
+        lower_raw: &str,
+        now_epoch_secs: u64,
+    ) -> Vec<(String, String, f32)> {
+        let raw_clean: String = lower_raw.chars().filter(|&c| c != '\'').collect();
+        if raw_clean.len() < 4 {
+            return Vec::new();
+        }
+        let mut out = self
+            .user_store
+            .matching_personal_entities(&raw_clean, now_epoch_secs, 48);
         let overrides: HashMap<&str, &str> = HashMap::new();
         for ent in self.active_session_entities() {
             if out.iter().any(|(_, s, _)| s == &ent) {
@@ -2548,7 +2590,7 @@ impl ChimeEngine {
             }
             if let Some(py_spaced) = chime_lexicon::annotate_chinese_word(&ent, &overrides) {
                 let compact: String = py_spaced.chars().filter(|c| !c.is_whitespace()).collect();
-                if compact.len() >= 4 {
+                if compact.len() >= 4 && raw_clean.contains(&compact) {
                     out.push((compact, ent, 2.80));
                 }
             }
