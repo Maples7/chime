@@ -22,14 +22,12 @@ pub use crate::{
         apply_session_entity_bonus, decode_constrained_beam,
     },
     mlx_backend::{
-        EagleGhostHead, LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache,
-        MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
+        AttentionMask, EagleGhostHead, LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter,
+        MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
-    transformer::{
-        ModelConfig, PrefixKvCache, QuantizationConfig, TinyModelBuilder, TransformerWeights,
-    },
+    transformer::{ModelConfig, QuantizationConfig, TinyModelBuilder},
     worker::{
         AsyncRerankHandle, GhostJob, GhostResult, RerankJob, RerankResult, RouteADecodeRequest,
         RouteAResult,
@@ -66,6 +64,12 @@ pub enum NeuralError {
     Safetensors(String),
 }
 
+impl From<chime_mlx::MlxError> for NeuralError {
+    fn from(err: chime_mlx::MlxError) -> Self {
+        Self::Safetensors(err.to_string())
+    }
+}
+
 /// Compact vocabulary mapping UTF-8 word/character/subword pieces to token indices
 /// (`0..vocab_size`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,22 +99,27 @@ impl CompactVocab {
     /// Greedy longest-match subword/character tokenizer over `text` (up to 6-char pieces).
     #[must_use]
     pub fn encode(&self, text: &str, prepend_bos: bool) -> Vec<u32> {
-        let mut ids = Vec::with_capacity(text.chars().count() + usize::from(prepend_bos));
+        let mut char_bounds: smallvec::SmallVec<[(usize, char); 64]> =
+            text.char_indices().collect();
+        let n_chars = char_bounds.len();
+        let mut ids = Vec::with_capacity(n_chars + usize::from(prepend_bos));
         if prepend_bos {
             ids.push(self.bos_token);
         }
-        let chars: Vec<char> = text.chars().collect();
+        // Append sentinel end-of-string byte offset for branch-free slicing `&text[b0..b1]`.
+        char_bounds.push((text.len(), '\0'));
         let mut i = 0usize;
-        while i < chars.len() {
-            if chars[i].is_whitespace() {
+        while i < n_chars {
+            if char_bounds[i].1.is_whitespace() {
                 i += 1;
                 continue;
             }
-            let max_span = (chars.len() - i).min(6);
+            let b_start = char_bounds[i].0;
+            let max_span = (n_chars - i).min(6);
             let mut matched = None;
             for span in (1..=max_span).rev() {
-                let piece: String = chars[i..i + span].iter().collect();
-                if let Some(&id) = self.pieces.get(&piece) {
+                let b_end = char_bounds[i + span].0;
+                if let Some(&id) = self.pieces.get(&text[b_start..b_end]) {
                     matched = Some((id, span));
                     break;
                 }
@@ -173,31 +182,7 @@ impl SafetensorsReranker {
         model_dir: &Path,
         loras: &[LoraMountSpec],
     ) -> Result<Self, NeuralError> {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
-        let bundle_resources_metallib = exe_dir
-            .as_ref()
-            .and_then(|d| d.parent())
-            .map(|c| c.join("Resources").join("mlx.metallib"));
-        let exe_sibling_metallib = exe_dir.map(|d| d.join("mlx.metallib"));
-
-        for candidate in [
-            bundle_resources_metallib,
-            exe_sibling_metallib,
-            Some(model_dir.join("mlx.metallib")),
-            model_dir.parent().map(|p| p.join("mlx.metallib")),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if candidate.is_file()
-                && let Some(path_str) = candidate.to_str()
-            {
-                let _ = mlx_rs::metal::set_metallib_path(path_str);
-                break;
-            }
-        }
+        chime_mlx::configure_metallib(model_dir);
 
         let cfg_bytes = std::fs::read(model_dir.join("config.json"))?;
         let config: ModelConfig = serde_json::from_slice(&cfg_bytes)?;
@@ -745,6 +730,8 @@ impl SafetensorsReranker {
         let ch_cfg = pinyin_trie::ChannelConfig::default();
         let mut primary_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
         let mut neighbor_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
+        let mut mixed_jp_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
+        let is_canonical_raw = chime_phonetics::can_segment_exact(&raw_input.to_ascii_lowercase());
         let has_vowel_pinyin = raw_input.bytes().any(|b| {
             matches!(
                 b.to_ascii_lowercase(),
@@ -764,6 +751,23 @@ impl SafetensorsReranker {
                 });
                 if let Some(res) = idx.exact_channel_cost_with_lattice(raw_input, txt, prim) {
                     return Some(res);
+                }
+                if scheme == ShuangpinScheme::Full && !is_canonical_raw {
+                    let jp = mixed_jp_lattice.get_or_insert_with(|| {
+                        idx.build_token_lattice_with_config(
+                            raw_input,
+                            scheme,
+                            fuzzy,
+                            false,
+                            pinyin_trie::ChannelConfig {
+                                allow_mixed_jianpin: true,
+                                ..ch_cfg
+                            },
+                        )
+                    });
+                    if let Some(res) = idx.exact_channel_cost_with_lattice(raw_input, txt, jp) {
+                        return Some(res);
+                    }
                 }
                 if scheme == ShuangpinScheme::Full {
                     let neigh = neighbor_lattice.get_or_insert_with(|| {

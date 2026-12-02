@@ -23,11 +23,15 @@ import argparse
 import gc
 import json
 import math
+import os
 import pathlib
 import random
 import sys
 import time
 from typing import Dict, List, Tuple
+
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 import torch.nn as nn
@@ -398,19 +402,94 @@ def encode_real_beam_item(
     return ids, markers, t1_rel, tf_rel, gold_slot, k
 
 
+def run_local_smoke_test() -> None:
+    """Gate-3 local CPU smoke test exercising BidirListwiseJudge BF16+4-bit QAT, loss, backward & export."""
+    import tempfile
+
+    torch.manual_seed(0)
+    cfg = {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+    }
+    raw_st: Dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": torch.randn(128, 64) * 0.02,
+        "model.norm.weight": torch.ones(64),
+    }
+    for li in range(2):
+        p = f"model.layers.{li}"
+        raw_st[f"{p}.input_layernorm.weight"] = torch.ones(64)
+        raw_st[f"{p}.self_attn.q_proj.weight"] = torch.randn(64, 64) * 0.02
+        raw_st[f"{p}.self_attn.k_proj.weight"] = torch.randn(32, 64) * 0.02
+        raw_st[f"{p}.self_attn.v_proj.weight"] = torch.randn(32, 64) * 0.02
+        raw_st[f"{p}.self_attn.o_proj.weight"] = torch.randn(64, 64) * 0.02
+        raw_st[f"{p}.self_attn.q_norm.weight"] = torch.ones(16)
+        raw_st[f"{p}.self_attn.k_norm.weight"] = torch.ones(16)
+        raw_st[f"{p}.post_attention_layernorm.weight"] = torch.ones(64)
+        raw_st[f"{p}.mlp.gate_proj.weight"] = torch.randn(128, 64) * 0.02
+        raw_st[f"{p}.mlp.up_proj.weight"] = torch.randn(128, 64) * 0.02
+        raw_st[f"{p}.mlp.down_proj.weight"] = torch.randn(64, 128) * 0.02
+
+    judge = BidirListwiseJudge(raw_st, [0, 1], cfg)
+    cos, sin = build_rope_cache(64, 16, 1_000_000.0, torch.device("cpu"))
+    inp = torch.randint(0, 128, (2, 24))
+    mpos = torch.tensor([[2, 6, 10, 14, 18], [2, 6, 10, 0, 0]])
+    pmask = torch.ones((2, 24), dtype=torch.bool)
+    cmask = torch.tensor([[True, True, True, True, True], [True, True, True, False, False]])
+    t1_r = torch.tensor([[0.0, -0.5, -1.2, -2.0, -3.0], [0.0, -0.3, -1.5, -1e4, -1e4]])
+    golds = torch.tensor([1, 0])
+
+    for qat in (False, True):
+        judge.zero_grad(set_to_none=True)
+        apply_qat_forward_patch(judge, qat)
+        raw_d = judge(inp, mpos, pmask, cos, sin).float()
+        vf = cmask.float()
+        mean_d = (raw_d * vf).sum(dim=-1, keepdim=True) / vf.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        deltas = (raw_d - mean_d).masked_fill(~cmask, 0.0)
+        loss = F.cross_entropy((t1_r + deltas).masked_fill(~cmask, -1e4), golds)
+        assert torch.isfinite(loss).item()
+        loss.backward()
+        assert judge.score_head[2].weight.grad is not None
+        assert judge.layers[0].q_w.grad is not None
+
+    with tempfile.TemporaryDirectory() as td:
+        st_p = pathlib.Path(td) / "judge_fp16.safetensors"
+        judge.export_safetensors(st_p)
+        reloaded = load_file(str(st_p))
+        assert "model.layers.1.mlp.down_proj.weight" in reloaded
+        assert "score_head.2.weight" in reloaded
+    print(f"[BIDIR_JUDGE_V3_SMOKE_OK] tensors={len(reloaded)} loss={loss.item():.4f}", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--tier1-dir", type=pathlib.Path, required=True)
-    ap.add_argument("--real-beams-jsonl", type=pathlib.Path, required=True)
-    ap.add_argument("--work-dir", type=pathlib.Path, required=True)
-    ap.add_argument("--out-dir", type=pathlib.Path, required=True)
+    ap.add_argument("--tier1-dir", type=pathlib.Path, default=None)
+    ap.add_argument("--real-beams-jsonl", type=pathlib.Path, default=None)
+    ap.add_argument("--work-dir", type=pathlib.Path, default=None)
+    ap.add_argument("--out-dir", type=pathlib.Path, default=None)
     ap.add_argument("--teacher", type=str, default="Qwen/Qwen3-14B-Base")
+    ap.add_argument("--hf-repo", type=str, default="mlpupil/chime-models")
+    ap.add_argument("--hf-prefix", type=str, default="tier2/bidir_judge_v3_8l_fp16")
     ap.add_argument("--num-layers", type=int, default=8)
     ap.add_argument("--steps", type=int, default=3200)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=6e-5)
     ap.add_argument("--eval-every", type=int, default=400)
+    ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
+
+    if args.smoke_test:
+        run_local_smoke_test()
+        return
+
+    assert args.tier1_dir and args.real_beams_jsonl and args.work_dir and args.out_dir, (
+        "Must pass --tier1-dir, --real-beams-jsonl, --work-dir, --out-dir"
+    )
 
     t0 = time.perf_counter()
     device = torch.device("cuda")
@@ -620,6 +699,24 @@ def main() -> None:
                 (args.out_dir / "config.json").write_text(json.dumps(out_cfg, indent=2), "utf-8")
                 (args.out_dir / "vocab.json").write_text((args.tier1_dir / "vocab.json").read_text("utf-8"), "utf-8")
                 print(f"  >> Saved BEST Bidir-Judge v3 (Q4 gated={g_q4:.2f}%, net={net_q4:+.2f}%)", flush=True)
+
+    if args.hf_repo and (args.out_dir / "judge_fp16.safetensors").is_file():
+        try:
+            from huggingface_hub import HfApi
+
+            api = HfApi()
+            for fn in ("judge_fp16.safetensors", "config.json", "vocab.json"):
+                fp = args.out_dir / fn
+                if fp.is_file():
+                    api.upload_file(
+                        path_or_fileobj=str(fp),
+                        path_in_repo=f"{args.hf_prefix}/{fn}",
+                        repo_id=args.hf_repo,
+                        repo_type="model",
+                    )
+                    print(f"[HF Push] {fn} -> {args.hf_repo}:{args.hf_prefix}/{fn}", flush=True)
+        except Exception as exc:
+            print(f"[HF Push WARN] {exc}", flush=True)
 
     print(f"=== [Bidir-Judge v3] DONE in {(time.perf_counter()-t0)/60:.1f}m | best={best_meta} ===", flush=True)
 

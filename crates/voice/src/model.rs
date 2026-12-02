@@ -3,8 +3,17 @@
 //! Supports arbitrary per-component MLX affine quantization (`4`/`8`/`16`-bit, `group_size=64`)
 //! matching the packs produced by `tools/quantize_qwen3_asr.py`.
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
+use chime_mlx::{
+    ChunkedKvCache as KvCache, EagleBackboneShape, EagleDraftHead, EagleKvState, Embedding, Linear,
+    LoraOverlay, QuantConfig, configure_metallib, eval_batch, take_tensor,
+};
 use mlx_rs::{
     Array, Dtype,
     fast::{
@@ -12,9 +21,9 @@ use mlx_rs::{
     },
     nn::{gelu, silu},
     ops::{
-        DequantizeOptions, QuantizedMatmulOptions, concatenate, conv2d, dequantize,
-        indexing::{TryIndexMutOp, TryIndexOp, argmax_axis},
-        pad, quantized_matmul, stack, zeros,
+        concatenate, conv2d,
+        indexing::{TryIndexOp, argmax_axis},
+        pad, stack,
     },
     transforms::{async_eval, eval},
 };
@@ -25,6 +34,32 @@ use crate::{
     mel::{WhisperMelExtractor, has_speech_energy},
     tokenizer::{ASR_TEXT_TAG, Qwen3Tokenizer, parse_asr_output},
 };
+
+/// Lock-free generation-token cancellation handle allowing `HostMsg::Flush` / `Cancel` from the
+/// stdin reader thread to immediately abort an in-flight non-final streaming preview decode
+/// without blocking key-up finalization.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewCancel<'a> {
+    generation: &'a AtomicU64,
+    expected: u64,
+}
+
+impl<'a> PreviewCancel<'a> {
+    /// Captures the current control generation; any subsequent increment marks this preview stale.
+    #[must_use]
+    pub const fn new(generation: &'a AtomicU64, expected: u64) -> Self {
+        Self {
+            generation,
+            expected,
+        }
+    }
+
+    /// Returns `true` once a newer control frame (`Flush`, `Cancel`, `Shutdown`, or `Eof`) arrived.
+    #[must_use]
+    pub fn is_cancelled(self) -> bool {
+        self.generation.load(Ordering::Acquire) != self.expected
+    }
+}
 
 /// Quantization specification stored in `voice_config.json`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -121,33 +156,13 @@ struct LoraAdapterConfig {
     rank: Option<usize>,
 }
 
-/// Pre-transposed FP16 low-rank adapter overlay (`delta = (x @ a_t) @ b_t_scaled`) stacked
-/// dynamically on top of an immutable FP16 or 4-bit/8-bit quantized linear layer with zero
-/// duplication of the base model weights.
+/// Linear projection backed by shared [`chime_mlx::Linear`] plus optional bias and static FP16
+/// `LoRA` overlays.
 #[derive(Debug)]
-struct LoraOverlay {
-    /// Transposed down-projection `[in_dim, rank]` in FP16.
-    a_t: Array,
-    /// Transposed & pre-scaled up-projection `[rank, out_dim]` in FP16 (`scale * B^T`).
-    b_t_scaled: Array,
-}
-
-#[derive(Debug)]
-enum LinearWeight {
-    Dense {
-        weight_t: Array,
-        bias: Option<Array>,
-        loras: Vec<LoraOverlay>,
-    },
-    Quantized {
-        weight: Array,
-        scales: Array,
-        biases: Array,
-        bias: Option<Array>,
-        group_size: i32,
-        bits: i32,
-        loras: Vec<LoraOverlay>,
-    },
+struct LinearWeight {
+    inner: Linear,
+    bias: Option<Array>,
+    loras: Vec<LoraOverlay>,
 }
 
 impl LinearWeight {
@@ -158,79 +173,20 @@ impl LinearWeight {
         group_size: i32,
         quant_bits: i32,
     ) -> Result<Self, VoiceError> {
-        let w_key = format!("{prefix}.weight");
-        let weight = take_tensor(raw, &w_key)?;
+        let qcfg = Some(QuantConfig {
+            group_size,
+            bits: quant_bits,
+        });
+        let inner = Linear::load(raw, prefix, qcfg)?;
         let bias = raw.remove(&format!("{prefix}.bias"));
         let loras = lora_map.remove(prefix).unwrap_or_default();
-        let scales_key = format!("{prefix}.scales");
-        if let Some(scales) = raw.remove(&scales_key) {
-            let biases = take_tensor(raw, &format!("{prefix}.biases"))?;
-            Ok(Self::Quantized {
-                weight,
-                scales,
-                biases,
-                bias,
-                group_size,
-                bits: quant_bits,
-                loras,
-            })
-        } else {
-            let weight_t = weight
-                .transpose_axes(&[1, 0])
-                .map_err(|e| VoiceError::Mlx(format!("transpose {w_key} failed: {e}")))?;
-            Ok(Self::Dense {
-                weight_t,
-                bias,
-                loras,
-            })
-        }
+        Ok(Self { inner, bias, loras })
     }
 
     fn forward(&self, x: &Array) -> Result<Array, VoiceError> {
-        let mut out = match self {
-            Self::Dense { weight_t, .. } => x
-                .matmul(weight_t)
-                .map_err(|e| VoiceError::Mlx(format!("dense matmul failed: {e}")))?,
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-                ..
-            } => {
-                let opts = QuantizedMatmulOptions {
-                    transpose: true,
-                    group_size: Some(*group_size),
-                    bits: Some(*bits),
-                    ..Default::default()
-                };
-                quantized_matmul(x, weight, scales, Some(biases), opts)
-                    .map_err(|e| VoiceError::Mlx(format!("quantized_matmul failed: {e}")))?
-            }
-        };
-        let (bias, loras) = match self {
-            Self::Dense { bias, loras, .. } | Self::Quantized { bias, loras, .. } => {
-                (bias.as_ref(), loras.as_slice())
-            }
-        };
-        for lora in loras {
-            let low = x
-                .matmul(&lora.a_t)
-                .map_err(|e| VoiceError::Mlx(format!("lora A matmul failed: {e}")))?;
-            let delta = low
-                .matmul(&lora.b_t_scaled)
-                .map_err(|e| VoiceError::Mlx(format!("lora B matmul failed: {e}")))?;
-            out = out
-                .add(&delta)
-                .map_err(|e| VoiceError::Mlx(format!("lora residual add failed: {e}")))?;
-        }
-        if let Some(b) = bias {
-            out.add(b)
-                .map_err(|e| VoiceError::Mlx(format!("linear bias add failed: {e}")))
-        } else {
-            Ok(out)
-        }
+        Ok(self
+            .inner
+            .forward_with_bias_and_loras(x, self.bias.as_ref(), &self.loras)?)
     }
 }
 
@@ -352,8 +308,6 @@ fn load_lora_overlays(dir: &Path) -> Result<(LoraOverlayMap, Vec<String>), Voice
                 let b_t_scaled = b_scaled
                     .transpose_axes(&[1, 0])
                     .map_err(|e| VoiceError::Mlx(format!("lora B transpose failed: {e}")))?;
-                eval([&a_t, &b_t_scaled])
-                    .map_err(|e| VoiceError::Mlx(format!("lora eval failed: {e}")))?;
                 overlays
                     .entry(prefix)
                     .or_default()
@@ -370,6 +324,15 @@ fn load_lora_overlays(dir: &Path) -> Result<(LoraOverlayMap, Vec<String>), Voice
             loaded_names.push(name);
         }
     }
+    // Single batched Metal eval across all loaded LoRA overlays (eliminates ~200 serial barriers!).
+    let mut lora_arrays: Vec<&Array> = Vec::new();
+    for list in overlays.values() {
+        for ov in list {
+            lora_arrays.push(&ov.a_t);
+            lora_arrays.push(&ov.b_t_scaled);
+        }
+    }
+    eval_batch(&lora_arrays)?;
     Ok((overlays, loaded_names))
 }
 
@@ -418,102 +381,6 @@ fn resolve_model_version(dir: &Path, lora_names: &[String]) -> String {
 }
 
 #[derive(Debug)]
-enum TiedEmbedding {
-    Dense {
-        weight: Array,
-        weight_t: Array,
-    },
-    Quantized {
-        weight: Array,
-        scales: Array,
-        biases: Array,
-        group_size: i32,
-        bits: i32,
-    },
-}
-
-impl TiedEmbedding {
-    fn load(
-        raw: &mut HashMap<String, Array>,
-        group_size: i32,
-        bits: i32,
-    ) -> Result<Self, VoiceError> {
-        let weight = take_tensor(raw, "model.embed_tokens.weight")?;
-        if let Some(scales) = raw.remove("model.embed_tokens.scales") {
-            let biases = take_tensor(raw, "model.embed_tokens.biases")?;
-            Ok(Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-            })
-        } else {
-            let weight_t = weight
-                .transpose_axes(&[1, 0])
-                .map_err(|e| VoiceError::Mlx(format!("embed transpose failed: {e}")))?;
-            Ok(Self::Dense { weight, weight_t })
-        }
-    }
-
-    fn lookup(&self, ids: &Array) -> Result<Array, VoiceError> {
-        match self {
-            Self::Dense { weight, .. } => weight
-                .take_axis(ids, 0)
-                .map_err(|e| VoiceError::Mlx(format!("embed take_axis failed: {e}"))),
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-            } => {
-                let rows = weight
-                    .take_axis(ids, 0)
-                    .map_err(|e| VoiceError::Mlx(format!("embed rows take_axis failed: {e}")))?;
-                let sc = scales
-                    .take_axis(ids, 0)
-                    .map_err(|e| VoiceError::Mlx(format!("embed scales take_axis failed: {e}")))?;
-                let bi = biases
-                    .take_axis(ids, 0)
-                    .map_err(|e| VoiceError::Mlx(format!("embed biases take_axis failed: {e}")))?;
-                let opts = DequantizeOptions {
-                    group_size: Some(*group_size),
-                    bits: Some(*bits),
-                    ..Default::default()
-                };
-                dequantize(&rows, &sc, Some(&bi), opts)
-                    .map_err(|e| VoiceError::Mlx(format!("embed dequantize failed: {e}")))
-            }
-        }
-    }
-
-    fn project_logits(&self, hidden: &Array) -> Result<Array, VoiceError> {
-        match self {
-            Self::Dense { weight_t, .. } => hidden
-                .matmul(weight_t)
-                .map_err(|e| VoiceError::Mlx(format!("lm_head matmul failed: {e}"))),
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-            } => {
-                let opts = QuantizedMatmulOptions {
-                    transpose: true,
-                    group_size: Some(*group_size),
-                    bits: Some(*bits),
-                    ..Default::default()
-                };
-                quantized_matmul(hidden, weight, scales, Some(biases), opts)
-                    .map_err(|e| VoiceError::Mlx(format!("lm_head quantized_matmul failed: {e}")))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
 struct AudioLayer {
     attn_ln_w: Array,
     attn_ln_b: Array,
@@ -530,15 +397,19 @@ struct AudioLayer {
 #[derive(Debug)]
 struct DecoderLayer {
     input_ln: Array,
-    q_proj: LinearWeight,
-    k_proj: LinearWeight,
-    v_proj: LinearWeight,
+    /// Fused `[q_dim + kv_dim + kv_dim, hidden]` base projection (saves 2 Metal GEMMs/layer).
+    qkv_proj: Linear,
+    q_loras: Vec<LoraOverlay>,
+    k_loras: Vec<LoraOverlay>,
+    v_loras: Vec<LoraOverlay>,
     o_proj: LinearWeight,
     q_norm: Array,
     k_norm: Array,
     post_ln: Array,
-    gate_proj: LinearWeight,
-    up_proj: LinearWeight,
+    /// Fused `[2 * intermediate_size, hidden]` `SwiGLU` projection (saves 1 Metal GEMM/layer).
+    gate_up_proj: Linear,
+    gate_loras: Vec<LoraOverlay>,
+    up_loras: Vec<LoraOverlay>,
     down_proj: LinearWeight,
 }
 
@@ -572,6 +443,16 @@ impl StreamCache {
         self.prev_out_ids.clear();
         self.stable_prefix_ids.clear();
     }
+
+    /// Invalidates cached acoustic windows and forced prefix tokens when the PCM timeline changes
+    /// (e.g. extreme dead-silence compression), while retaining `prev_out_ids` as a zero-loss
+    /// speculative verification draft for final flush.
+    pub fn reset_audio_keep_draft(&mut self) {
+        self.cached_full_windows = 0;
+        self.cached_mel_max = 0.0;
+        self.cached_window_feats = None;
+        self.stable_prefix_ids.clear();
+    }
 }
 
 /// Complete on-device MLX `Qwen3-ASR-0.6B` engine (Mel + `AuT` Encoder + Qwen3 Decoder +
@@ -590,9 +471,10 @@ pub struct Qwen3AsrEngine {
     ln_post_b: Array,
     proj1: LinearWeight,
     proj2: LinearWeight,
-    embed: TiedEmbedding,
+    embed: Embedding,
     decoder_layers: Vec<DecoderLayer>,
     final_norm: Array,
+    eagle: Option<EagleDraftHead>,
     active_lora_count: usize,
     model_version: String,
 }
@@ -605,7 +487,7 @@ impl Qwen3AsrEngine {
     /// Returns [`VoiceError`] if required files are missing, corrupted, or fail to load on MLX.
     #[allow(clippy::too_many_lines)]
     pub fn load_from_dir(dir: &Path) -> Result<Self, VoiceError> {
-        configure_mlx_metallib(dir);
+        configure_metallib(dir);
 
         let cfg_path = dir.join("voice_config.json");
         let cfg_raw = fs::read_to_string(&cfg_path).map_err(|e| {
@@ -695,34 +577,40 @@ impl Qwen3AsrEngine {
         let proj1 = LinearWeight::load(&mut raw, &mut lora_map, "audio_tower.proj1", gs, 16)?;
         let proj2 = LinearWeight::load(&mut raw, &mut lora_map, "audio_tower.proj2", gs, 16)?;
 
-        let embed = TiedEmbedding::load(&mut raw, gs, ebits)?;
+        let embed = Embedding::load(
+            &mut raw,
+            "model.embed_tokens",
+            Some(QuantConfig {
+                group_size: gs,
+                bits: ebits,
+            }),
+        )?;
 
+        let dec_qcfg = Some(QuantConfig {
+            group_size: gs,
+            bits: dbits,
+        });
         let mut decoder_layers = Vec::with_capacity(cfg.text.num_hidden_layers);
         for i in 0..cfg.text.num_hidden_layers {
             let p = format!("model.layers.{i}");
+            let q_p = format!("{p}.self_attn.q_proj");
+            let k_p = format!("{p}.self_attn.k_proj");
+            let v_p = format!("{p}.self_attn.v_proj");
+            let gate_p = format!("{p}.mlp.gate_proj");
+            let up_p = format!("{p}.mlp.up_proj");
+            let q_lin = Linear::load(&mut raw, &q_p, dec_qcfg)?;
+            let k_lin = Linear::load(&mut raw, &k_p, dec_qcfg)?;
+            let v_lin = Linear::load(&mut raw, &v_p, dec_qcfg)?;
+            let qkv_proj = Linear::concat_outputs_lazy(&[&q_lin, &k_lin, &v_lin])?;
+            let gate_lin = Linear::load(&mut raw, &gate_p, dec_qcfg)?;
+            let up_lin = Linear::load(&mut raw, &up_p, dec_qcfg)?;
+            let gate_up_proj = Linear::concat_outputs_lazy(&[&gate_lin, &up_lin])?;
             decoder_layers.push(DecoderLayer {
                 input_ln: take_tensor(&mut raw, &format!("{p}.input_layernorm.weight"))?,
-                q_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.self_attn.q_proj"),
-                    gs,
-                    dbits,
-                )?,
-                k_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.self_attn.k_proj"),
-                    gs,
-                    dbits,
-                )?,
-                v_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.self_attn.v_proj"),
-                    gs,
-                    dbits,
-                )?,
+                qkv_proj,
+                q_loras: lora_map.remove(&q_p).unwrap_or_default(),
+                k_loras: lora_map.remove(&k_p).unwrap_or_default(),
+                v_loras: lora_map.remove(&v_p).unwrap_or_default(),
                 o_proj: LinearWeight::load(
                     &mut raw,
                     &mut lora_map,
@@ -733,20 +621,9 @@ impl Qwen3AsrEngine {
                 q_norm: take_tensor(&mut raw, &format!("{p}.self_attn.q_norm.weight"))?,
                 k_norm: take_tensor(&mut raw, &format!("{p}.self_attn.k_norm.weight"))?,
                 post_ln: take_tensor(&mut raw, &format!("{p}.post_attention_layernorm.weight"))?,
-                gate_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.mlp.gate_proj"),
-                    gs,
-                    dbits,
-                )?,
-                up_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.mlp.up_proj"),
-                    gs,
-                    dbits,
-                )?,
+                gate_up_proj,
+                gate_loras: lora_map.remove(&gate_p).unwrap_or_default(),
+                up_loras: lora_map.remove(&up_p).unwrap_or_default(),
                 down_proj: LinearWeight::load(
                     &mut raw,
                     &mut lora_map,
@@ -756,9 +633,18 @@ impl Qwen3AsrEngine {
                 )?,
             });
         }
+        // Single batched Metal eval materializes all fused QKV + GateUp tensors across 28 layers!
+        let mut fused_arrays: Vec<&Array> = Vec::with_capacity(decoder_layers.len() * 6);
+        for layer in &decoder_layers {
+            layer.qkv_proj.collect_arrays(&mut fused_arrays);
+            layer.gate_up_proj.collect_arrays(&mut fused_arrays);
+        }
+        eval_batch(&fused_arrays)?;
         let final_norm = take_tensor(&mut raw, "model.norm.weight")?;
 
         let pos_emb = build_sinusoidal_pos_emb(cfg.audio.max_source_positions, cfg.audio.d_model)?;
+
+        let eagle = load_optional_eagle_draft(dir, &cfg)?;
 
         Ok(Self {
             cfg,
@@ -776,9 +662,16 @@ impl Qwen3AsrEngine {
             embed,
             decoder_layers,
             final_norm,
+            eagle,
             active_lora_count,
             model_version,
         })
+    }
+
+    /// Returns `true` when an optional 1L/2L `EAGLE-3` speculative draft head is mounted.
+    #[must_use]
+    pub const fn has_eagle_drafter(&self) -> bool {
+        self.eagle.is_some()
     }
 
     /// Returns the loaded voice pack version stamp (e.g. `wave9-a8e8d4@fb1977f5`, plus any active
@@ -820,9 +713,10 @@ impl Qwen3AsrEngine {
             let _ = self.decode_greedy(&prefix_ids, &feats, &suffix_ids, 2);
         }
         if self.supports_deliver_mode() {
-            // Pre-compile the fixed `L = 9` Prompt-Lookup Speculative Verification Metal kernel so
-            // the very first Pass 2 `deliver_text` has zero JIT stall.
-            let _ = self.deliver_text("mode: deliver", "测试一下。", 12);
+            // Pre-compile the fixed `L = 8` (`qmv` warp-aligned) Prompt-Lookup Speculative
+            // Verification Metal kernel so the very first Pass 2 `deliver_text` and Pass 1 final
+            // flush have zero JIT stall.
+            let _ = self.deliver_text("mode: deliver", "测试一下语音输入速度。", 20);
         }
     }
 
@@ -914,7 +808,7 @@ impl Qwen3AsrEngine {
             .build_chat_prompt_ids(system_prompt, user_text);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let p_arr = Array::from_slice(&prompt_ids, &[prompt_ids.len() as i32]);
-        let p_emb = self.embed.lookup(&p_arr)?;
+        let p_emb = self.embed.lookup_ids(&p_arr)?;
         let cs = p_emb.shape();
         let x = p_emb
             .reshape(&[1, cs[0], cs[1]])
@@ -951,8 +845,44 @@ impl Qwen3AsrEngine {
         cache: &mut StreamCache,
         is_final: bool,
     ) -> Result<String, VoiceError> {
+        Ok(self
+            .transcribe_streaming_cancellable(
+                pcm_16k,
+                system_prompt,
+                max_tokens,
+                cache,
+                is_final,
+                None,
+            )?
+            .unwrap_or_default())
+    }
+
+    /// Cancellable variant of [`Self::transcribe_streaming`]: returns `Ok(None)` immediately when
+    /// `cancel` fires (e.g. key-up `HostMsg::Flush` arriving mid-preview), leaving `cache`
+    /// uncorrupted so finalization starts with zero stale-preview wait.
+    ///
+    /// On `is_final == true`, also runs mathematically bit-exact speculative prefix verification
+    /// over `cache.prev_out_ids[forced_len..]` in parallel Metal batches (`L = 16` / `L = 32`),
+    /// eliminating serial re-decoding of the trailing preview window with zero accuracy loss.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Mlx`] if inference fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn transcribe_streaming_cancellable(
+        &self,
+        pcm_16k: &[f32],
+        system_prompt: &str,
+        max_tokens: usize,
+        cache: &mut StreamCache,
+        is_final: bool,
+        cancel: Option<PreviewCancel<'_>>,
+    ) -> Result<Option<String>, VoiceError> {
         if !has_speech_energy(pcm_16k) {
-            return Ok(String::new());
+            return Ok(Some(String::new()));
+        }
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok(None);
         }
         if cache.last_system_prompt != system_prompt {
             cache.reset();
@@ -960,28 +890,52 @@ impl Qwen3AsrEngine {
         }
 
         let (mel, mel_max) = self.mel.extract_with_max(pcm_16k)?;
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok(None);
+        }
         let audio_feats = self.encode_audio_cached(&mel, mel_max, cache)?;
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok(None);
+        }
         let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
         let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
 
-        // On final flush, back off 2 additional tokens so trailing punctuation and final syllables
-        // get full re-evaluation with the 200 ms trailing silence pad.
+        // On live preview (`is_final == false`), LocalAgreement-2 `stable_prefix_ids` accelerates
+        // responsiveness. On final flush (`is_final == true`), NEVER teacher-force unverified
+        // mid-speech preview tokens (`forced_len = 0`) — instead pass the entire `prev_out_ids`
+        // through lossless parallel `PreviewVerifyDrafter` (`verify_draft`). This runs in the same
+        // single parallel Metal verification pass on the happy path (~60 ms) while mathematically
+        // guaranteeing 100% bit-exactness with cold full-audio decoding whenever a mid-speech
+        // pause hallucinated or misheard a boundary syllable (#470, #473).
         let forced_len = if is_final {
-            cache.stable_prefix_ids.len().saturating_sub(2)
+            0
         } else {
             cache.stable_prefix_ids.len()
         };
         let had_forced_prefix = forced_len > 0;
         let forced_prefix = &cache.stable_prefix_ids[..forced_len];
         let decode_budget = max_tokens.saturating_sub(forced_prefix.len()).max(24);
+        // On final flush, speculatively verify the entire latest streaming preview in parallel
+        // Metal batches instead of blindly forcing `stable_prefix_ids` — guaranteed 100% bit-exact
+        // with full-audio cold greedy decoding.
+        let verify_draft: &[i32] = if is_final && !cache.prev_out_ids.is_empty() {
+            &cache.prev_out_ids
+        } else {
+            &[]
+        };
 
-        let (mut out_ids, mut hit_loop) = self.decode_greedy_with_prefix(
+        let (mut out_ids, mut hit_loop, cancelled) = self.decode_greedy_with_prefix_inner(
             &prefix_ids,
             &audio_feats,
             &suffix_ids,
             forced_prefix,
+            verify_draft,
             decode_budget,
+            cancel,
         )?;
+        if cancelled {
+            return Ok(None);
+        }
         let mut suspicious =
             is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
 
@@ -990,13 +944,20 @@ impl Qwen3AsrEngine {
         if suspicious && had_forced_prefix {
             cache.stable_prefix_ids.clear();
             cache.prev_out_ids.clear();
-            (out_ids, hit_loop) = self.decode_greedy_with_prefix(
+            let (r_ids, r_loop, r_cancelled) = self.decode_greedy_with_prefix_inner(
                 &prefix_ids,
                 &audio_feats,
                 &suffix_ids,
                 &[],
+                &[],
                 max_tokens,
+                cancel,
             )?;
+            if r_cancelled {
+                return Ok(None);
+            }
+            out_ids = r_ids;
+            hit_loop = r_loop;
             suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
         }
 
@@ -1006,13 +967,20 @@ impl Qwen3AsrEngine {
             cache.stable_prefix_ids.clear();
             cache.prev_out_ids.clear();
             let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
-            (out_ids, hit_loop) = self.decode_greedy_with_prefix(
+            let (r_ids, r_loop, r_cancelled) = self.decode_greedy_with_prefix_inner(
                 &empty_prefix,
                 &audio_feats,
                 &empty_suffix,
                 &[],
+                &[],
                 max_tokens,
+                cancel,
             )?;
+            if r_cancelled {
+                return Ok(None);
+            }
+            out_ids = r_ids;
+            hit_loop = r_loop;
             suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
         }
 
@@ -1042,7 +1010,7 @@ impl Qwen3AsrEngine {
 
         let raw = self.tokenizer.decode_raw(&out_ids);
         let (_lang, text) = parse_asr_output(&raw);
-        Ok(text)
+        Ok(Some(text))
     }
 
     fn encode_audio_cached(
@@ -1064,7 +1032,7 @@ impl Qwen3AsrEngine {
         }
 
         if cache.cached_full_windows > completed_windows
-            || (cache.cached_full_windows > 0 && (mel_max - cache.cached_mel_max).abs() > 0.25)
+            || (cache.cached_full_windows > 0 && (mel_max - cache.cached_mel_max).abs() > 0.05)
         {
             cache.cached_full_windows = 0;
             cache.cached_window_feats = None;
@@ -1333,25 +1301,36 @@ impl Qwen3AsrEngine {
         suffix_ids: &[i32],
         max_tokens: usize,
     ) -> Result<(Vec<i32>, bool), VoiceError> {
-        self.decode_greedy_with_prefix(prefix_ids, audio_feats, suffix_ids, &[], max_tokens)
+        let (ids, hit_loop, _) = self.decode_greedy_with_prefix_inner(
+            prefix_ids,
+            audio_feats,
+            suffix_ids,
+            &[],
+            &[],
+            max_tokens,
+            None,
+        )?;
+        Ok((ids, hit_loop))
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn decode_greedy_with_prefix(
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn decode_greedy_with_prefix_inner(
         &self,
         prefix_ids: &[i32],
         audio_feats: &Array,
         suffix_ids: &[i32],
         forced_prefix: &[i32],
+        verify_draft: &[i32],
         max_tokens: usize,
-    ) -> Result<(Vec<i32>, bool), VoiceError> {
+        cancel: Option<PreviewCancel<'_>>,
+    ) -> Result<(Vec<i32>, bool, bool), VoiceError> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let p_arr = Array::from_slice(prefix_ids, &[prefix_ids.len() as i32]);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let s_arr = Array::from_slice(suffix_ids, &[suffix_ids.len() as i32]);
 
-        let p_emb = self.embed.lookup(&p_arr)?;
-        let s_emb = self.embed.lookup(&s_arr)?;
+        let p_emb = self.embed.lookup_ids(&p_arr)?;
+        let s_emb = self.embed.lookup_ids(&s_arr)?;
         let af = audio_feats
             .as_dtype(p_emb.dtype())
             .map_err(|e| VoiceError::Mlx(format!("audio_feats cast failed: {e}")))?;
@@ -1361,7 +1340,7 @@ impl Qwen3AsrEngine {
         } else {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let f_arr = Array::from_slice(forced_prefix, &[forced_prefix.len() as i32]);
-            let f_emb = self.embed.lookup(&f_arr)?;
+            let f_emb = self.embed.lookup_ids(&f_arr)?;
             concatenate(&[&p_emb, &af, &s_emb, &f_emb], 0)
                 .map_err(|e| VoiceError::Mlx(format!("concat forced prompt embeds failed: {e}")))?
         };
@@ -1369,38 +1348,111 @@ impl Qwen3AsrEngine {
         let x = combined
             .reshape(&[1, cs[0], cs[1]])
             .map_err(|e| VoiceError::Mlx(format!("prompt batch reshape failed: {e}")))?;
-        self.decode_greedy_from_embeds(&x, forced_prefix, max_tokens)
+        self.decode_greedy_from_embeds_inner(&x, forced_prefix, verify_draft, max_tokens, cancel)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn decode_greedy_from_embeds(
         &self,
         x: &Array,
         forced_prefix: &[i32],
         max_tokens: usize,
     ) -> Result<(Vec<i32>, bool), VoiceError> {
+        let (ids, hit_loop, _) =
+            self.decode_greedy_from_embeds_inner(x, forced_prefix, &[], max_tokens, None)?;
+        Ok((ids, hit_loop))
+    }
+
+    fn decode_greedy_from_embeds_inner(
+        &self,
+        x: &Array,
+        forced_prefix: &[i32],
+        verify_draft: &[i32],
+        max_tokens: usize,
+        cancel: Option<PreviewCancel<'_>>,
+    ) -> Result<(Vec<i32>, bool, bool), VoiceError> {
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok((Vec::new(), false, true));
+        }
         let n_layers = self.decoder_layers.len();
         let mut caches: Vec<KvCache> = (0..n_layers).map(|_| KvCache::new()).collect();
         let mut offset: i32 = 0;
 
-        // Prefill (including any agreed stable prefix tokens) and immediately kick off async eval.
-        let mut cur_tok = self.decoder_step(x, &mut caches, &mut offset)?;
-        async_eval([&cur_tok])
-            .map_err(|e| VoiceError::Mlx(format!("prefill async_eval failed: {e}")))?;
-
+        let total_cap = forced_prefix.len().saturating_add(max_tokens);
         let mut out_ids = Vec::with_capacity(forced_prefix.len() + max_tokens.min(256));
         out_ids.extend_from_slice(forced_prefix);
         let mut hit_repetition_loop = false;
 
-        // Double-buffered async pipelining: enqueue step `t+1` directly from the symbolic
-        // `cur_tok` Array BEFORE synchronizing `cur_tok.item_cast::<i32>()`, overlapping 28-layer
-        // CPU graph construction 100% with Metal GPU execution.
-        for step in 0..max_tokens {
-            let next_tok = if step + 1 < max_tokens {
+        // Prefill (including any agreed stable prefix tokens) and obtain token 0.
+        let use_eagle = verify_draft.is_empty() && self.eagle.is_some();
+        let (mut cur_tok, prefill_normed_h) = if use_eagle {
+            let (tok, normed_h) = self.decoder_prefill_with_hidden(x, &mut caches, &mut offset)?;
+            (tok, Some(normed_h))
+        } else {
+            (self.decoder_step(x, &mut caches, &mut offset)?, None)
+        };
+
+        // 1. Zero-loss speculative verification via unified `SpeculativeDrafter` trait:
+        //    - Final flush with preview (`!verify_draft.is_empty()`): `PreviewVerifyDrafter`.
+        //    - Pass 1 with mounted v0.24 `EAGLE-3 2L` draft head: `EagleVoiceDrafter` (`K = 4`).
+        if !verify_draft.is_empty() && out_ids.len() < total_cap {
+            let mut drafter = PreviewVerifyDrafter::new(verify_draft);
+            let next_tok = cur_tok.item_cast::<i32>();
+            let outcome = self.run_speculative_verify_loop(
+                &mut drafter,
+                next_tok,
+                &mut out_ids,
+                total_cap,
+                &mut caches,
+                &mut offset,
+                cancel,
+            )?;
+            hit_repetition_loop |= outcome.hit_repetition_loop;
+            if outcome.cancelled {
+                return Ok((Vec::new(), false, true));
+            }
+            if outcome.stopped
+                || out_ids.len() >= total_cap
+                || self.cfg.eos_token_ids.contains(&outcome.next_tok)
+            {
+                return Ok((out_ids, hit_repetition_loop, false));
+            }
+            cur_tok = Array::from_int(outcome.next_tok);
+        } else if let (Some(eagle), Some(normed_prefill)) = (self.eagle.as_ref(), prefill_normed_h)
+            && out_ids.len() < total_cap
+        {
+            let next_tok = cur_tok.item_cast::<i32>();
+            if self.cfg.eos_token_ids.contains(&next_tok) {
+                return Ok((out_ids, false, false));
+            }
+            let mut drafter = EagleVoiceDrafter::new(self, eagle, normed_prefill, x, next_tok)?;
+            let outcome = self.run_speculative_verify_loop(
+                &mut drafter,
+                next_tok,
+                &mut out_ids,
+                total_cap,
+                &mut caches,
+                &mut offset,
+                cancel,
+            )?;
+            return Ok((out_ids, outcome.hit_repetition_loop, outcome.cancelled));
+        } else {
+            async_eval([&cur_tok])
+                .map_err(|e| VoiceError::Mlx(format!("prefill async_eval failed: {e}")))?;
+        }
+
+        // 2. Double-buffered async pipelining for remaining tail tokens: enqueue step `t+1`
+        // directly from the symbolic `cur_tok` Array BEFORE synchronizing `item_cast::<i32>()`,
+        // overlapping 28-layer CPU graph construction 100% with Metal GPU execution.
+        let remaining_steps = total_cap.saturating_sub(out_ids.len());
+        for step in 0..remaining_steps {
+            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+                return Ok((Vec::new(), false, true));
+            }
+            let next_tok = if step + 1 < remaining_steps {
                 let id_arr = cur_tok
                     .reshape(&[1])
                     .map_err(|e| VoiceError::Mlx(format!("tok reshape failed: {e}")))?;
-                let emb = self.embed.lookup(&id_arr)?;
+                let emb = self.embed.lookup_ids(&id_arr)?;
                 let step_in = emb
                     .reshape(&[1, 1, emb.shape()[1]])
                     .map_err(|e| VoiceError::Mlx(format!("decode embed reshape failed: {e}")))?;
@@ -1428,15 +1480,11 @@ impl Qwen3AsrEngine {
             };
             cur_tok = nt;
         }
-        Ok((out_ids, hit_repetition_loop))
+        Ok((out_ids, hit_repetition_loop, false))
     }
 
     /// Zero-weight Cursor-Guided Prompt-Lookup Speculative Decoding (`PLD`) for Pass 2
-    /// `mode: deliver`: exploits the 75-95% monotonic contiguous token overlap between
-    /// `(prev, draft)` and the polished output to verify up to `K = 6` copied draft tokens in a
-    /// single Metal forward pass with O(1) `KvCache` rewind. Guaranteed 100% mathematically
-    /// bit-exact with greedy decoding.
-    #[allow(clippy::too_many_lines)]
+    /// `mode: deliver`, powered by the unified [`SpeculativeDrafter`] verification loop.
     fn decode_speculative_from_embeds(
         &self,
         x: &Array,
@@ -1444,164 +1492,158 @@ impl Qwen3AsrEngine {
         draft_ids: &[i32],
         max_tokens: usize,
     ) -> Result<(Vec<i32>, bool), VoiceError> {
-        const MAX_SPEC_DRAFT: usize = 6;
-        const SPEC_VERIFY_LEN: usize = MAX_SPEC_DRAFT + 1;
         let n_layers = self.decoder_layers.len();
         let mut caches: Vec<KvCache> = (0..n_layers).map(|_| KvCache::new()).collect();
         let mut offset: i32 = 0;
 
-        // Prefill prompt and obtain the exact greedy token 0.
         let first_tok = self.decoder_step(x, &mut caches, &mut offset)?;
-        let mut next_tok = first_tok.item_cast::<i32>();
-
+        let next_tok = first_tok.item_cast::<i32>();
         let mut out_ids = Vec::with_capacity(max_tokens.min(256));
-        let mut hit_repetition_loop = false;
-
-        // Track whether the model emitted `[REWRITE]` vs `[APPEND]` so prompt lookup prioritizes
-        // `prev_ids` on rewrites and `draft_ids` on appends, plus a monotonic cursor into the
-        // primary source so repeated particles (`的`, `，`) always match forward in sequence.
         let append_tag = self.tokenizer.encode_plain("[APPEND]");
         let rewrite_tag = self.tokenizer.encode_plain("[REWRITE]");
-        let mut is_rewrite = false;
-        let mut header_done = false;
-        let mut primary_cursor: usize = 0;
+        let mut drafter = PromptLookupDrafter::new(prev_ids, draft_ids, append_tag, rewrite_tag);
+        let outcome = self.run_speculative_verify_loop(
+            &mut drafter,
+            next_tok,
+            &mut out_ids,
+            max_tokens,
+            &mut caches,
+            &mut offset,
+            None,
+        )?;
+        Ok((out_ids, outcome.hit_repetition_loop))
+    }
 
-        while out_ids.len() < max_tokens {
+    /// Evaluates one packed verification batch `[anchor, spec_draft...]` through the 28-layer
+    /// decoder and returns `(greedy_preds, optional_normed_hidden)`.
+    fn eval_verify_batch(
+        &self,
+        anchor_tok: i32,
+        spec_draft: &[i32],
+        need_hidden: bool,
+        caches: &mut [KvCache],
+        offset: &mut i32,
+    ) -> Result<(Vec<i32>, Option<Array>), VoiceError> {
+        let step_ids = pack_spec_verify_ids(anchor_tok, spec_draft);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let id_arr = Array::from_slice(&step_ids, &[step_ids.len() as i32]);
+        let emb = self.embed.lookup_ids(&id_arr)?;
+        let es = emb.shape();
+        let step_in = emb
+            .reshape(&[1, es[0], es[1]])
+            .map_err(|e| VoiceError::Mlx(format!("spec embed reshape failed: {e}")))?;
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let valid_len = (spec_draft.len() + 1) as i32;
+        if need_hidden {
+            let (p, h) =
+                self.decoder_verify_tokens_with_hidden(&step_in, valid_len, caches, offset)?;
+            eval([&p, &h]).map_err(|e| VoiceError::Mlx(format!("spec verify eval failed: {e}")))?;
+            Ok((p.as_slice::<i32>().to_vec(), Some(h)))
+        } else {
+            let p = self.decoder_verify_tokens(&step_in, valid_len, caches, offset)?;
+            eval([&p]).map_err(|e| VoiceError::Mlx(format!("spec verify eval failed: {e}")))?;
+            Ok((p.as_slice::<i32>().to_vec(), None))
+        }
+    }
+
+    /// Unified lossless speculative verification loop shared by [`PreviewVerifyDrafter`],
+    /// [`PromptLookupDrafter`], and [`EagleVoiceDrafter`].
+    #[allow(clippy::too_many_arguments)]
+    fn run_speculative_verify_loop<D: SpeculativeDrafter>(
+        &self,
+        drafter: &mut D,
+        mut next_tok: i32,
+        out_ids: &mut Vec<i32>,
+        total_cap: usize,
+        caches: &mut [KvCache],
+        offset: &mut i32,
+        cancel: Option<PreviewCancel<'_>>,
+    ) -> Result<SpecVerifyOutcome, VoiceError> {
+        while out_ids.len() < total_cap {
+            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+                return Ok(SpecVerifyOutcome::cancelled(next_tok, false));
+            }
             if self.cfg.eos_token_ids.contains(&next_tok) {
-                break;
+                return Ok(SpecVerifyOutcome::stopped(next_tok, false));
             }
+            if !drafter.can_accept_anchor(next_tok) {
+                return Ok(SpecVerifyOutcome::handoff(next_tok, false));
+            }
+
+            let room_after = total_cap.saturating_sub(out_ids.len() + 1);
+            let spec_draft = drafter.propose(out_ids, next_tok, room_after.min(MAX_SPEC_DRAFT))?;
+            if spec_draft.is_empty() && drafter.stop_when_empty() {
+                return Ok(SpecVerifyOutcome::handoff(next_tok, false));
+            }
+
             out_ids.push(next_tok);
-            if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
+            if let Some(trimmed_len) = detect_repetition_loop(out_ids) {
                 out_ids.truncate(trimmed_len);
-                hit_repetition_loop = true;
-                break;
+                return Ok(SpecVerifyOutcome::stopped(next_tok, true));
             }
-            if out_ids.len() >= max_tokens {
-                break;
-            }
-
-            let mut just_finished_header = false;
-            if !header_done {
-                if !append_tag.is_empty() && out_ids == append_tag {
-                    header_done = true;
-                    is_rewrite = false;
-                    just_finished_header = true;
-                    primary_cursor = 0;
-                } else if !rewrite_tag.is_empty() && out_ids == rewrite_tag {
-                    header_done = true;
-                    is_rewrite = true;
-                    just_finished_header = true;
-                    primary_cursor = 0;
-                } else if out_ids.len() >= append_tag.len().max(rewrite_tag.len()) + 2 {
-                    header_done = true;
-                }
+            if out_ids.len() >= total_cap {
+                return Ok(SpecVerifyOutcome::stopped(next_tok, false));
             }
 
-            let room = max_tokens.saturating_sub(out_ids.len() + 1);
-            let k_max = room.min(MAX_SPEC_DRAFT);
-            let (spec_draft, matched_end): (Vec<i32>, Option<usize>) = if k_max == 0 {
-                (Vec::new(), None)
-            } else if just_finished_header {
-                let primary = if is_rewrite && !prev_ids.is_empty() {
-                    prev_ids
-                } else {
-                    draft_ids
-                };
-                let take = primary.len().min(k_max);
-                (primary[..take].to_vec(), Some(0))
-            } else {
-                let (primary, secondary) = if is_rewrite {
-                    (prev_ids, draft_ids)
-                } else {
-                    (draft_ids, prev_ids)
-                };
-                lookup_prompt_draft(primary, secondary, &out_ids, primary_cursor, k_max)
-            };
-
-            let k = spec_draft.len();
-            // Fixed shapes (`L = 1` or `L = 7`) avoid Metal JIT kernel churn; `valid_len = k + 1`
-            // skips `lm_head` projection on any unused pad slots.
-            let step_ids = if k == 0 {
-                vec![next_tok]
-            } else {
-                let mut v = vec![0_i32; SPEC_VERIFY_LEN];
-                v[0] = next_tok;
-                v[1..=k].copy_from_slice(&spec_draft);
-                v
-            };
-
-            let base_offset = offset;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let id_arr = Array::from_slice(&step_ids, &[step_ids.len() as i32]);
-            let emb = self.embed.lookup(&id_arr)?;
-            let es = emb.shape();
-            let step_in = emb
-                .reshape(&[1, es[0], es[1]])
-                .map_err(|e| VoiceError::Mlx(format!("spec embed reshape failed: {e}")))?;
-
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let valid_len = (k + 1) as i32;
-            let preds_arr =
-                self.decoder_verify_tokens(&step_in, valid_len, &mut caches, &mut offset)?;
-            eval([&preds_arr])
-                .map_err(|e| VoiceError::Mlx(format!("spec verify eval failed: {e}")))?;
-            let preds: Vec<i32> = preds_arr.as_slice::<i32>().to_vec();
+            let base_offset = *offset;
+            let (preds, hidden_opt) = self.eval_verify_batch(
+                next_tok,
+                &spec_draft,
+                drafter.needs_hidden(),
+                caches,
+                offset,
+            )?;
 
             let mut matched_all = true;
-            let mut accepted = 0_usize;
-            let mut stopped = false;
-            for j in 0..k {
+            let mut accepted = 0usize;
+            for (j, &expected_tok) in spec_draft.iter().enumerate() {
                 let cand = preds[j];
                 if self.cfg.eos_token_ids.contains(&cand) {
-                    stopped = true;
-                    break;
+                    return Ok(SpecVerifyOutcome::stopped(next_tok, false));
                 }
-                if cand == spec_draft[j] {
+                if cand == expected_tok {
                     out_ids.push(cand);
                     accepted += 1;
-                    if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
+                    if let Some(trimmed_len) = detect_repetition_loop(out_ids) {
                         out_ids.truncate(trimmed_len);
-                        hit_repetition_loop = true;
-                        stopped = true;
-                        break;
+                        return Ok(SpecVerifyOutcome::stopped(next_tok, true));
                     }
-                    if out_ids.len() >= max_tokens {
-                        stopped = true;
-                        break;
+                    if out_ids.len() >= total_cap {
+                        return Ok(SpecVerifyOutcome::stopped(next_tok, false));
                     }
                 } else {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                     let valid_offset = base_offset + (j as i32) + 1;
-                    offset = valid_offset;
-                    for c in &mut caches {
-                        c.truncate(valid_offset);
-                    }
+                    rewind_kv_caches(caches, offset, valid_offset);
                     next_tok = cand;
                     matched_all = false;
                     break;
                 }
             }
-            if let Some(start_pos) = matched_end
-                && accepted > 0
-            {
-                primary_cursor = start_pos + accepted;
-            }
-            if stopped {
-                break;
-            }
+
             if matched_all {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                let valid_offset = base_offset + (k as i32) + 1;
-                if offset != valid_offset {
-                    offset = valid_offset;
-                    for c in &mut caches {
-                        c.truncate(valid_offset);
-                    }
-                }
-                next_tok = preds[k];
+                let valid_offset = base_offset + (spec_draft.len() as i32) + 1;
+                rewind_kv_caches(caches, offset, valid_offset);
+                next_tok = preds[spec_draft.len()];
+            }
+
+            drafter.on_verify_result(
+                out_ids,
+                &spec_draft,
+                accepted,
+                matched_all,
+                next_tok,
+                hidden_opt.as_ref(),
+            )?;
+
+            if !matched_all && drafter.stop_on_mismatch() {
+                return Ok(SpecVerifyOutcome::handoff(next_tok, false));
             }
         }
-        Ok((out_ids, hit_repetition_loop))
+
+        Ok(SpecVerifyOutcome::stopped(next_tok, false))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1619,6 +1661,10 @@ impl Qwen3AsrEngine {
         let n_kv = self.cfg.text.num_key_value_heads as i32;
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let head_dim = self.cfg.text.head_dim as i32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let inter = self.cfg.text.intermediate_size as i32;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
         let eps = self.cfg.text.rms_norm_eps;
         let theta = self.cfg.text.rope_theta;
         #[allow(clippy::cast_precision_loss)]
@@ -1630,19 +1676,34 @@ impl Qwen3AsrEngine {
             let hn = rms_norm(&h, Some(&layer.input_ln), eps)
                 .map_err(|e| VoiceError::Mlx(format!("decoder input rms_norm failed: {e}")))?;
 
-            let q_raw = layer
-                .q_proj
-                .forward(&hn)?
+            // Single fused QKV quantized/dense GEMM (saves 2 Metal dispatches per layer!).
+            let qkv = layer.qkv_proj.forward(&hn)?;
+            let mut q_flat = qkv
+                .try_index((.., .., ..q_dim))
+                .map_err(|e| VoiceError::Mlx(format!("decoder q slice failed: {e}")))?;
+            let mut k_flat = qkv
+                .try_index((.., .., q_dim..(q_dim + kv_dim)))
+                .map_err(|e| VoiceError::Mlx(format!("decoder k slice failed: {e}")))?;
+            let mut v_flat = qkv
+                .try_index((.., .., (q_dim + kv_dim)..))
+                .map_err(|e| VoiceError::Mlx(format!("decoder v slice failed: {e}")))?;
+            if !layer.q_loras.is_empty() {
+                q_flat = Linear::apply_loras(q_flat, &hn, &layer.q_loras)?;
+            }
+            if !layer.k_loras.is_empty() {
+                k_flat = Linear::apply_loras(k_flat, &hn, &layer.k_loras)?;
+            }
+            if !layer.v_loras.is_empty() {
+                v_flat = Linear::apply_loras(v_flat, &hn, &layer.v_loras)?;
+            }
+
+            let q_raw = q_flat
                 .reshape(&[b, l, n_heads, head_dim])
                 .map_err(|e| VoiceError::Mlx(format!("decoder q reshape failed: {e}")))?;
-            let k_raw = layer
-                .k_proj
-                .forward(&hn)?
+            let k_raw = k_flat
                 .reshape(&[b, l, n_kv, head_dim])
                 .map_err(|e| VoiceError::Mlx(format!("decoder k reshape failed: {e}")))?;
-            let v_new = layer
-                .v_proj
-                .forward(&hn)?
+            let v_new = v_flat
                 .reshape(&[b, l, n_kv, head_dim])
                 .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
                 .map_err(|e| VoiceError::Mlx(format!("decoder v reshape failed: {e}")))?;
@@ -1669,7 +1730,7 @@ impl Qwen3AsrEngine {
             let attn =
                 scaled_dot_product_attention(&q_rope, &k_full, &v_full, scale, step_mask, None)
                     .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-                    .and_then(|a| a.reshape(&[b, l, n_heads * head_dim]))
+                    .and_then(|a| a.reshape(&[b, l, q_dim]))
                     .map_err(|e| VoiceError::Mlx(format!("decoder sdpa failed: {e}")))?;
 
             let o_out = layer.o_proj.forward(&attn)?;
@@ -1680,11 +1741,24 @@ impl Qwen3AsrEngine {
             let res = h.clone();
             let hn = rms_norm(&h, Some(&layer.post_ln), eps)
                 .map_err(|e| VoiceError::Mlx(format!("decoder post rms_norm failed: {e}")))?;
-            let gate = silu(layer.gate_proj.forward(&hn)?)
-                .map_err(|e| VoiceError::Mlx(format!("decoder silu failed: {e}")))?;
-            let up = layer.up_proj.forward(&hn)?;
+            // Single fused Gate+Up GEMM (saves 1 Metal dispatch per layer!).
+            let gate_up = layer.gate_up_proj.forward(&hn)?;
+            let mut gate_raw = gate_up
+                .try_index((.., .., ..inter))
+                .map_err(|e| VoiceError::Mlx(format!("decoder gate slice failed: {e}")))?;
+            let mut up_raw = gate_up
+                .try_index((.., .., inter..))
+                .map_err(|e| VoiceError::Mlx(format!("decoder up slice failed: {e}")))?;
+            if !layer.gate_loras.is_empty() {
+                gate_raw = Linear::apply_loras(gate_raw, &hn, &layer.gate_loras)?;
+            }
+            if !layer.up_loras.is_empty() {
+                up_raw = Linear::apply_loras(up_raw, &hn, &layer.up_loras)?;
+            }
+            let gate =
+                silu(gate_raw).map_err(|e| VoiceError::Mlx(format!("decoder silu failed: {e}")))?;
             let gated = gate
-                .multiply(&up)
+                .multiply(&up_raw)
                 .map_err(|e| VoiceError::Mlx(format!("decoder swiglu mul failed: {e}")))?;
             let down = layer.down_proj.forward(&gated)?;
             h = res
@@ -1710,12 +1784,35 @@ impl Qwen3AsrEngine {
             .map_err(|e| VoiceError::Mlx(format!("slice last hidden failed: {e}")))?;
         let normed = rms_norm(&last_h, Some(&self.final_norm), eps)
             .map_err(|e| VoiceError::Mlx(format!("decoder final norm failed: {e}")))?;
-        let logits = self.embed.project_logits(&normed)?;
-        let tok = argmax_axis(&logits, -1, false)
+        self.project_argmax_scalar(&normed)
+    }
+
+    fn decoder_prefill_with_hidden(
+        &self,
+        inp: &Array,
+        caches: &mut [KvCache],
+        offset: &mut i32,
+    ) -> Result<(Array, Array), VoiceError> {
+        let l = inp.shape()[1];
+        let eps = self.cfg.text.rms_norm_eps;
+        let h = self.decoder_forward_hidden(inp, caches, offset)?;
+        let normed_all = rms_norm(&h, Some(&self.final_norm), eps)
+            .map_err(|e| VoiceError::Mlx(format!("decoder prefill norm failed: {e}")))?;
+        let last_normed = normed_all
+            .try_index((.., (l - 1)..l, ..))
+            .map_err(|e| VoiceError::Mlx(format!("slice prefill last norm failed: {e}")))?;
+        let tok = self.project_argmax_scalar(&last_normed)?;
+        eval([&tok, &normed_all])
+            .map_err(|e| VoiceError::Mlx(format!("prefill hidden eval failed: {e}")))?;
+        Ok((tok, normed_all))
+    }
+
+    fn project_argmax_scalar(&self, normed_last: &Array) -> Result<Array, VoiceError> {
+        let logits = self.embed.project_logits(normed_last)?;
+        argmax_axis(&logits, -1, false)
             .and_then(|a| a.reshape(&[]))
             .and_then(|a| a.as_dtype(Dtype::Int32))
-            .map_err(|e| VoiceError::Mlx(format!("argmax failed: {e}")))?;
-        Ok(tok)
+            .map_err(|e| VoiceError::Mlx(format!("argmax failed: {e}")))
     }
 
     fn decoder_verify_tokens(
@@ -1725,6 +1822,17 @@ impl Qwen3AsrEngine {
         caches: &mut [KvCache],
         offset: &mut i32,
     ) -> Result<Array, VoiceError> {
+        let (preds, _) = self.decoder_verify_tokens_with_hidden(inp, valid_len, caches, offset)?;
+        Ok(preds)
+    }
+
+    fn decoder_verify_tokens_with_hidden(
+        &self,
+        inp: &Array,
+        valid_len: i32,
+        caches: &mut [KvCache],
+        offset: &mut i32,
+    ) -> Result<(Array, Array), VoiceError> {
         let eps = self.cfg.text.rms_norm_eps;
         let h = self.decoder_forward_hidden(inp, caches, offset)?;
         let active_h = if valid_len < h.shape()[1] {
@@ -1736,11 +1844,494 @@ impl Qwen3AsrEngine {
         let normed = rms_norm(&active_h, Some(&self.final_norm), eps)
             .map_err(|e| VoiceError::Mlx(format!("decoder verify norm failed: {e}")))?;
         let logits = self.embed.project_logits(&normed)?;
-        argmax_axis(&logits, -1, false)
+        let preds = argmax_axis(&logits, -1, false)
             .and_then(|a| a.reshape(&[valid_len]))
             .and_then(|a| a.as_dtype(Dtype::Int32))
-            .map_err(|e| VoiceError::Mlx(format!("verify argmax failed: {e}")))
+            .map_err(|e| VoiceError::Mlx(format!("verify argmax failed: {e}")))?;
+        Ok((preds, normed))
     }
+}
+
+/// Optional auto-loader for a 1L/2L `EAGLE-3` speculative draft head in `dir`.
+fn load_optional_eagle_draft(
+    dir: &Path,
+    cfg: &VoiceModelConfig,
+) -> Result<Option<EagleDraftHead>, VoiceError> {
+    let candidates = [
+        dir.join("eagle_draft_fp16.safetensors"),
+        dir.join("eagle_draft.safetensors"),
+    ];
+    let Some(st_path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Ok(None);
+    };
+    let cfg_path = dir.join("eagle_config.json");
+    let backbone = EagleBackboneShape {
+        num_attention_heads: cfg.text.num_attention_heads,
+        num_key_value_heads: cfg.text.num_key_value_heads,
+        head_dim: cfg.text.head_dim,
+        rms_norm_eps: cfg.text.rms_norm_eps,
+        rope_theta: cfg.text.rope_theta,
+    };
+    let head = EagleDraftHead::load(
+        &st_path,
+        cfg_path.is_file().then_some(cfg_path.as_path()),
+        backbone,
+    )?;
+    Ok(Some(head))
+}
+
+fn rewind_kv_caches(caches: &mut [KvCache], offset: &mut i32, valid_offset: i32) {
+    if *offset != valid_offset {
+        *offset = valid_offset;
+        for c in caches {
+            c.truncate(valid_offset);
+        }
+    }
+}
+
+struct SpecVerifyOutcome {
+    next_tok: i32,
+    hit_repetition_loop: bool,
+    stopped: bool,
+    cancelled: bool,
+}
+
+impl SpecVerifyOutcome {
+    const fn stopped(next_tok: i32, hit_repetition_loop: bool) -> Self {
+        Self {
+            next_tok,
+            hit_repetition_loop,
+            stopped: true,
+            cancelled: false,
+        }
+    }
+
+    const fn handoff(next_tok: i32, hit_repetition_loop: bool) -> Self {
+        Self {
+            next_tok,
+            hit_repetition_loop,
+            stopped: false,
+            cancelled: false,
+        }
+    }
+
+    const fn cancelled(next_tok: i32, hit_repetition_loop: bool) -> Self {
+        Self {
+            next_tok,
+            hit_repetition_loop,
+            stopped: true,
+            cancelled: true,
+        }
+    }
+}
+
+/// Unified draft strategy for lossless speculative verification on Apple Silicon MLX.
+trait SpeculativeDrafter {
+    fn can_accept_anchor(&self, _next_tok: i32) -> bool {
+        true
+    }
+
+    fn stop_when_empty(&self) -> bool {
+        false
+    }
+
+    fn stop_on_mismatch(&self) -> bool {
+        false
+    }
+
+    fn needs_hidden(&self) -> bool {
+        false
+    }
+
+    fn propose(
+        &mut self,
+        out_ids: &[i32],
+        next_tok: i32,
+        max_draft: usize,
+    ) -> Result<Vec<i32>, VoiceError>;
+
+    fn on_verify_result(
+        &mut self,
+        out_ids: &[i32],
+        spec_draft: &[i32],
+        accepted: usize,
+        matched_all: bool,
+        next_tok: i32,
+        verified_hidden: Option<&Array>,
+    ) -> Result<(), VoiceError>;
+}
+
+/// Verifies the latest streaming preview continuation in parallel on final flush.
+struct PreviewVerifyDrafter<'a> {
+    verify_draft: &'a [i32],
+    vpos: usize,
+}
+
+impl<'a> PreviewVerifyDrafter<'a> {
+    const fn new(verify_draft: &'a [i32]) -> Self {
+        Self {
+            verify_draft,
+            vpos: 0,
+        }
+    }
+}
+
+impl SpeculativeDrafter for PreviewVerifyDrafter<'_> {
+    fn can_accept_anchor(&self, next_tok: i32) -> bool {
+        self.vpos < self.verify_draft.len() && self.verify_draft[self.vpos] == next_tok
+    }
+
+    fn stop_when_empty(&self) -> bool {
+        true
+    }
+
+    fn stop_on_mismatch(&self) -> bool {
+        true
+    }
+
+    fn propose(
+        &mut self,
+        _out_ids: &[i32],
+        _next_tok: i32,
+        max_draft: usize,
+    ) -> Result<Vec<i32>, VoiceError> {
+        let rem_after = self.verify_draft.len().saturating_sub(self.vpos + 1);
+        let k = rem_after.min(max_draft);
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self.verify_draft[(self.vpos + 1)..(self.vpos + 1 + k)].to_vec())
+    }
+
+    fn on_verify_result(
+        &mut self,
+        _out_ids: &[i32],
+        spec_draft: &[i32],
+        _accepted: usize,
+        matched_all: bool,
+        _next_tok: i32,
+        _verified_hidden: Option<&Array>,
+    ) -> Result<(), VoiceError> {
+        if matched_all {
+            self.vpos += 1 + spec_draft.len();
+        }
+        Ok(())
+    }
+}
+
+/// Cursor-guided Prompt-Lookup Speculative Drafter (`PLD`) for Pass 2 `mode: deliver`.
+struct PromptLookupDrafter<'a> {
+    prev_ids: &'a [i32],
+    draft_ids: &'a [i32],
+    append_tag: Vec<i32>,
+    rewrite_tag: Vec<i32>,
+    is_rewrite: bool,
+    header_done: bool,
+    primary_cursor: usize,
+    matched_header_spec: bool,
+    matched_end: Option<usize>,
+}
+
+impl<'a> PromptLookupDrafter<'a> {
+    const fn new(
+        prev_ids: &'a [i32],
+        draft_ids: &'a [i32],
+        append_tag: Vec<i32>,
+        rewrite_tag: Vec<i32>,
+    ) -> Self {
+        Self {
+            prev_ids,
+            draft_ids,
+            append_tag,
+            rewrite_tag,
+            is_rewrite: false,
+            header_done: false,
+            primary_cursor: 0,
+            matched_header_spec: false,
+            matched_end: None,
+        }
+    }
+}
+
+impl SpeculativeDrafter for PromptLookupDrafter<'_> {
+    fn propose(
+        &mut self,
+        out_ids: &[i32],
+        next_tok: i32,
+        max_draft: usize,
+    ) -> Result<Vec<i32>, VoiceError> {
+        let mut with_anchor = Vec::with_capacity(out_ids.len() + 1);
+        with_anchor.extend_from_slice(out_ids);
+        with_anchor.push(next_tok);
+
+        let mut just_finished_header = false;
+        if !self.header_done {
+            if !self.append_tag.is_empty() && with_anchor == self.append_tag {
+                self.header_done = true;
+                self.is_rewrite = false;
+                just_finished_header = true;
+                self.primary_cursor = 0;
+            } else if !self.rewrite_tag.is_empty() && with_anchor == self.rewrite_tag {
+                self.header_done = true;
+                self.is_rewrite = true;
+                just_finished_header = true;
+                self.primary_cursor = 0;
+            } else if with_anchor.len() >= self.append_tag.len().max(self.rewrite_tag.len()) + 2 {
+                self.header_done = true;
+            }
+        }
+
+        self.matched_header_spec = false;
+        self.matched_end = None;
+        if max_draft == 0 {
+            return Ok(Vec::new());
+        }
+
+        if !self.header_done
+            && !self.append_tag.is_empty()
+            && with_anchor.len() < self.append_tag.len()
+            && self.append_tag.starts_with(&with_anchor)
+        {
+            self.matched_header_spec = true;
+            let rem_hdr = &self.append_tag[with_anchor.len()..];
+            let mut buf = Vec::with_capacity(max_draft);
+            let hdr_take = rem_hdr.len().min(max_draft);
+            buf.extend_from_slice(&rem_hdr[..hdr_take]);
+            let body_room = max_draft.saturating_sub(buf.len());
+            buf.extend_from_slice(&self.draft_ids[..self.draft_ids.len().min(body_room)]);
+            return Ok(buf);
+        }
+
+        if !self.header_done
+            && !self.rewrite_tag.is_empty()
+            && with_anchor.len() < self.rewrite_tag.len()
+            && self.rewrite_tag.starts_with(&with_anchor)
+        {
+            self.matched_header_spec = true;
+            let rem_hdr = &self.rewrite_tag[with_anchor.len()..];
+            let mut buf = Vec::with_capacity(max_draft);
+            let hdr_take = rem_hdr.len().min(max_draft);
+            buf.extend_from_slice(&rem_hdr[..hdr_take]);
+            let body_room = max_draft.saturating_sub(buf.len());
+            let primary = if self.prev_ids.is_empty() {
+                self.draft_ids
+            } else {
+                self.prev_ids
+            };
+            buf.extend_from_slice(&primary[..primary.len().min(body_room)]);
+            return Ok(buf);
+        }
+
+        if just_finished_header {
+            let primary = if self.is_rewrite && !self.prev_ids.is_empty() {
+                self.prev_ids
+            } else {
+                self.draft_ids
+            };
+            let take = primary.len().min(max_draft);
+            self.matched_end = Some(0);
+            return Ok(primary[..take].to_vec());
+        }
+
+        let (primary, secondary) = if self.is_rewrite {
+            (self.prev_ids, self.draft_ids)
+        } else {
+            (self.draft_ids, self.prev_ids)
+        };
+        let (draft, matched_end) = lookup_prompt_draft(
+            primary,
+            secondary,
+            &with_anchor,
+            self.primary_cursor,
+            max_draft,
+        );
+        self.matched_end = matched_end;
+        Ok(draft)
+    }
+
+    fn on_verify_result(
+        &mut self,
+        out_ids: &[i32],
+        _spec_draft: &[i32],
+        accepted: usize,
+        _matched_all: bool,
+        _next_tok: i32,
+        _verified_hidden: Option<&Array>,
+    ) -> Result<(), VoiceError> {
+        if self.matched_header_spec && !self.header_done {
+            if !self.append_tag.is_empty() && out_ids.starts_with(&self.append_tag) {
+                self.header_done = true;
+                self.is_rewrite = false;
+                self.primary_cursor = out_ids.len() - self.append_tag.len();
+            } else if !self.rewrite_tag.is_empty() && out_ids.starts_with(&self.rewrite_tag) {
+                self.header_done = true;
+                self.is_rewrite = true;
+                self.primary_cursor = out_ids.len() - self.rewrite_tag.len();
+            }
+        }
+        if let Some(start_pos) = self.matched_end
+            && accepted > 0
+        {
+            self.primary_cursor = start_pos + accepted;
+        }
+        Ok(())
+    }
+}
+
+/// Number of tokens drafted per verification pass by [`EagleVoiceDrafter`] (`v0.24` 2L EAGLE-3
+/// achieves `2.744 tok/verify` at `K = 4`).
+const EAGLE_DRAFT_K: usize = 4;
+
+/// Lossless 1L/2L `EAGLE-3` speculative drafter for Pass 1 acoustic transcription powered by
+/// [`chime_mlx::EagleDraftHead`] with O(1) KV cache rewind on verification divergence.
+struct EagleVoiceDrafter<'a> {
+    engine: &'a Qwen3AsrEngine,
+    eagle: &'a EagleDraftHead,
+    kv: EagleKvState,
+    committed_kv_len: i32,
+    pending_h: Option<Array>,
+    pending_tok_emb: Option<Array>,
+}
+
+impl<'a> EagleVoiceDrafter<'a> {
+    fn new(
+        engine: &'a Qwen3AsrEngine,
+        eagle: &'a EagleDraftHead,
+        prefill_normed_h: Array,
+        prefill_embeds: &Array,
+        first_tok: i32,
+    ) -> Result<Self, VoiceError> {
+        let p_len = prefill_normed_h.shape()[1];
+        let first_arr = Array::from_slice(&[first_tok], &[1]);
+        let first_emb = engine.embed.lookup_ids(&first_arr)?;
+        let first_emb_3d = first_emb
+            .reshape(&[1, 1, first_emb.shape()[1]])
+            .map_err(|e| VoiceError::Mlx(format!("eagle first emb reshape failed: {e}")))?;
+
+        let shifted_emb = if p_len > 1 {
+            let tail = prefill_embeds
+                .try_index((.., 1..p_len, ..))
+                .map_err(|e| VoiceError::Mlx(format!("eagle prefill tail slice failed: {e}")))?;
+            let tail_cast = if tail.dtype() == first_emb_3d.dtype() {
+                tail
+            } else {
+                tail.as_dtype(first_emb_3d.dtype())
+                    .map_err(|e| VoiceError::Mlx(format!("eagle tail cast failed: {e}")))?
+            };
+            concatenate(&[&tail_cast, &first_emb_3d], 1)
+                .map_err(|e| VoiceError::Mlx(format!("eagle prefill concat failed: {e}")))?
+        } else {
+            first_emb_3d
+        };
+
+        Ok(Self {
+            engine,
+            eagle,
+            kv: eagle.new_kv_state(),
+            committed_kv_len: 0,
+            pending_h: Some(prefill_normed_h),
+            pending_tok_emb: Some(shifted_emb),
+        })
+    }
+}
+
+impl SpeculativeDrafter for EagleVoiceDrafter<'_> {
+    fn needs_hidden(&self) -> bool {
+        true
+    }
+
+    fn propose(
+        &mut self,
+        _out_ids: &[i32],
+        _next_tok: i32,
+        max_draft: usize,
+    ) -> Result<Vec<i32>, VoiceError> {
+        let k_target = max_draft.min(EAGLE_DRAFT_K);
+        if k_target == 0 {
+            return Ok(Vec::new());
+        }
+        let (Some(h_in), Some(e_in)) = (self.pending_h.take(), self.pending_tok_emb.take()) else {
+            return Ok(Vec::new());
+        };
+
+        // Sync EAGLE KV with all newly committed true backbone hidden states first.
+        let mut h_hat = self.eagle.step_draft(&h_in, &e_in, &mut self.kv)?;
+        self.committed_kv_len = self.kv.offset();
+
+        let mut draft = Vec::with_capacity(k_target);
+        for step in 0..k_target {
+            let tok_arr = self.engine.project_argmax_scalar(&h_hat)?;
+            eval([&tok_arr])
+                .map_err(|e| VoiceError::Mlx(format!("eagle draft argmax eval failed: {e}")))?;
+            let tid = tok_arr.item_cast::<i32>();
+            draft.push(tid);
+            if self.engine.cfg.eos_token_ids.contains(&tid) || step + 1 == k_target {
+                break;
+            }
+            let id_arr = Array::from_slice(&[tid], &[1]);
+            let emb = self.engine.embed.lookup_ids(&id_arr)?;
+            let emb_3d = emb
+                .reshape(&[1, 1, emb.shape()[1]])
+                .map_err(|e| VoiceError::Mlx(format!("eagle rollout emb reshape failed: {e}")))?;
+            h_hat = self.eagle.step_draft(&h_hat, &emb_3d, &mut self.kv)?;
+        }
+        Ok(draft)
+    }
+
+    fn on_verify_result(
+        &mut self,
+        _out_ids: &[i32],
+        spec_draft: &[i32],
+        accepted: usize,
+        _matched_all: bool,
+        next_tok: i32,
+        verified_hidden: Option<&Array>,
+    ) -> Result<(), VoiceError> {
+        // Rewind EAGLE KV back to last committed backbone position (O(1) buffer view).
+        self.kv.truncate(self.committed_kv_len);
+        let Some(vh) = verified_hidden else {
+            return Ok(());
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let keep_len = (accepted + 1) as i32;
+        let true_h = vh
+            .try_index((.., ..keep_len, ..))
+            .map_err(|e| VoiceError::Mlx(format!("eagle true_h slice failed: {e}")))?;
+
+        let mut true_toks = Vec::with_capacity(accepted + 1);
+        true_toks.extend_from_slice(&spec_draft[..accepted]);
+        true_toks.push(next_tok);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let id_arr = Array::from_slice(&true_toks, &[true_toks.len() as i32]);
+        let emb = self.engine.embed.lookup_ids(&id_arr)?;
+        let es = emb.shape();
+        let true_emb = emb
+            .reshape(&[1, es[0], es[1]])
+            .map_err(|e| VoiceError::Mlx(format!("eagle true_emb reshape failed: {e}")))?;
+
+        self.pending_h = Some(true_h);
+        self.pending_tok_emb = Some(true_emb);
+        Ok(())
+    }
+}
+
+/// Warp-aligned speculative verification window (`1` anchor token + up to `7` draft tokens =
+/// `L = 8`), matching Apple Silicon MLX's fast `M <= 8` `qmv` matrix-vector kernel for both
+/// 4-bit decoder layers and the 8-bit `120k` `lm_head`.
+const MAX_SPEC_DRAFT: usize = 7;
+const SPEC_VERIFY_LEN: usize = MAX_SPEC_DRAFT + 1;
+
+/// Packs `[next_tok, draft...]` into a fixed verification shape (`L = 1` or `L = 8`) to prevent
+/// Metal JIT pipeline recompilation across varying draft lengths.
+fn pack_spec_verify_ids(next_tok: i32, draft: &[i32]) -> Vec<i32> {
+    let k = draft.len();
+    if k == 0 {
+        return vec![next_tok];
+    }
+    let mut v = vec![0_i32; SPEC_VERIFY_LEN];
+    v[0] = next_tok;
+    v[1..=k].copy_from_slice(draft);
+    v
 }
 
 /// Searches `primary` forward from `cursor` (then wrapping around, then `secondary`) for the
@@ -1782,120 +2373,6 @@ fn lookup_prompt_draft(
         }
     }
     (Vec::new(), None)
-}
-
-/// Chunked pre-allocated KV cache (`256`-token growth step) eliminating per-token `concatenate`
-/// buffer copies across all 28 decoder layers.
-struct KvCache {
-    keys: Option<Array>,
-    values: Option<Array>,
-    offset: i32,
-}
-
-impl KvCache {
-    const STEP: i32 = 256;
-
-    const fn new() -> Self {
-        Self {
-            keys: None,
-            values: None,
-            offset: 0,
-        }
-    }
-
-    const fn truncate(&mut self, new_offset: i32) {
-        if new_offset < self.offset {
-            self.offset = new_offset;
-        }
-    }
-
-    fn update_and_fetch(
-        &mut self,
-        new_k: &Array,
-        new_v: &Array,
-    ) -> Result<(Array, Array), VoiceError> {
-        let shape = new_k.shape();
-        let (b, n_kv, l, head_dim) = (shape[0], shape[1], shape[2], shape[3]);
-        let prev = self.offset;
-        let next = prev + l;
-
-        let needs_grow = self.keys.as_ref().is_none_or(|k| next > k.shape()[2]);
-        if needs_grow {
-            let n_steps = (Self::STEP + next - 1) / Self::STEP;
-            let cap = n_steps * Self::STEP;
-            let mut k_buf = zeros::<f32>(&[b, n_kv, cap, head_dim])
-                .and_then(|a| a.as_dtype(new_k.dtype()))
-                .map_err(|e| VoiceError::Mlx(format!("kv k alloc failed: {e}")))?;
-            let mut v_buf = zeros::<f32>(&[b, n_kv, cap, head_dim])
-                .and_then(|a| a.as_dtype(new_v.dtype()))
-                .map_err(|e| VoiceError::Mlx(format!("kv v alloc failed: {e}")))?;
-            if let (Some(old_k), Some(old_v)) = (&self.keys, &self.values)
-                && prev > 0
-            {
-                let prev_keys = old_k
-                    .try_index((.., .., ..prev, ..))
-                    .map_err(|e| VoiceError::Mlx(format!("kv k copy slice failed: {e}")))?;
-                let prev_vals = old_v
-                    .try_index((.., .., ..prev, ..))
-                    .map_err(|e| VoiceError::Mlx(format!("kv v copy slice failed: {e}")))?;
-                k_buf
-                    .try_index_mut((.., .., ..prev, ..), prev_keys)
-                    .map_err(|e| VoiceError::Mlx(format!("kv k copy write failed: {e}")))?;
-                v_buf
-                    .try_index_mut((.., .., ..prev, ..), prev_vals)
-                    .map_err(|e| VoiceError::Mlx(format!("kv v copy write failed: {e}")))?;
-            }
-            self.keys = Some(k_buf);
-            self.values = Some(v_buf);
-        }
-
-        if let (Some(k_buf), Some(v_buf)) = (&mut self.keys, &mut self.values) {
-            k_buf
-                .try_index_mut((.., .., prev..next, ..), new_k)
-                .map_err(|e| VoiceError::Mlx(format!("kv k update failed: {e}")))?;
-            v_buf
-                .try_index_mut((.., .., prev..next, ..), new_v)
-                .map_err(|e| VoiceError::Mlx(format!("kv v update failed: {e}")))?;
-            self.offset = next;
-            let k_view = k_buf
-                .try_index((.., .., ..next, ..))
-                .map_err(|e| VoiceError::Mlx(format!("kv k view failed: {e}")))?;
-            let v_view = v_buf
-                .try_index((.., .., ..next, ..))
-                .map_err(|e| VoiceError::Mlx(format!("kv v view failed: {e}")))?;
-            Ok((k_view, v_view))
-        } else {
-            Err(VoiceError::Mlx("kv cache uninitialized".into()))
-        }
-    }
-}
-
-fn configure_mlx_metallib(model_dir: &Path) {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let bundle_resources_metallib = exe_dir
-        .as_ref()
-        .and_then(|d| d.parent())
-        .map(|c| c.join("Resources").join("mlx.metallib"));
-    let exe_sibling_metallib = exe_dir.map(|d| d.join("mlx.metallib"));
-
-    for candidate in [
-        bundle_resources_metallib,
-        exe_sibling_metallib,
-        Some(model_dir.join("mlx.metallib")),
-        model_dir.parent().map(|p| p.join("mlx.metallib")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if candidate.is_file()
-            && let Some(path_str) = candidate.to_str()
-        {
-            let _ = mlx_rs::metal::set_metallib_path(path_str);
-            break;
-        }
-    }
 }
 
 fn longest_common_prefix(a: &[i32], b: &[i32]) -> usize {
@@ -1944,12 +2421,6 @@ fn is_suspicious_asr_output(
         .map_or(out_ids.len(), |pos| out_ids.len().saturating_sub(pos + 1));
     let max_plausible = (pcm_len * 10 / 16_000).saturating_add(18);
     text_tokens > max_plausible
-}
-
-fn take_tensor(raw: &mut HashMap<String, Array>, key: &str) -> Result<Array, VoiceError> {
-    raw.remove(key).ok_or_else(|| {
-        VoiceError::InvalidPack(format!("missing tensor `{key}` in model.safetensors"))
-    })
 }
 
 fn feat_out_len(input_len: usize) -> usize {
@@ -2088,8 +2559,8 @@ mod tests {
             .as_dtype(Dtype::Float16)?;
         let a_t = Array::from_slice(&[1.0_f32, 1.0, 1.0], &[3, 1]).as_dtype(Dtype::Float16)?;
         let b_t_scaled = Array::from_slice(&[1.0_f32, -1.0], &[1, 2]).as_dtype(Dtype::Float16)?;
-        let lin = LinearWeight::Dense {
-            weight_t: w_t,
+        let lin = LinearWeight {
+            inner: Linear::Dense { weight_t: w_t },
             bias: None,
             loras: vec![LoraOverlay { a_t, b_t_scaled }],
         };
@@ -2100,5 +2571,24 @@ mod tests {
         assert!((vals[0] - 11.0).abs() < 1e-2, "got {vals:?}");
         assert!((vals[1] - (-6.0)).abs() < 1e-2, "got {vals:?}");
         Ok(())
+    }
+
+    #[test]
+    fn test_preview_cancel_and_spec_verify_packing() {
+        let generation = AtomicU64::new(4);
+        let tok = PreviewCancel::new(&generation, 4);
+        assert!(!tok.is_cancelled());
+        generation.fetch_add(1, Ordering::Release);
+        assert!(tok.is_cancelled());
+
+        assert_eq!(pack_spec_verify_ids(42, &[]), vec![42]);
+        assert_eq!(
+            pack_spec_verify_ids(42, &[10, 20, 30]),
+            vec![42, 10, 20, 30, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            pack_spec_verify_ids(1, &[2, 3, 4, 5, 6, 7, 8]),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
 }

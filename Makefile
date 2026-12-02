@@ -22,7 +22,10 @@ BASE_MODEL_VERSION ?= 0.17.1
 BASE_MODEL_RELEASE_TAG ?= v0.19.2
 PACKS_VERSION ?= 0.17.1
 PACKS_RELEASE_TAG ?= v0.17.1
-VOICE_MODEL_VERSION ?= 0.21.0
+VOICE_MODEL_VERSION ?= 0.23.0
+VOICE_PRO_PACK_ID ?= pro-1.7b-a4e8d4-g64
+VOICE_EDIT_TAGGER_VERSION ?= 0.25.0
+VOICE_EDIT_TAGGER_ZIP := chime-voice-edit-tagger-v$(VOICE_EDIT_TAGGER_VERSION).zip
 APP_LITE_BUNDLE := $(DIST_DIR)/lite/Chime.app
 CARGO_TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
 JIEBA_DICT := $(shell ls -1 $(HOME)/.cargo/registry/src/*/jieba-rs-*/src/data/dict.txt 2>/dev/null | tail -n 1)
@@ -46,7 +49,7 @@ else \
 fi
 endef
 
-.PHONY: build test lint fmt build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv clean
+.PHONY: build test lint fmt gate build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
 
 build:
 	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --workspace --all-targets
@@ -60,6 +63,9 @@ lint:
 
 fmt:
 	@cargo +nightly fmt --all
+
+gate:
+	@python3 tools/local_regression_gate.py --with-rust-tests --max-wavs 8
 
 build-models:
 	@if [ ! -f "$(BASE_NEURAL_DIR)/model.safetensors" ] || [ ! -f "$(NGRAMS_TSV)" ] || [ ! -f "$(MULTI_LEX_TSV)" ]; then \
@@ -155,6 +161,7 @@ macos-bundle: build-core-dict build-icons swift-build
 	@cp "$(MENU_ICON_PDF)" "$(APP_BUNDLE)/Contents/Resources/menu_icon.pdf"
 	@cp "$(APP_ICON_ICNS)" "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"
 	@cp "$(CORE_DICT)" "$(APP_BUNDLE)/Contents/Resources/core.imedict"
+	@cp macos/Resources/vad_causal_mel_fp16.safetensors "$(APP_BUNDLE)/Contents/Resources/vad_causal_mel_fp16.safetensors"
 	@cp -R "$(BASE_NEURAL_DIR)" "$(APP_BUNDLE)/Contents/Resources/neural"
 	@printf '{"version":"%s"}\n' "$(BASE_MODEL_VERSION)" > "$(APP_BUNDLE)/Contents/Resources/neural/version.json"
 	@cp NOTICE "$(APP_BUNDLE)/Contents/Resources/NOTICE"
@@ -261,7 +268,7 @@ define build-installer-pkg
 endef
 
 define write-releases-manifest
-	@python3 -c 'import hashlib, json, pathlib; mp = pathlib.Path("site/releases-manifest.json"); prev = json.loads(mp.read_text()) if mp.is_file() else {}; sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip()); ln = "Chime-app-v$(VERSION)-macos-arm64.zip"; lp = pathlib.Path("$(RELEASE_DIR)") / ln; bn = "chime-base-model-v$(BASE_MODEL_VERSION).zip"; bp = pathlib.Path("$(RELEASE_DIR)") / bn; vn = "chime-voice-$(VOICE_PACK_ID).zip"; vp = pathlib.Path("$(RELEASE_DIR)") / vn; out = {"version": "$(VERSION)", "app_zip_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{ln}", "app_zip_sha256": sums[ln], "app_zip_bytes": lp.stat().st_size, "base_model_version": "$(BASE_MODEL_VERSION)", "base_model_url": f"https://github.com/tyrchen/chime/releases/download/$(BASE_MODEL_RELEASE_TAG)/{bn}", "base_model_sha256": sums.get(bn, prev.get("base_model_sha256", "")), "base_model_bytes": bp.stat().st_size if bp.is_file() else prev.get("base_model_bytes", 0), "packs_version": "$(PACKS_VERSION)", "packs_release_tag": "$(PACKS_RELEASE_TAG)", "pkg_sha256": sums["Chime-macos-arm64.pkg"], "zip_sha256": sums["Chime-macos-arm64.zip"], "classics_sha256": sums["classics-poetry.imepack.zip"], "tech_sha256": sums["tech-developer.imepack.zip"], "voice_model_version": "$(VOICE_MODEL_VERSION)" if vp.is_file() else prev.get("voice_model_version", "$(VOICE_MODEL_VERSION)")}; (out.update({"voice_pack_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{vn}", "voice_pack_sha256": sums.get(vn, hashlib.sha256(vp.read_bytes()).hexdigest()), "voice_pack_bytes": vp.stat().st_size}) if vp.is_file() else [out.__setitem__(k, prev[k]) for k in ("voice_pack_url", "voice_pack_sha256", "voice_pack_bytes") if k in prev]); mp.write_text(json.dumps(out, indent=2) + "\n")'
+	@python3 -c 'import hashlib, json, pathlib; mp = pathlib.Path("site/releases-manifest.json"); prev = json.loads(mp.read_text()) if mp.is_file() else {}; sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip()); ln = "Chime-app-v$(VERSION)-macos-arm64.zip"; lp = pathlib.Path("$(RELEASE_DIR)") / ln; bn = "chime-base-model-v$(BASE_MODEL_VERSION).zip"; bp = pathlib.Path("$(RELEASE_DIR)") / bn; vn = "chime-voice-$(VOICE_PACK_ID).zip"; vp = pathlib.Path("$(RELEASE_DIR)") / vn; vpn = "chime-voice-$(VOICE_PRO_PACK_ID).zip"; vpp = pathlib.Path("$(RELEASE_DIR)") / vpn; etn = "$(VOICE_EDIT_TAGGER_ZIP)"; etp = pathlib.Path("$(RELEASE_DIR)") / etn; voice_bump = "$(VOICE_MODEL_VERSION)" == "$(VERSION)"; edit_tagger_bump = "$(VOICE_EDIT_TAGGER_VERSION)" == "$(VERSION)"; out = {"version": "$(VERSION)", "app_zip_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{ln}", "app_zip_sha256": sums[ln], "app_zip_bytes": lp.stat().st_size, "base_model_version": "$(BASE_MODEL_VERSION)", "base_model_url": f"https://github.com/tyrchen/chime/releases/download/$(BASE_MODEL_RELEASE_TAG)/{bn}", "base_model_sha256": sums.get(bn, prev.get("base_model_sha256", "")), "base_model_bytes": bp.stat().st_size if bp.is_file() else prev.get("base_model_bytes", 0), "packs_version": "$(PACKS_VERSION)", "packs_release_tag": "$(PACKS_RELEASE_TAG)", "pkg_sha256": sums["Chime-macos-arm64.pkg"], "zip_sha256": sums["Chime-macos-arm64.zip"], "classics_sha256": sums["classics-poetry.imepack.zip"], "tech_sha256": sums["tech-developer.imepack.zip"], "voice_model_version": "$(VOICE_MODEL_VERSION)" if (voice_bump and vp.is_file()) else prev.get("voice_model_version", "$(VOICE_MODEL_VERSION)")}; (out.update({"voice_pack_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{vn}", "voice_pack_sha256": sums.get(vn, hashlib.sha256(vp.read_bytes()).hexdigest()), "voice_pack_bytes": vp.stat().st_size}) if (voice_bump and vp.is_file()) else [out.__setitem__(k, prev[k]) for k in ("voice_pack_url", "voice_pack_sha256", "voice_pack_bytes") if k in prev]); (out.update({"voice_pro_pack_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{vpn}", "voice_pro_pack_sha256": sums.get(vpn, hashlib.sha256(vpp.read_bytes()).hexdigest()), "voice_pro_pack_bytes": vpp.stat().st_size}) if (voice_bump and vpp.is_file()) else [out.__setitem__(k, prev[k]) for k in ("voice_pro_pack_url", "voice_pro_pack_sha256", "voice_pro_pack_bytes") if k in prev]); (out.update({"voice_edit_tagger_version": "$(VOICE_EDIT_TAGGER_VERSION)", "voice_edit_tagger_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{etn}", "voice_edit_tagger_sha256": sums.get(etn, hashlib.sha256(etp.read_bytes()).hexdigest()), "voice_edit_tagger_bytes": etp.stat().st_size}) if (edit_tagger_bump and etp.is_file()) else [out.__setitem__(k, prev[k]) for k in ("voice_edit_tagger_version", "voice_edit_tagger_url", "voice_edit_tagger_sha256", "voice_edit_tagger_bytes") if k in prev]); mp.write_text(json.dumps(out, indent=2) + "\n")'
 endef
 
 release-artifacts: macos-lite-bundle build-base-model-archive build-public-packs
@@ -282,6 +289,9 @@ release-artifacts: macos-lite-bundle build-base-model-archive build-public-packs
 		"chime-base-model-v$(BASE_MODEL_VERSION).zip" \
 		"classics-poetry.imepack.zip" \
 		"tech-developer.imepack.zip" > SHA256SUMS.txt
+	@cd "$(RELEASE_DIR)" && for vf in "chime-voice-$(VOICE_PACK_ID).zip" "chime-voice-$(VOICE_PRO_PACK_ID).zip" "$(VOICE_EDIT_TAGGER_ZIP)"; do \
+		if [ -f "$$vf" ]; then shasum -a 256 "$$vf" >> SHA256SUMS.txt; fi; \
+	done
 	$(call write-releases-manifest)
 	@echo "Packaged release artifacts in $(RELEASE_DIR):"
 	@ls -lh "$(RELEASE_DIR)"
@@ -330,6 +340,9 @@ release-notarize: macos-lite-bundle build-base-model-archive build-public-packs
 		"chime-base-model-v$(BASE_MODEL_VERSION).zip" \
 		"classics-poetry.imepack.zip" \
 		"tech-developer.imepack.zip" > SHA256SUMS.txt
+	@cd "$(RELEASE_DIR)" && for vf in "chime-voice-$(VOICE_PACK_ID).zip" "chime-voice-$(VOICE_PRO_PACK_ID).zip" "$(VOICE_EDIT_TAGGER_ZIP)"; do \
+		if [ -f "$$vf" ]; then shasum -a 256 "$$vf" >> SHA256SUMS.txt; fi; \
+	done
 	$(call write-releases-manifest)
 	@echo "Successfully signed, notarized, and stapled all Chime v$(VERSION) release artifacts!"
 	@cat "$(RELEASE_DIR)/SHA256SUMS.txt"
@@ -444,6 +457,10 @@ paper-arxiv: paper
 	@rm -f paper/_export_fig1.typ paper/_export_fig2.typ paper/_export_fig3.typ paper/_export_fig4.typ paper/_export_fig5.typ
 	@cd paper/arxiv && COPYFILE_DISABLE=1 tar -czf chime-arxiv-source.tar.gz 00README.json main.tex main.bbl fig1_architecture.pdf fig2_scaling.pdf fig3_qat_heads.pdf fig4_evolution.pdf fig5_voice_deliver.pdf
 	@echo "Packaged paper/arxiv/chime-arxiv-source.tar.gz"
+
+homebrew-cask:
+	@python3 tools/generate_homebrew_cask.py
+	@echo "Generated packaging/homebrew/Casks/chime.rb"
 
 clean:
 	@cargo clean

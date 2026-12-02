@@ -945,6 +945,9 @@ public final class ChimeVoiceController {
             chime_voice_stop(handle)
         }
         phase = .finishing
+        // Immediately wake the polling loop at 4 ms cadence instead of sleeping out the remainder
+        // of the 33 ms `.recording` interval (saves up to 33 ms on every key-up).
+        startPolling()
     }
 
     private func cancelSession() {
@@ -1241,14 +1244,22 @@ public final class ChimeVoiceController {
                     ChimeEngineBridge.shared.recordVoiceCommit(controllerKey: targetKey, committed: full)
                 }
 
-                // Maintain a rolling 1-3 sentence intact buffer (<= 160 UTF-16 chars) so `[REWRITE]`
-                // naturally supports partial rollback ("最后那句不要了" / "从XX开始不要") across
-                // consecutive sentences without flicker!
+                // Scope `lastVoiceCommit` strictly to the current utterance (only concatenating
+                // onto `prev` when `prev` was an incomplete mid-sentence fragment without terminal
+                // punctuation, e.g. a quick pause continuation). Merging across completed sentences
+                // bloats `prev_commit` with unrelated topics and can double stale text (#143/#144).
                 if priorCommitted.isEmpty, let targetKey {
                     let afterSel = client.selectedRange()
+                    let prevEndsSentence: Bool = {
+                        guard let lastCh = prevCommit?.text.trimmingCharacters(in: .whitespacesAndNewlines).last else {
+                            return true
+                        }
+                        return "。？！.?!".contains(lastCh)
+                    }()
                     let rollingText: String = if let prev = prevCommit,
                         selectedBefore == nil,
-                        prev.utf16Length + committed.utf16.count <= 160
+                        !prevEndsSentence,
+                        prev.utf16Length + committed.utf16.count <= 120
                     {
                         prev.text + committed
                     } else {
@@ -1321,7 +1332,7 @@ public final class ChimeVoiceController {
         pollTask?.cancel()
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                let intervalMs = self?.phase == .finishing ? 8 : 33
+                let intervalMs = self?.phase == .finishing ? 4 : 33
                 try? await Task.sleep(for: .milliseconds(intervalMs))
                 guard let self, !Task.isCancelled else { return }
                 if !self.tick() {

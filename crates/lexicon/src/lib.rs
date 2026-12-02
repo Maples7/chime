@@ -83,15 +83,111 @@ pub enum EnglishEditKind {
     GeminateShift,
 }
 
+/// Owned 2-string map key supporting zero-allocation borrowed `(&str, &str)` lookups via
+/// [`PairKeyRef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PairKey(pub(crate) String, pub(crate) String);
+
+pub(crate) trait PairKeyRef {
+    fn as_pair(&self) -> (&str, &str);
+}
+
+impl PairKeyRef for PairKey {
+    fn as_pair(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl PairKeyRef for (&str, &str) {
+    fn as_pair(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl std::hash::Hash for dyn PairKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_pair().hash(state);
+    }
+}
+
+impl PartialEq for dyn PairKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_pair() == other.as_pair()
+    }
+}
+
+impl Eq for dyn PairKeyRef + '_ {}
+
+impl std::hash::Hash for PairKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn PairKeyRef).hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PairKeyRef + 'a> for PairKey {
+    fn borrow(&self) -> &(dyn PairKeyRef + 'a) {
+        self
+    }
+}
+
+/// Owned 3-string map key supporting zero-allocation borrowed `(&str, &str, &str)` lookups via
+/// [`TripleKeyRef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TripleKey(pub(crate) String, pub(crate) String, pub(crate) String);
+
+pub(crate) trait TripleKeyRef {
+    fn as_triple(&self) -> (&str, &str, &str);
+}
+
+impl TripleKeyRef for TripleKey {
+    fn as_triple(&self) -> (&str, &str, &str) {
+        (&self.0, &self.1, &self.2)
+    }
+}
+
+impl TripleKeyRef for (&str, &str, &str) {
+    fn as_triple(&self) -> (&str, &str, &str) {
+        *self
+    }
+}
+
+impl std::hash::Hash for dyn TripleKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_triple().hash(state);
+    }
+}
+
+impl PartialEq for dyn TripleKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_triple() == other.as_triple()
+    }
+}
+
+impl Eq for dyn TripleKeyRef + '_ {}
+
+impl std::hash::Hash for TripleKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn TripleKeyRef).hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn TripleKeyRef + 'a> for TripleKey {
+    fn borrow(&self) -> &(dyn TripleKeyRef + 'a) {
+        self
+    }
+}
+
 /// Layered lexicon combining zero-copy `mmap` `.imedict` packs with a mutable dynamic overlay.
 #[derive(Debug, Default)]
 pub struct Lexicon {
     pub(crate) compiled_layers: Vec<CompiledDict>,
     pub(crate) exact_map: HashMap<SmallVec<[SyllableId; 4]>, Vec<WordEntry>>,
+    /// Proper prefixes of keys in `exact_map` for O(1) [`Self::has_longer_pinyin_prefix`].
+    pub(crate) exact_prefixes: std::collections::HashSet<SmallVec<[SyllableId; 4]>>,
     pub(crate) skeleton_map: HashMap<String, Vec<WordEntry>>,
     pub(crate) english_casing: HashMap<String, WordEntry>,
-    pub(crate) bigram_boosts: HashMap<(String, String), f32>,
-    pub(crate) trigram_boosts: HashMap<(String, String, String), f32>,
+    pub(crate) bigram_boosts: HashMap<PairKey, f32>,
+    pub(crate) trigram_boosts: HashMap<TripleKey, f32>,
     pub(crate) continuations: HashMap<String, String>,
 }
 
@@ -183,6 +279,10 @@ impl Lexicon {
             }
         }
 
+        for prefix_len in 1..ids.len() {
+            self.exact_prefixes
+                .insert(SmallVec::from_slice(&ids[..prefix_len]));
+        }
         let bucket = self.exact_map.entry(ids).or_default();
         Self::upsert_sorted(bucket, &entry);
         true
@@ -253,7 +353,7 @@ impl Lexicon {
         bonus: f32,
     ) {
         self.bigram_boosts
-            .insert((left_word.into(), right_word.into()), bonus);
+            .insert(PairKey(left_word.into(), right_word.into()), bonus);
     }
 
     /// Inserts a contextual trigram transition bonus `log P(w3 | w1, w2)` boost.
@@ -265,7 +365,7 @@ impl Lexicon {
         bonus: f32,
     ) {
         self.trigram_boosts
-            .insert((w1.into(), w2.into(), w3.into()), bonus);
+            .insert(TripleKey(w1.into(), w2.into(), w3.into()), bonus);
     }
 
     /// Loads newline-delimited N-gram TSV rows (`2\tprev\tnext\tbonus` or `3\tw1\tw2\tw3\tbonus`).
@@ -370,15 +470,35 @@ impl Lexicon {
             }
         };
 
-        let chars: Vec<char> = trimmed.chars().collect();
-        let max_tail = chars.len().min(20);
-        for span in (3..=max_tail).rev() {
-            let suffix: String = chars[chars.len() - span..].iter().collect();
-            if let Some(cont) = self.lookup_continuation_raw(&suffix) {
+        let mut tail_starts: SmallVec<[usize; 20]> = SmallVec::new();
+        for (byte_idx, _) in trimmed.char_indices().rev().take(20) {
+            tail_starts.push(byte_idx);
+        }
+        for &byte_idx in tail_starts.iter().skip(2).rev() {
+            if let Some(cont) = self.lookup_continuation_raw(&trimmed[byte_idx..]) {
                 return Some(format_cont(cont));
             }
         }
         None
+    }
+
+    /// Deduplicates `raw` by surface (keeping max `log_prob`), sorts once descending, and truncates
+    /// to `limit` in O(K log K) instead of O(K^2 log K) per-push re-sorting.
+    fn merge_dedup_sorted(raw: Vec<WordEntry>, limit: usize) -> Vec<WordEntry> {
+        let mut out: Vec<WordEntry> = Vec::with_capacity(raw.len());
+        for entry in raw {
+            if let Some(existing) = out.iter_mut().find(|w| w.surface == entry.surface) {
+                if entry.log_prob > existing.log_prob {
+                    existing.log_prob = entry.log_prob;
+                }
+                existing.is_tech_term |= entry.is_tech_term;
+            } else {
+                out.push(entry);
+            }
+        }
+        out.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+        out.truncate(limit);
+        out
     }
 
     /// Queries both the mutable overlay and all mounted `mmap` `.imedict` layers for `syllables`.
@@ -397,7 +517,7 @@ impl Lexicon {
     ) -> Vec<WordEntry> {
         let overlay = self.exact_map.get(syllables);
         // Fast path: single compiled `mmap` layer with no dynamic overlay entry (already sorted &
-        // deduplicated inside `.imedict`, avoiding O(K^2) `upsert_sorted` and double `Vec` alloc!).
+        // deduplicated inside `.imedict`, avoiding double `Vec` alloc).
         if overlay.is_none() && self.compiled_layers.len() == 1 {
             let mut out = Vec::with_capacity(limit.min(12));
             self.compiled_layers[0].lookup_exact_into(syllables, limit, &mut out);
@@ -410,12 +530,7 @@ impl Lexicon {
         for layer in &self.compiled_layers {
             layer.lookup_exact_into(syllables, limit, &mut raw);
         }
-        let mut out = Vec::with_capacity(raw.len());
-        for entry in raw {
-            Self::upsert_sorted(&mut out, &entry);
-        }
-        out.truncate(limit);
-        out
+        Self::merge_dedup_sorted(raw, limit)
     }
 
     /// Returns true if any word or verse strictly longer than `prefix` starts with `prefix`.
@@ -424,16 +539,12 @@ impl Lexicon {
         if prefix.is_empty() {
             return false;
         }
-        if self
-            .compiled_layers
-            .iter()
-            .any(|l| l.has_longer_pinyin_prefix(prefix))
-        {
+        if self.exact_prefixes.contains(prefix) {
             return true;
         }
-        self.exact_map
-            .keys()
-            .any(|k| k.len() > prefix.len() && k.starts_with(prefix))
+        self.compiled_layers
+            .iter()
+            .any(|l| l.has_longer_pinyin_prefix(prefix))
     }
 
     /// Finds top Pinyin prefix completions (`query.len() >= 3`, e.g. `tianshengwocai` ->
@@ -443,42 +554,38 @@ impl Lexicon {
         if query.len() < 3 {
             return Vec::new();
         }
-        let mut raw: Vec<WordEntry> = self
-            .exact_map
-            .iter()
-            .filter(|(k, _)| k.len() > query.len() && k.starts_with(query))
-            .flat_map(|(_, v)| v.iter().take(2).cloned())
-            .collect();
+        let mut raw: Vec<WordEntry> = if self.exact_prefixes.contains(query) {
+            self.exact_map
+                .iter()
+                .filter(|(k, _)| k.len() > query.len() && k.starts_with(query))
+                .flat_map(|(_, v)| v.iter().take(2).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
         for layer in &self.compiled_layers {
             layer.complete_pinyin_prefix_into(query, limit, &mut raw);
         }
-        let mut out = Vec::with_capacity(raw.len());
-        for entry in raw {
-            Self::upsert_sorted(&mut out, &entry);
-        }
-        out.truncate(limit);
-        out
+        Self::merge_dedup_sorted(raw, limit)
     }
 
     /// Finds top high-frequency 2-syllable words starting with `first_syl` (`gen` -> `根据`,
     /// `根本`).
     #[must_use]
     pub fn complete_2syl_from_single(&self, first_syl: SyllableId, limit: usize) -> Vec<WordEntry> {
-        let mut raw: Vec<WordEntry> = self
-            .exact_map
-            .iter()
-            .filter(|(k, _)| k.len() == 2 && k[0] == first_syl)
-            .flat_map(|(_, v)| v.iter().filter(|w| w.log_prob >= -4.25).take(2).cloned())
-            .collect();
+        let mut raw: Vec<WordEntry> = if self.exact_prefixes.contains(&[first_syl][..]) {
+            self.exact_map
+                .iter()
+                .filter(|(k, _)| k.len() == 2 && k[0] == first_syl)
+                .flat_map(|(_, v)| v.iter().filter(|w| w.log_prob >= -4.25).take(2).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
         for layer in &self.compiled_layers {
             layer.complete_2syl_from_single_into(first_syl, limit, &mut raw);
         }
-        let mut out = Vec::with_capacity(raw.len());
-        for entry in raw {
-            Self::upsert_sorted(&mut out, &entry);
-        }
-        out.truncate(limit);
-        out
+        Self::merge_dedup_sorted(raw, limit)
     }
 
     /// Queries both the mutable overlay and all mounted `mmap` layers for an initial skeleton.
@@ -750,9 +857,8 @@ impl Lexicon {
     /// Returns the strongest contextual bigram transition bonus across overlay and `mmap` layers.
     #[must_use]
     pub fn bigram_bonus(&self, prev: &str, next: &str) -> f32 {
-        if let Some(&b) = self
-            .bigram_boosts
-            .get(&(prev.to_string(), next.to_string()))
+        if !self.bigram_boosts.is_empty()
+            && let Some(&b) = self.bigram_boosts.get(&(prev, next) as &dyn PairKeyRef)
         {
             return b;
         }
@@ -768,9 +874,10 @@ impl Lexicon {
     /// Returns the strongest contextual trigram transition bonus across overlay and `mmap` layers.
     #[must_use]
     pub fn trigram_bonus(&self, prev2: &str, prev1: &str, next: &str) -> f32 {
-        if let Some(&b) =
-            self.trigram_boosts
-                .get(&(prev2.to_string(), prev1.to_string(), next.to_string()))
+        if !self.trigram_boosts.is_empty()
+            && let Some(&b) = self
+                .trigram_boosts
+                .get(&(prev2, prev1, next) as &dyn TripleKeyRef)
         {
             return b;
         }

@@ -46,7 +46,7 @@
   #set par(justify: false, leading: 0.42em)
   #show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.89em)
   #grid(
-    columns: (0.98fr, 10pt, 1.48fr, 10pt, 1.50fr, 10pt, 0.94fr),
+    columns: (0.96fr, 9pt, 1.40fr, 9pt, 1.38fr, 9pt, 1.16fr),
     align: (left + horizon, center + horizon, left + horizon, center + horizon, left + horizon, center + horizon, left + horizon),
     arch-box(
       "1. Fast Path",
@@ -92,13 +92,13 @@
     text(size: 10pt, weight: "bold", fill: violet)[$arrow.r$],
     arch-box(
       "4. Unified Metal Runtime",
-      "Text + Voice Deliver",
+      "Text + 3 ms Voice",
       [
-        • Single-actor GPU execution\
-        • Keystroke preemption\
-        • `Qwen3-ASR` (`a4e8d4`, 470 MB)\
-        • Two-Pass Self-Deliver (`0 MB`)\
-        • 100% offline execution
+        • Fused QKV/GateUp (`-84` dispatches)\
+        • `78 KB` CPU `CausalMelVad v2`\
+        • `Qwen3-ASR` (`51K` vocab, `3/4`-bit)\
+        • `PreviewVerify` + `3 ms` EditTagger\
+        • 100% offline Apple Silicon
       ],
       emerald-soft,
       emerald,
@@ -114,7 +114,7 @@
   )[
     #set par(justify: true, leading: 0.42em)
     #text(size: 6.95pt, fill: ink)[
-      *Unified Mixed-Precision & Representation-Sharing Principle*: Across both 12-layer Tier-1 (`e8_l4`, 139.6 MB) and `Qwen3-ASR-0.6B` (`a4e8d4`, 470.0 MB after lossless 120K vocab pruning), protecting tied `embed_tokens/lm_head` at 8-bit while quantizing transformer blocks to 4-bit preserves rare-token fidelity. Reusing Tier-1's hidden state $h_t$ powers `EAGLE-1L` and `SmartPunct`, while reusing the resident 28L ASR decoder powers two-pass `mode: deliver` voice rewriting at *0 MB* extra RAM.
+      *Unified Mixed-Precision, Representation Sharing & Bounded Execution*: Across 12L Tier-1 (`e8_l4`, 139.6 MB) and 51.6K-vocab `Qwen3-ASR` (`0.6B` 486 MiB / `Pro 1.7B` `a4e6d3` 853 MiB), protecting tied embeddings while aggressively quantizing transformer blocks (3–4 bit) preserves rare-token fidelity. Reusing Tier-1's $h_t$ powers `EAGLE-1L` and `SmartPunct`; on voice, `78 KB` CPU `CausalMelVad v2`, lossless `PreviewVerify` Pass 1, and bounded `3.06 ms` `BidirEditTagger` (`74.4 MB`) plus `0 MB` AR `[REWRITE]` deliver zero-fabrication offline dictation.
     ]
   ]
 ]
@@ -625,7 +625,7 @@
   )
 }
 
-// ─── Figure 5: Same-Model Two-Pass Self-Deliver (Chime Deliver Protocol v1) ───
+// ─── Figure 5: End-to-End Offline Voice Pipeline (CausalMelVad v2 + Lossless Pass 1 + 3 ms BidirEditTagger) ───
 #let fig-voice-deliver() = block(
   width: 100%,
   stroke: 0.6pt + border-col,
@@ -636,48 +636,48 @@
   #set par(justify: false, leading: 0.42em)
   #show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.89em)
   #grid(
-    columns: (1.28fr, 10pt, 1.38fr, 10pt, 1.34fr),
+    columns: (1.28fr, 10pt, 1.42fr, 10pt, 1.30fr),
     align: (left + horizon, center + horizon, left + horizon, center + horizon, left + horizon),
     arch-box(
-      "Pass 1: Pure Acoustic Draft",
-      "18L AuT + 28L Dec · ~82 ms flush",
+      "Frontend + Pass 1 Acoustic",
+      "78 KB VAD + 51K ASR",
       [
-        • Input: 16 kHz PCM + compact `terms:`\
-        • *Strictly isolated* from `prev:` / prose\
-        • Zero silence echo (`SilEcho = 0/10`)\
-        • `LocalAgreement-2` `StreamCache`\
-        • Reused on flush (`2.09×` speedup)\
-        • Emits raw spoken draft (incl. >16 s rolls)
+        • `CausalMelVad v2` (CPU, `1.4–8.6 ms`)\
+        #h(6pt) trims dead air & `>900 ms` pauses\
+        • `0.6B` (486 MiB) / `Pro 1.7B` (`a4e6d3`)\
+        • Strictly isolated from `prev:` (`0/10` Sil.)\
+        • Live preview + *lossless `PreviewVerify`*\
+        #h(6pt) (`forced_len=0`, 100% cold-exact)
       ],
       teal-soft,
       teal,
     ),
     text(size: 10pt, weight: "bold", fill: teal)[$arrow.r$],
     arch-box(
-      "Pass 2: Self-Deliver (mode: deliver)",
-      "Same 28L Dec · 0 MB RAM · 22–65 ms",
+      "Pass 2: Bounded Edit-Tagging & AR",
+      "3.06 ms BidirTagger + 0 MB AR",
       [
-        • *Skips `AuT`* (text-only prefill + decode)\
-        • Full global view: `(terms, prev, draft)`\
-        • `prev`: 1–3 intact sentences ($<= 160$ UTF-16)\
-        • Holistic written polish & pause smoothing\
-        • Implicit restatement & hedge collapse\
-        • Hard-negative disagreement protection
+        • *Fast Path (`[APPEND]`/`[NOOP]`)*: 6L\
+        #h(6pt) `BidirEditTagger` (`74.4 MB`, *3.06 ms*)\
+        • Bounded `{KEEP, DEL, SUB_B, SUB_I}`\
+        #h(6pt) + 6 punct + bilinear RAG pointer\
+        • *Structural Non-Fabrication* (Prop. 2)\
+        • *Cross-Sent `[REWRITE]`*: `0 MB` AR + `PLD`
       ],
       violet-soft,
       violet,
     ),
     text(size: 10pt, weight: "bold", fill: violet)[$arrow.r$],
     arch-box(
-      "MECE 3-Action Client Commit",
-      "Zero-Flicker & Safety-Guarded",
+      "MECE Commit & Phonetic RAG",
+      "< 0.5 ms Cross-Lingual Loop",
       [
-        • `[APPEND]`: insert polished written text\
-        • `[REWRITE]`: minimal UTF-16 suffix diff\
-        #h(6pt) (entity fix, slot edit, rollback, delete)\
-        • `[NOOP]`: silent abort; `prev` untouched\
-        • Guard: `allow_rewrite=false` $arrow.r$ Append\
-        • Feeds entity diffs back to local store
+        • `[APPEND]`: bounded tag realization\
+        • `[REWRITE]`: minimal UTF-16 diff\
+        #h(6pt) (entity fix, slot edit, rollback)\
+        • `[NOOP]`: silent abort; `prev` intact\
+        • Cross-lingual skeleton RAG (`<0.5 ms`):\
+        #h(6pt) `第八个` $arrow.r$ `debug`, `四比特` $arrow.r$ `4-bit`
       ],
       emerald-soft,
       emerald,
@@ -693,7 +693,7 @@
   )[
     #set par(justify: true, leading: 0.42em)
     #text(size: 6.95pt, fill: ink)[
-      *Closed-Loop Offline Personal Voice Bias Memory*: Four zero-cloud signals continuously feed one local SQLite bias table (`terms:`): *(1)* `[REWRITE]` token-boundary entity diffs (`F1` $arrow.r$ `Fn`), *(2)* Selection-as-Replace overrides, *(3)* passive 20 s keyboard Backspace+retype phonetic repairs, and *(4)* pre-speech surrounding-document high-information entity extraction (`log P < -4.25` or OOV).
+      *Closed-Loop Offline Cross-Lingual Phonetic Memory*: Four zero-cloud signals populate a single local SQLite store indexed by Mandarin fuzzy syllables and English consonant skeletons (`< 0.5 ms`): *(1)* `[REWRITE]` entity diffs (`F1` $arrow.r$ `Fn`), *(2)* Selection-as-Replace overrides, *(3)* passive 20 s Backspace+retype phonetic repairs, and *(4)* pre-speech high-information document extraction (`log P < -4.25` or OOV).
     ]
   ]
 ]

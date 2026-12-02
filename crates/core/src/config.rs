@@ -32,6 +32,25 @@ pub enum CandidateLayout {
     Vertical,
 }
 
+/// Subtle, low-saturation visual color theme for the floating candidate panel and mode HUD.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateTheme {
+    /// Native macOS translucent vibrancy + system accent color (default).
+    #[default]
+    System,
+    /// Soft misty sky-blue (`雾蓝晴空`).
+    MistBlue,
+    /// Pale Song celadon / bamboo sage (`淡青玉竹`).
+    Celadon,
+    /// Warm rice-paper ivory (`宣纸暖白`).
+    RicePaper,
+    /// Delicate blush pearl (`浅樱烟霞`).
+    SakuraMist,
+    /// Calm monochrome ink & stone (`墨玉素灰`).
+    InkSlate,
+}
+
 /// Modifier shortcut used to toggle inline Chinese/English mode inside Chime (aligned with Sogou &
 /// Doubao).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +186,10 @@ pub struct ChimeConfig {
     /// Candidate window layout orientation.
     #[serde(default)]
     pub candidate_layout: CandidateLayout,
+    /// Subtle candidate panel color palette (`system`, `mist_blue`, `celadon`, `rice_paper`,
+    /// `sakura_mist`, `ink_slate`).
+    #[serde(default)]
+    pub candidate_theme: CandidateTheme,
     /// Automatically check static `releases-manifest.json` once every 24h for app/pack updates
     /// (read-only HTTPS GET, zero telemetry or device identifiers).
     #[serde(default = "default_true")]
@@ -251,6 +274,7 @@ impl Default for ChimeConfig {
             page_size: 5,
             candidate_font_size: 15,
             candidate_layout: CandidateLayout::Horizontal,
+            candidate_theme: CandidateTheme::System,
             auto_check_updates: true,
             emoji_suggestions: true,
             kaomoji_suggestions: true,

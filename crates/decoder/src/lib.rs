@@ -4,9 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+mod linguistics;
+
 use std::collections::HashMap;
 
-use chime_lexicon::{Lexicon, UserStore, WordEntry, annotate_chinese_word};
+use chime_lexicon::{Lexicon, UserStore, WordEntry};
 use chime_phonetics::{
     CodeSwitchSignal, FuzzyConfig, ShuangpinScheme, SyllableId, TouchKeyHint, classify_code_switch,
     expand_shuangpin_initial, expand_shuangpin_pair, generate_touch_typo_variants,
@@ -14,6 +16,19 @@ use chime_phonetics::{
 };
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+
+pub use crate::linguistics::{
+    apply_anti_jitter_freeze_window, apply_unmarked_pronoun_symmetry,
+    promote_top_completion_into_bar,
+};
+use crate::linguistics::{
+    combine_beam_kind, compute_canonical_boundary_masks, cross_boundary_compound_chars,
+    expand_fuzzy_prefix_queries, extract_context_anchors, extract_greedy_syllables,
+    format_corrected_english_surface, has_explicit_feminine_antecedent, has_feminine_or_neuter_cue,
+    is_grammatical_affix, is_transparent_particle, matches_expected_clause_prefix,
+    merge_match_kind, promote_or_synthesize_pronoun_twin, prosodic_clitic_cohesion,
+    select_neural_checkpoints, starts_with_tech_acronym_plus_pinyin, syntactic_transition_penalty,
+};
 
 /// Provenance of a decoded candidate span, used for UI hints (e.g. subtle typo underline).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +137,14 @@ pub trait NeuralReranker: std::fmt::Debug + Send + Sync {
         candidates: &[Candidate],
     ) -> Vec<f32> {
         self.score_open_prefix_batch(left_context, app_bundle_id, candidates)
+    }
+
+    /// Returns `true` if [`Self::score_batch`] actively reranks completed candidates during
+    /// [`LatticeDecoder::decode_with_context`]. Prefix-only adapters (when Stage-2 runs
+    /// asynchronously in the caller) should return `false` so incremental prefix caching stays
+    /// enabled and the full 20-candidate overflow pool is preserved.
+    fn supports_final_rerank(&self) -> bool {
+        true
     }
 }
 
@@ -336,9 +359,13 @@ impl LatticeDecoder {
         // Reuse prefix lattice edges & beam states when monotonically appending to a cached long
         // sentence with identical context/settings!
         // Another key can change admissible Shuangpin abbreviations at the very start.
+        let has_final_reranker = self
+            .reranker
+            .as_ref()
+            .is_some_and(|r| r.supports_final_rerank());
         let can_reuse = ctx.scheme == ShuangpinScheme::Full
             && ctx.touch_hints.is_empty()
-            && self.reranker.is_none()
+            && !has_final_reranker
             && !cache.raw_input.is_empty()
             && raw_input.len() > cache.raw_input.len()
             && raw_input.starts_with(&cache.raw_input)
@@ -390,7 +417,7 @@ impl LatticeDecoder {
         };
 
         let checkpoints = select_neural_checkpoints(n);
-        let mut next_cp_idx = 0usize;
+        let mut next_cp_idx = checkpoints.partition_point(|&cp| cp < reuse_until);
 
         let (seed_prev_content, seed_last_word) = extract_context_anchors(ctx.left_context);
         let (mut nodes, mut beams) = if reuse_until > 0 && cache.beams.len() > reuse_until {
@@ -654,7 +681,7 @@ impl LatticeDecoder {
         );
 
         // Persist cache for incremental appending on the next keystroke!
-        if ctx.scheme == ShuangpinScheme::Full && self.reranker.is_none() && n >= 8 {
+        if ctx.scheme == ShuangpinScheme::Full && !has_final_reranker && n >= 8 {
             cache.raw_input.clear();
             cache.raw_input.push_str(raw_input);
             cache.left_context.clear();
@@ -689,11 +716,21 @@ impl LatticeDecoder {
         let n = raw_input.len();
         let lower_all = raw_input.to_ascii_lowercase();
         let single_exact_syl = if ctx.scheme == ShuangpinScheme::Full && !raw_input.contains('\'') {
-            lookup_syllable(&lower_all)
+            ctx.fuzzy.lookup_exact(&lower_all)
         } else {
             None
         };
-        let is_single_syllable_input = single_exact_syl.is_some();
+        let shuangpin_single_syls = if ctx.scheme != ShuangpinScheme::Full
+            && lower_all.len() == 2
+            && !raw_input.contains('\'')
+        {
+            let b = lower_all.as_bytes();
+            expand_shuangpin_pair(ctx.scheme, b[0], b[1])
+        } else {
+            SmallVec::new()
+        };
+        let is_single_syllable_input =
+            single_exact_syl.is_some() || !shuangpin_single_syls.is_empty();
 
         let best_single_exact_score = if is_single_syllable_input {
             terminal_beams
@@ -721,7 +758,7 @@ impl LatticeDecoder {
                             && e.kind == MatchKind::Exact
                             && e.end <= lower_all.len()
                     })
-                    .and_then(|e| lookup_syllable(&lower_all[..e.end]))
+                    .and_then(|e| ctx.fuzzy.lookup_exact(&lower_all[..e.end]))
             });
             lead_syl
                 .map_or_default(|syl| cross_boundary_compound_chars(ctx.left_context, syl, lexicon))
@@ -921,8 +958,14 @@ impl LatticeDecoder {
         full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
         full_candidates.truncate(36);
 
-        if let Some(reranker) = &self.reranker {
-            let contextual_single_syl = is_single_syllable_input && has_left_ctx;
+        let has_final_reranker = self
+            .reranker
+            .as_ref()
+            .is_some_and(|r| r.supports_final_rerank());
+        let contextual_single_syl = is_single_syllable_input && has_left_ctx;
+        if let Some(reranker) = &self.reranker
+            && (has_final_reranker || contextual_single_syl)
+        {
             let best_non_comp = full_candidates
                 .iter()
                 .find(|c| c.kind != MatchKind::Completion)
@@ -1028,26 +1071,38 @@ impl LatticeDecoder {
             promote_top_completion_into_bar(&mut full_candidates);
         }
 
-        // On OOV / fragmented multi-syllable queries (`yuguigou`, `yugui`) with no coherent
-        // whole-span word, cap the leading full-span guesses to 1 so Slots #2..#5 immediately
-        // offer real prefix words (`玉桂`) and leading single characters (`与 / 于 / 语 / 鱼 / 雨
-        // / 玉...`) for effortless step-by-step composition, rather than 25 Cartesian-product
-        // single-character concatenations! Even on coherent sentences, cap leading full-spans to 6
-        // so prefix words & single chars appear on Page 1 of the 5x5 grid instead of Page 8.
+        // Cap leading full-span candidates by query length so long sentences never fill the entire
+        // visible 1x5 candidate bar with repetitive 10-character sentences:
+        // - OOV / fragmented queries -> 1 full guess, then prefix words + single chars.
+        // - Long sentences (`>= 5` chars) -> 1 best full sentence (or 2 when a `Tab` Completion is
+        //   promoted to Slot #2), then Slots #2..#5 immediately offer word-by-word prefix
+        //   candidates (`今天下午`, `今天`, `今`...) for effortless step-by-step selection!
+        // - 4-char phrases -> top 2 full phrases, then prefix 2-char words in Slots #3..#5.
+        // - Short 2-3 char words -> up to 6 full homophones.
         let mut overflow_full: Vec<Candidate> = Vec::new();
+        let top_full_chars = full_candidates
+            .first()
+            .map_or(0, |c| c.text.chars().count());
         if !is_single_syllable_input {
             let has_user_coined = !user_store.lookup_custom_phrases(&lower_all).is_empty();
+            let has_slot2_completion = full_candidates
+                .get(1)
+                .is_some_and(|c| c.kind == MatchKind::Completion);
             let keep_full = if is_oov_fragmented && !has_user_coined {
                 1
+            } else if top_full_chars >= 5 {
+                if has_slot2_completion { 2 } else { 1 }
+            } else if top_full_chars == 4 {
+                2
             } else {
                 6
             };
             if full_candidates.len() > keep_full {
                 overflow_full = full_candidates.split_off(keep_full);
-                // When Stage-2 runs asynchronously in `ChimeEngine` (`self.reranker.is_none()`),
+                // When Stage-2 runs asynchronously in `ChimeEngine` (`!has_final_reranker`),
                 // keep up to 20 overflow full-span candidates so async neural reranking evaluates
                 // the exact same top-22 pool as synchronous `LatticeDecoder` before re-capping.
-                let overflow_cap = if self.reranker.is_none() { 20 } else { 6 };
+                let overflow_cap = if has_final_reranker { 6 } else { 20 };
                 overflow_full.truncate(overflow_cap);
             }
         }
@@ -1137,11 +1192,105 @@ impl LatticeDecoder {
         }
 
         for sc in single_char_cands {
-            if full_candidates.len() >= 50 {
+            if !is_single_syllable_input && full_candidates.len() >= 180 {
                 break;
             }
             if !full_candidates.iter().any(|c| c.text == sc.text) {
                 full_candidates.push(sc);
+            }
+        }
+
+        // Complete single-character homophone tail: high-density Mandarin syllables (`yi`, `ji`,
+        // `shi`, `yan`, `yu`, `xian`, ...) contain 40-150 legitimate everyday & given-name
+        // characters (`妍`, `嫣`, `琰`, `闫`, `砚`, `檐`, `熠`, `懿`, ...). Append EVERY
+        // remaining exact single character from the mmap lexicon strictly below the top scored
+        // frontier so no character in `core.imedict` is ever cut off when paging or expanding the
+        // 5x5 grid!
+        let mut full_tail_syls: SmallVec<[(SyllableId, usize); 2]> = SmallVec::new();
+        if let Some(sid) = single_exact_syl {
+            full_tail_syls.push((sid, n));
+        } else if !shuangpin_single_syls.is_empty() {
+            for sid in &shuangpin_single_syls {
+                full_tail_syls.push((*sid, n));
+            }
+        } else if let Some(lead) = leading_edges.iter().find(|e| {
+            !e.is_english
+                && e.surface.chars().count() == 1
+                && e.kind == MatchKind::Exact
+                && e.end <= lower_all.len()
+                && (!full_is_canonical_pinyin
+                    || e.end == n
+                    || chime_phonetics::can_segment_exact(&lower_all[e.end..]))
+        }) {
+            if ctx.scheme == ShuangpinScheme::Full {
+                if let Some(sid) = ctx.fuzzy.lookup_exact(&lower_all[..lead.end]) {
+                    full_tail_syls.push((sid, lead.end));
+                }
+            } else if lead.end == 2 {
+                let b = lower_all.as_bytes();
+                for sid in expand_shuangpin_pair(ctx.scheme, b[0], b[1]) {
+                    full_tail_syls.push((sid, 2));
+                }
+            }
+        }
+        if !full_tail_syls.is_empty() {
+            let mut seen: std::collections::HashSet<String> =
+                full_candidates.iter().map(|c| c.text.clone()).collect();
+            let tail_cap = if is_single_syllable_input {
+                usize::MAX
+            } else {
+                180
+            };
+            for &(sid, consumed) in &full_tail_syls {
+                // Tier 2: EVERY single character present in `core.imedict` / mounted `.imepack`
+                // layers in strict descending corpus frequency order (zero truncation on single
+                // syllables!).
+                let lex_limit = if is_single_syllable_input {
+                    usize::MAX
+                } else {
+                    256
+                };
+                for entry in lexicon.lookup_exact_with_limit(&[sid], lex_limit) {
+                    if full_candidates.len() >= tail_cap {
+                        break;
+                    }
+                    if entry.surface.chars().count() != 1 {
+                        continue;
+                    }
+                    if seen.insert(entry.surface.clone()) {
+                        let cb = cross_boundary_map
+                            .get(&entry.surface)
+                            .copied()
+                            .unwrap_or(0.0);
+                        full_candidates.push(Candidate {
+                            text: entry.surface,
+                            score: entry.log_prob + cb - 10.0,
+                            kind: MatchKind::Exact,
+                            consumed_bytes: consumed,
+                        });
+                    }
+                }
+            }
+            // Tier 3 (single-syllable exhaustive fallback): append any remaining Unicode CJK
+            // Unified Ideographs (`U+4E00..=U+9FFF`, e.g. `玙`, `晟`, `晗`, `煊`, `犇`, `骉`)
+            // strictly AFTER all corpus-ranked lexicon characters so common characters always
+            // lead while every single Chinese character can be paged through in order.
+            if is_single_syllable_input {
+                let mut rank_step = 0.0_f32;
+                for &(sid, consumed) in &full_tail_syls {
+                    for &ch in chime_phonetics::unicode_chars_for_syllable(sid) {
+                        let text = ch.to_string();
+                        if seen.insert(text.clone()) {
+                            rank_step += 0.001;
+                            full_candidates.push(Candidate {
+                                text,
+                                score: -24.0 - rank_step,
+                                kind: MatchKind::Exact,
+                                consumed_bytes: consumed,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -1228,6 +1377,13 @@ impl LatticeDecoder {
                         });
                     }
                 }
+            }
+            // Mixed Jianpin + Quanpin 2-syllable phrase matching (`kyi` -> `可以`, `bshi` ->
+            // `不是`, `zme` -> `怎么`, `rguo` -> `如果`, `zhdao` -> `知道`, `xianz` -> `现在`,
+            // `nikyi` -> `你可以`, `zhegekyi` -> `这个可以`): only runs when `!full_is_canonical`
+            // (0 us overhead and 0% regression on canonical full-Pinyin sentences!).
+            if !full_is_canonical {
+                Self::populate_mixed_jianpin_edges(lower, start_from, lexicon, edges);
             }
         }
 
@@ -1565,13 +1721,13 @@ impl LatticeDecoder {
                     && matches!(bytes[i], b'a' | b'o' | b'e')
                     && (1..=3.min(i)).any(|back| {
                         !lower[i - back..=i].contains('\'')
-                            && lookup_syllable(&lower[i - back..=i]).is_some()
+                            && ctx.fuzzy.lookup_exact(&lower[i - back..=i]).is_some()
                     }) {
                     if i + 1 < n { -3.40 } else { -1.80 }
                 } else {
                     0.0
                 };
-                let is_exact_syl = lookup_syllable(sub);
+                let is_exact_syl = ctx.fuzzy.lookup_exact(sub);
                 if let Some(id) = is_exact_syl {
                     spans[i].push((i + len, id, cross_vowel_pen, MatchKind::Exact));
                 }
@@ -1669,6 +1825,147 @@ impl LatticeDecoder {
                     {
                         out.push((end, fid, t_cost - fpen, MatchKind::TypoCorrected));
                     }
+                }
+            }
+        }
+    }
+
+    /// Populates mixed Jianpin + Quanpin 2-syllable phrase edges (`initial + full_syllable` like
+    /// `kyi` -> `可以`, `bshi` -> `不是`, `zme` -> `怎么`, `rguo` -> `如果`, `zhdao` -> `知道`,
+    /// `nikyi` -> `你可以`, `zhegekyi` -> `这个可以`; and trailing `full_syllable + initial` like
+    /// `xianz` -> `现在`, `meiy` -> `没有`, `zhid` -> `知道`).
+    ///
+    /// Only invoked in Full Pinyin mode when the full input cannot already segment as canonical
+    /// exact Pinyin, keeping zero overhead and zero regression on canonical full-Pinyin queries.
+    fn upsert_mixed_jianpin_edges(
+        scratch: &mut Vec<chime_lexicon::WordEntry>,
+        end: usize,
+        penalty: f32,
+        slot: &mut Vec<LatticeEdge>,
+    ) {
+        scratch.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+        let mut pushed = 0usize;
+        for entry in scratch.drain(..) {
+            let new_score = entry.log_prob - penalty;
+            if let Some(existing) = slot
+                .iter_mut()
+                .find(|e| e.end == end && e.surface == entry.surface)
+            {
+                if new_score > existing.score {
+                    existing.score = new_score;
+                    existing.kind = MatchKind::Abbreviation;
+                }
+                continue;
+            }
+            slot.push(LatticeEdge {
+                end,
+                surface: entry.surface,
+                score: new_score,
+                kind: MatchKind::Abbreviation,
+                is_english: false,
+            });
+            pushed += 1;
+            if pushed >= 4 {
+                break;
+            }
+        }
+    }
+
+    fn populate_mixed_jianpin_edges(
+        lower: &str,
+        start_from: usize,
+        lexicon: &Lexicon,
+        edges: &mut [Vec<LatticeEdge>],
+    ) {
+        let bytes = lower.as_bytes();
+        let n = lower.len();
+        let mut scratch: Vec<chime_lexicon::WordEntry> = Vec::with_capacity(8);
+
+        for start in start_from..n {
+            if !bytes[start].is_ascii_lowercase() {
+                continue;
+            }
+            // Pattern A: `initial(1..=2) + full_syllable(2..=6)` (`kyi`, `bshi`, `zme`, `zhdao`).
+            for init_len in [1usize, 2usize] {
+                let mid = start + init_len;
+                if mid >= n || !chime_phonetics::is_pinyin_initial(&lower[start..mid]) {
+                    continue;
+                }
+                let syl_start = if bytes[mid] == b'\'' { mid + 1 } else { mid };
+                if syl_start >= n {
+                    continue;
+                }
+                let init_syls = chime_phonetics::syllables_for_initial(&lower[start..mid]);
+                for syl_len in 2..=(n - syl_start).min(6) {
+                    let end = syl_start + syl_len;
+                    let syl_str = &lower[syl_start..end];
+                    if !syl_str.bytes().all(|b| b.is_ascii_lowercase()) {
+                        break;
+                    }
+                    let Some(s2) = lookup_syllable(syl_str) else {
+                        continue;
+                    };
+                    let sub = &lower[start..end];
+                    if chime_phonetics::is_valid_syllable(sub)
+                        || chime_phonetics::can_segment_exact(sub)
+                        || lexicon
+                            .lookup_english(sub)
+                            .is_some_and(|e| e.log_prob > -5.5)
+                    {
+                        continue;
+                    }
+                    scratch.clear();
+                    for &s1 in &init_syls {
+                        scratch.extend(
+                            lexicon
+                                .lookup_exact(&[s1, s2])
+                                .into_iter()
+                                .take(2)
+                                .filter(|e| e.surface.chars().count() == 2),
+                        );
+                    }
+                    Self::upsert_mixed_jianpin_edges(&mut scratch, end, 0.65, &mut edges[start]);
+                }
+            }
+
+            // Pattern B: trailing `full_syllable(2..=6) + initial(1..=2)` (`xianz`, `meiy`,
+            // `zhid`).
+            for syl_len in 2..=(n - start).min(6) {
+                let mid = start + syl_len;
+                let syl_str = &lower[start..mid];
+                if !syl_str.bytes().all(|b| b.is_ascii_lowercase()) {
+                    break;
+                }
+                let Some(s1) = lookup_syllable(syl_str) else {
+                    continue;
+                };
+                for init_len in [1usize, 2usize] {
+                    let end = mid + init_len;
+                    if end > n || (end < n && bytes[end] != b'\'') {
+                        continue;
+                    }
+                    let init = &lower[mid..end];
+                    let sub = &lower[start..end];
+                    if !chime_phonetics::is_pinyin_initial(init)
+                        || chime_phonetics::is_valid_syllable(sub)
+                        || chime_phonetics::can_segment_exact(sub)
+                        || lexicon
+                            .lookup_english(sub)
+                            .is_some_and(|e| e.log_prob > -5.5)
+                    {
+                        continue;
+                    }
+                    scratch.clear();
+                    for s2 in chime_phonetics::syllables_for_initial(init) {
+                        scratch.extend(
+                            lexicon
+                                .lookup_exact(&[s1, s2])
+                                .into_iter()
+                                .take(2)
+                                .filter(|e| e.surface.chars().count() == 2),
+                        );
+                    }
+                    Self::upsert_mixed_jianpin_edges(&mut scratch, end, 0.75, &mut edges[start]);
                 }
             }
         }
@@ -2012,903 +2309,6 @@ fn materialize_node_text(
     out
 }
 
-/// Computes `O(N)` left-reachable and right-reachable canonical Pinyin syllable boundary masks so
-/// modeless English substring lookup skips impossible mid-syllable positions on canonical inputs.
-fn compute_canonical_boundary_masks(lower: &str) -> (Vec<bool>, Vec<bool>) {
-    let n = lower.len();
-    let bytes = lower.as_bytes();
-    let mut left = vec![false; n + 1];
-    left[0] = true;
-    for i in 0..n {
-        if !left[i] {
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            left[i + 1] = true;
-            continue;
-        }
-        let max_len = (n - i).min(6);
-        for len in 1..=max_len {
-            let sub = &lower[i..i + len];
-            if sub.contains('\'') {
-                break;
-            }
-            if chime_phonetics::is_valid_syllable(sub) {
-                left[i + len] = true;
-            }
-        }
-    }
-
-    let mut right = vec![false; n + 1];
-    right[n] = true;
-    for i in (0..n).rev() {
-        if bytes[i] == b'\'' {
-            right[i] = right[i + 1];
-            continue;
-        }
-        let max_len = (n - i).min(6);
-        for len in 1..=max_len {
-            if !right[i + len] {
-                continue;
-            }
-            let sub = &lower[i..i + len];
-            if sub.contains('\'') {
-                break;
-            }
-            if chime_phonetics::is_valid_syllable(sub) {
-                right[i] = true;
-                break;
-            }
-        }
-    }
-    (left, right)
-}
-
-const fn combine_beam_kind(prev: MatchKind, next: MatchKind) -> MatchKind {
-    if matches!(prev, MatchKind::TypoCorrected) || matches!(next, MatchKind::TypoCorrected) {
-        MatchKind::TypoCorrected
-    } else if matches!(prev, MatchKind::Fuzzy) || matches!(next, MatchKind::Fuzzy) {
-        MatchKind::Fuzzy
-    } else if matches!(prev, MatchKind::Abbreviation) || matches!(next, MatchKind::Abbreviation) {
-        MatchKind::Abbreviation
-    } else if matches!(prev, MatchKind::CodeSwitch) && matches!(next, MatchKind::CodeSwitch) {
-        MatchKind::CodeSwitch
-    } else {
-        MatchKind::Exact
-    }
-}
-
-const fn merge_match_kind(a: MatchKind, b: MatchKind) -> MatchKind {
-    if matches!(a, MatchKind::TypoCorrected) || matches!(b, MatchKind::TypoCorrected) {
-        MatchKind::TypoCorrected
-    } else if matches!(a, MatchKind::Fuzzy) || matches!(b, MatchKind::Fuzzy) {
-        MatchKind::Fuzzy
-    } else if matches!(a, MatchKind::Abbreviation) || matches!(b, MatchKind::Abbreviation) {
-        MatchKind::Abbreviation
-    } else {
-        MatchKind::Exact
-    }
-}
-
-fn extract_greedy_syllables(
-    lower: &str,
-    scheme: ShuangpinScheme,
-) -> Option<SmallVec<[SyllableId; 8]>> {
-    if lower.is_empty() {
-        return None;
-    }
-    let mut out = SmallVec::new();
-    if scheme != ShuangpinScheme::Full {
-        let bytes = lower.as_bytes();
-        if !bytes.len().is_multiple_of(2) {
-            return None;
-        }
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let first = expand_shuangpin_pair(scheme, bytes[i], bytes[i + 1])
-                .into_iter()
-                .next()?;
-            out.push(first);
-            i += 2;
-        }
-        return Some(out);
-    }
-
-    let n = lower.len();
-    let mut pos = 0usize;
-    while pos < n {
-        if lower.as_bytes()[pos] == b'\'' {
-            pos += 1;
-            continue;
-        }
-        let max_len = (n - pos).min(6);
-        let mut matched = None;
-        for len in (1..=max_len).rev() {
-            let sub = &lower[pos..pos + len];
-            if !sub.contains('\'')
-                && let Some(id) = lookup_syllable(sub)
-            {
-                // Avoid greedy split failure like `tian` + `g` when `ti` + `ang` is valid:
-                let rem = &lower[pos + len..];
-                if rem.is_empty() || chime_phonetics::can_segment_exact(rem) {
-                    matched = Some((id, len));
-                    break;
-                }
-            }
-        }
-        let (id, len) = matched?;
-        out.push(id);
-        pos += len;
-    }
-    Some(out)
-}
-
-/// Promotes the highest-ranked `MatchKind::Completion` candidate into slot #2 (`index 1`) so
-/// poetry/proverb/idiom `Tab` completions are always visible on Page 1 of the compact 1x5 bar.
-pub fn promote_top_completion_into_bar(candidates: &mut [Candidate]) {
-    if let Some(comp_pos) = candidates
-        .iter()
-        .position(|c| c.kind == MatchKind::Completion)
-        && comp_pos >= 2
-    {
-        candidates[1..=comp_pos].rotate_right(1);
-    }
-}
-
-fn matches_expected_clause_prefix(
-    lower_raw: &str,
-    expected_clause: &str,
-    ctx: &DecodeContext<'_>,
-) -> bool {
-    let clean_raw: String = lower_raw
-        .bytes()
-        .filter(u8::is_ascii_lowercase)
-        .map(char::from)
-        .collect();
-    if clean_raw.len() < 4 {
-        return false;
-    }
-    let cjk_only: String = expected_clause
-        .chars()
-        .filter(|c| ('\u{4E00}'..='\u{9FA5}').contains(c))
-        .collect();
-    let Some(py_spaced) = annotate_chinese_word(&cjk_only, &HashMap::new()) else {
-        return false;
-    };
-    let joined_py: String = py_spaced.split_whitespace().collect();
-    if ctx.scheme == ShuangpinScheme::Full && joined_py.starts_with(&clean_raw) {
-        return true;
-    }
-    let Some(typed_syls) = extract_greedy_syllables(lower_raw, ctx.scheme) else {
-        return false;
-    };
-    if typed_syls.len() < 2 {
-        return false;
-    }
-    let expected_syls: Vec<SyllableId> = py_spaced
-        .split_whitespace()
-        .filter_map(lookup_syllable)
-        .collect();
-    if expected_syls.len() < typed_syls.len() {
-        return false;
-    }
-    expand_fuzzy_prefix_queries(&typed_syls, &ctx.fuzzy)
-        .iter()
-        .any(|(q, _)| expected_syls.starts_with(q))
-}
-
-fn expand_fuzzy_prefix_queries(
-    exact: &[SyllableId],
-    fuzzy: &FuzzyConfig,
-) -> Vec<(SmallVec<[SyllableId; 8]>, f32)> {
-    let mut variants: Vec<(SmallVec<[SyllableId; 8]>, f32)> =
-        vec![(SmallVec::from_slice(exact), 0.0)];
-    for (pos, &syl_id) in exact.iter().enumerate() {
-        let canonical = chime_phonetics::canonical_syllable(syl_id);
-        for (alt_id, pen) in fuzzy.expand(canonical).into_iter().take(2) {
-            if variants.len() >= 6 {
-                break;
-            }
-            let mut copy = SmallVec::from_slice(exact);
-            copy[pos] = alt_id;
-            variants.push((copy, pen));
-        }
-    }
-    variants
-}
-
-fn is_grammatical_affix(word: &str) -> bool {
-    matches!(
-        word,
-        "的" | "地"
-            | "得"
-            | "了"
-            | "着"
-            | "过"
-            | "吧"
-            | "吗"
-            | "呢"
-            | "啊"
-            | "呀"
-            | "啦"
-            | "中"
-            | "里"
-            | "上"
-            | "下"
-            | "内"
-            | "外"
-            | "前"
-            | "后"
-            | "时"
-            | "们"
-            | "不"
-            | "没"
-            | "最"
-            | "很"
-            | "太"
-            | "更"
-            | "挺"
-            | "也"
-            | "都"
-            | "就"
-            | "才"
-            | "还"
-            | "又"
-            | "再"
-            | "把"
-            | "被"
-            | "给"
-            | "让"
-            | "对"
-            | "和"
-            | "与"
-            | "个"
-            | "些"
-            | "本"
-            | "这"
-            | "那"
-            | "该"
-            | "每"
-            | "各"
-    )
-}
-
-fn is_numeral_or_dem_classifier(word: &str) -> bool {
-    let mut chars = word.chars();
-    let (Some(c1), Some(c2), None) = (chars.next(), chars.next(), chars.next()) else {
-        return false;
-    };
-    matches!(
-        c1,
-        '一' | '二'
-            | '两'
-            | '三'
-            | '四'
-            | '五'
-            | '六'
-            | '七'
-            | '八'
-            | '九'
-            | '十'
-            | '百'
-            | '千'
-            | '几'
-            | '每'
-            | '这'
-            | '那'
-            | '哪'
-            | '半'
-            | '各'
-            | '整'
-            | '首'
-    ) && matches!(
-        c2,
-        '个' | '位'
-            | '只'
-            | '条'
-            | '张'
-            | '件'
-            | '种'
-            | '块'
-            | '杯'
-            | '本'
-            | '部'
-            | '台'
-            | '碗'
-            | '次'
-            | '场'
-            | '段'
-            | '套'
-            | '份'
-            | '家'
-            | '双'
-            | '顿'
-            | '朵'
-            | '颗'
-            | '棵'
-            | '辆'
-            | '座'
-            | '篇'
-            | '层'
-            | '句'
-            | '步'
-            | '名'
-            | '员'
-            | '把'
-            | '副'
-            | '幅'
-            | '首'
-            | '封'
-            | '顶'
-            | '支'
-            | '束'
-            | '盘'
-            | '壶'
-            | '粒'
-            | '栋'
-            | '门'
-            | '项'
-            | '笔'
-            | '间'
-            | '瓶'
-            | '盒'
-            | '页'
-            | '格'
-    )
-}
-
-fn is_non_nominal_functor(word: &str) -> bool {
-    matches!(
-        word,
-        "并" | "且"
-            | "或"
-            | "及"
-            | "与"
-            | "而"
-            | "但"
-            | "却"
-            | "把"
-            | "被"
-            | "从"
-            | "向"
-            | "往"
-            | "替"
-            | "了"
-            | "着"
-            | "过"
-            | "也"
-            | "都"
-            | "就"
-            | "才"
-            | "又"
-            | "还"
-            | "再"
-            | "更"
-    )
-}
-
-fn is_dangling_final_functor(word: &str) -> bool {
-    matches!(
-        word,
-        "把" | "被" | "并" | "且" | "及" | "与" | "从" | "往" | "向" | "对于" | "关于"
-    )
-}
-
-fn has_feminine_or_neuter_cue(left_context: &str) -> bool {
-    left_context.chars().any(|c| {
-        matches!(
-            c,
-            '她' | '女'
-                | '妈'
-                | '姐'
-                | '妹'
-                | '姑'
-                | '娘'
-                | '妻'
-                | '婆'
-                | '姨'
-                | '嫂'
-                | '妇'
-                | '母'
-                | '护'
-                | '闺'
-                | '它'
-                | '猫'
-                | '狗'
-        )
-    })
-}
-
-fn has_explicit_feminine_antecedent(left_context: &str) -> bool {
-    let last_fem = left_context.rfind(|c| {
-        matches!(
-            c,
-            '她' | '女'
-                | '妈'
-                | '姐'
-                | '妹'
-                | '姑'
-                | '娘'
-                | '妻'
-                | '婆'
-                | '姨'
-                | '嫂'
-                | '妇'
-                | '母'
-        )
-    });
-    let last_masc = left_context.rfind(|c| {
-        matches!(
-            c,
-            '他' | '男' | '爸' | '父' | '哥' | '弟' | '爷' | '叔' | '伯' | '舅' | '兄'
-        )
-    });
-    match (last_fem, last_masc) {
-        (Some(f), Some(m)) => f > m,
-        (Some(_), None) => true,
-        _ => left_context.contains("护士") || left_context.contains("闺蜜"),
-    }
-}
-
-fn promote_or_synthesize_pronoun_twin(
-    candidates: &mut Vec<Candidate>,
-    full_bytes: usize,
-    from_ch: char,
-    to_ch: char,
-    margin: f32,
-) {
-    let mut additions: Vec<Candidate> = Vec::new();
-    for i in 0..candidates.len().min(6) {
-        if candidates[i].consumed_bytes == full_bytes && candidates[i].text.contains(from_ch) {
-            let twin_text: String = candidates[i]
-                .text
-                .chars()
-                .map(|ch| if ch == from_ch { to_ch } else { ch })
-                .collect();
-            let target_score = candidates[i].score + margin;
-            if let Some(existing) = candidates
-                .iter_mut()
-                .find(|c| c.consumed_bytes == full_bytes && c.text == twin_text)
-            {
-                if existing.score < target_score {
-                    existing.score = target_score;
-                }
-            } else {
-                additions.push(Candidate {
-                    text: twin_text,
-                    score: target_score,
-                    kind: candidates[i].kind,
-                    consumed_bytes: full_bytes,
-                });
-            }
-        }
-    }
-    candidates.extend(additions);
-    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-}
-
-fn has_inherent_feminine_predicate(text: &str) -> bool {
-    text.contains("妈妈")
-        || text.contains("母亲")
-        || text.contains("姐姐")
-        || text.contains("妹妹")
-        || text.contains("姑娘")
-        || text.contains("妻子")
-        || text.contains("老婆")
-        || text.contains("阿姨")
-        || text.contains("奶奶")
-        || text.contains("外婆")
-        || text.contains("女生")
-        || text.contains("女孩")
-        || text.contains("女士")
-}
-
-/// Ranks unmarked masculine `他` immediately ahead of its exact character-minimal-pair `她`/`它`
-/// twin when `left_context` carries no feminine or neuter cue.
-pub fn apply_unmarked_pronoun_symmetry(candidates: &mut Vec<Candidate>, full_bytes: usize) {
-    let mut additions: Vec<Candidate> = Vec::new();
-    for i in 0..candidates.len().min(6) {
-        if candidates[i].consumed_bytes == full_bytes
-            && candidates[i].text.contains('她')
-            && !has_inherent_feminine_predicate(&candidates[i].text)
-        {
-            let masc_text: String = candidates[i]
-                .text
-                .chars()
-                .map(|ch| if ch == '她' { '他' } else { ch })
-                .collect();
-            if !candidates
-                .iter()
-                .any(|c| c.consumed_bytes == full_bytes && c.text == masc_text)
-            {
-                additions.push(Candidate {
-                    text: masc_text,
-                    score: candidates[i].score + 0.15,
-                    kind: candidates[i].kind,
-                    consumed_bytes: full_bytes,
-                });
-            }
-        }
-    }
-    candidates.extend(additions);
-
-    let mut masc_scores: HashMap<String, f32> = HashMap::new();
-    for c in candidates.iter() {
-        if c.consumed_bytes == full_bytes && c.text.contains('他') {
-            masc_scores
-                .entry(c.text.clone())
-                .and_modify(|s| *s = s.max(c.score))
-                .or_insert(c.score);
-        }
-    }
-    if masc_scores.is_empty() {
-        return;
-    }
-    let mut changed = false;
-    for c in candidates.iter_mut() {
-        if c.consumed_bytes == full_bytes
-            && (c.text.contains('她') || c.text.contains('它'))
-            && !has_inherent_feminine_predicate(&c.text)
-        {
-            let is_neuter = c.text.contains('它');
-            let masc_key: String = c
-                .text
-                .chars()
-                .map(|ch| {
-                    if matches!(ch, '她' | '它') {
-                        '他'
-                    } else {
-                        ch
-                    }
-                })
-                .collect();
-            if let Some(&m_score) = masc_scores.get(&masc_key)
-                && c.score - m_score <= 3.5
-            {
-                let margin = if is_neuter { 0.30 } else { 0.15 };
-                if c.score >= m_score - margin {
-                    c.score = m_score - margin;
-                    changed = true;
-                }
-            }
-        }
-    }
-    if changed {
-        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-    }
-}
-
-fn starts_with_tech_acronym_plus_pinyin(sub: &str) -> bool {
-    for acr in [
-        "aws", "cpu", "gpu", "api", "ssh", "sql", "ios", "llm", "sdk", "ide", "pdf",
-    ] {
-        if let Some(rem) = sub.strip_prefix(acr)
-            && !rem.is_empty()
-            && chime_phonetics::can_segment_exact(rem)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn select_neural_checkpoints(total_bytes: usize) -> SmallVec<[usize; 3]> {
-    let mut out = SmallVec::new();
-    if total_bytes >= 36 {
-        out.push(total_bytes / 3);
-        out.push((total_bytes * 2) / 3);
-    } else if total_bytes >= 26 {
-        out.push((total_bytes * 2) / 5);
-        out.push((total_bytes * 4) / 5);
-    } else if total_bytes >= 18 {
-        out.push(total_bytes / 2);
-    }
-    out
-}
-
-/// Prosodic clitic cohesion (`韵律附着内聚度`) for productive Mandarin `[Stem + Closed-Class
-/// Clitic]` constructions that word-based corpora split into separate tokens (`Verb +
-/// 了/着/过/得/起来/出来`, `Pronoun + Copula/Modal`, `Numeral/Dem + Classifier`). Defined strictly
-/// over closed grammatical classes so every open-domain verb/adjective generalizes without lexical
-/// hardcoding.
-fn prosodic_clitic_cohesion(
-    prev_word: &str,
-    next_word: &str,
-    prev_kind: MatchKind,
-    next_kind: MatchKind,
-) -> f32 {
-    if prev_word.is_empty()
-        || prev_kind != MatchKind::Exact
-        || next_kind != MatchKind::Exact
-        || is_non_nominal_functor(prev_word)
-    {
-        return 0.0;
-    }
-    let prev_len = prev_word.chars().count();
-    // 1. Monosyllabic/disyllabic predicate + closed-class aspect / complement / modal clitic
-    // (`得` complementizer primarily attaches to monosyllabic predicates `做得/跑得/写得`, while
-    // `的` attaches freely to both 1- and 2-char modifiers `好的/使用的`)!
-    if next_word == "得"
-        && prev_len == 1
-        && !matches!(prev_word, "是" | "的" | "地" | "不" | "没" | "很" | "最")
-    {
-        return 0.36;
-    }
-    if (1..=2).contains(&prev_len)
-        && !matches!(
-            prev_word,
-            "是" | "我是" | "你是" | "他是" | "她是" | "它是" | "这是" | "那是" | "的" | "地"
-        )
-        && matches!(
-            next_word,
-            "的" | "了"
-                | "着"
-                | "过"
-                | "吧"
-                | "吗"
-                | "呢"
-                | "起来"
-                | "出来"
-                | "下来"
-                | "过来"
-                | "回来"
-                | "下去"
-                | "过去"
-                | "回去"
-                | "不到"
-                | "不了"
-                | "不起"
-                | "不住"
-                | "不懂"
-                | "不开"
-                | "不完"
-                | "不着"
-                | "一下"
-        )
-    {
-        return if prev_len == 1 { 0.42 } else { 0.24 };
-    }
-    // 2. Closed-class pronoun + modal / directional / copula verb (`我想`, `我去`, `他有`, `你在`)
-    if matches!(
-        prev_word,
-        "我" | "你" | "他" | "她" | "它" | "我们" | "你们" | "他们"
-    ) && matches!(
-        next_word,
-        "是" | "有" | "在" | "想" | "要" | "会" | "能" | "去" | "来" | "看" | "说" | "做"
-    ) {
-        return 0.36;
-    }
-    // 3. Numeral / demonstrative + classifier (`三碗`, `两块`, `这把`, `这朵`, `哪位`)
-    if prev_len == 1 && next_word.chars().count() == 1 {
-        let mut combined = String::with_capacity(prev_word.len() + next_word.len());
-        combined.push_str(prev_word);
-        combined.push_str(next_word);
-        if is_numeral_or_dem_classifier(&combined) {
-            return 0.38;
-        }
-    }
-    0.0
-}
-
-fn syntactic_transition_penalty(
-    prev_content_word: &str,
-    prev_word: &str,
-    next_word: &str,
-    next_kind: MatchKind,
-    is_utterance_end: bool,
-    total_bytes: usize,
-) -> f32 {
-    let mut pen = 0.0_f32;
-    if is_numeral_or_dem_classifier(prev_word)
-        && is_non_nominal_functor(next_word)
-        // Demonstrative / anaphoric classifier NPs (`这个`, `那个`, `几个`, `每个`, `两个`, `三个`)
-        // freely take predicate adverbs (`都`, `也`, `就`, `才`, `还`, `又`, `再`, `很`, `太`, `最`,
-        // `更`, `挺`, `没`, `不`), prepositions (`把`, `被`, `给`, `让`, `对`), and coordinators
-        // (`和`, `与`), e.g. `这几个都放在一起`, `两个都不行`, `这个很好用`.
-        && !matches!(
-            next_word,
-            "都" | "也"
-                | "就"
-                | "才"
-                | "还"
-                | "又"
-                | "再"
-                | "很"
-                | "太"
-                | "最"
-                | "更"
-                | "挺"
-                | "没"
-                | "不"
-                | "把"
-                | "被"
-                | "给"
-                | "让"
-                | "对"
-                | "和"
-                | "与"
-        )
-    {
-        pen -= 3.20;
-    }
-    // Productive Mandarin `A不A` (`忙不忙`, `累不累`, `好不好`) and `X一X` (`看一看`, `试一试`)
-    // morphosyntactic reduplication frames!
-    if next_kind == MatchKind::Exact
-        && next_word.chars().count() == 1
-        && prev_content_word == next_word
-    {
-        if prev_word == "不" {
-            pen += 1.65;
-        } else if prev_word == "一" {
-            pen += 1.35;
-        }
-    }
-    // Copula `是` cannot take perfective aspect clitic `了` (`*我是了一下` vs `我试了一下`)!
-    if matches!(
-        prev_word,
-        "是" | "我是" | "你是" | "他是" | "她是" | "它是" | "这是" | "那是"
-    ) && next_word == "了"
-    {
-        pen -= 2.60;
-    }
-    // Degree adverbs (`很/太/最/非常/...`) select gradable predicates, never pronoun+copula
-    // (`*很他是` vs `很踏实`)!
-    if matches!(
-        prev_word,
-        "很" | "太" | "最" | "更" | "挺" | "真" | "非常" | "特别" | "十分" | "相当"
-    ) && matches!(
-        next_word,
-        "我是" | "你是" | "他是" | "她是" | "它是" | "是谁"
-    ) {
-        pen -= 3.00;
-    }
-    // Degree complementizer `得` takes verbal/adjectival predicates, never postpositional locative
-    // nominals (`*使用得过程中` vs `使用的过程中`)!
-    if prev_word == "得" && next_word.chars().count() >= 2 && next_word.ends_with('中') {
-        pen -= 1.80;
-    }
-    if is_utterance_end && total_bytes >= 6 && is_dangling_final_functor(next_word) {
-        pen -= 1.50;
-    }
-    pen
-}
-
-fn format_corrected_english_surface(typed_raw: &str, canonical_surface: &str) -> String {
-    let lower = canonical_surface.to_ascii_lowercase();
-    if canonical_surface != lower {
-        return canonical_surface.to_string();
-    }
-    if typed_raw
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_uppercase)
-        && !typed_raw[1..].bytes().any(|b| b.is_ascii_uppercase())
-    {
-        let mut chars = canonical_surface.chars();
-        if let Some(first) = chars.next() {
-            let mut out = String::with_capacity(canonical_surface.len());
-            out.push(first.to_ascii_uppercase());
-            out.push_str(chars.as_str());
-            return out;
-        }
-    }
-    canonical_surface.to_string()
-}
-
-fn is_transparent_particle(word: &str) -> bool {
-    matches!(
-        word,
-        "的" | "地"
-            | "了"
-            | "着"
-            | "过"
-            | "在"
-            | "是"
-            | "很"
-            | "太"
-            | "更"
-            | "最"
-            | "被"
-            | "把"
-            | "对"
-    )
-}
-
-/// Probes `lexicon` for 2-character compounds spanning the boundary between the trailing CJK
-/// character of `left_context` and the leading syllable `cur_syl` (e.g., `玉` + `gui` -> `玉桂`,
-/// `苹` + `guo` -> `苹果`). Returns a mild additive cohesion bonus keyed by the second character.
-fn cross_boundary_compound_chars(
-    left_context: &str,
-    cur_syl: SyllableId,
-    lexicon: &Lexicon,
-) -> HashMap<String, f32> {
-    let mut bonuses = HashMap::new();
-    let Some(prev_ch) = left_context.trim_end().chars().last() else {
-        return bonuses;
-    };
-    if !('\u{4E00}'..='\u{9FA5}').contains(&prev_ch) {
-        return bonuses;
-    }
-    let prev_str = prev_ch.to_string();
-    let empty_overrides: HashMap<&str, &str> = HashMap::new();
-    let Some(prev_py) = annotate_chinese_word(&prev_str, &empty_overrides) else {
-        return bonuses;
-    };
-    let Some(prev_syl) = lookup_syllable(&prev_py) else {
-        return bonuses;
-    };
-    for entry in lexicon.lookup_exact(&[prev_syl, cur_syl]) {
-        let mut chars = entry.surface.chars();
-        if chars.next() == Some(prev_ch)
-            && let Some(second_ch) = chars.next()
-            && chars.next().is_none()
-        {
-            let bonus = 1.60 + (entry.log_prob + 6.5).clamp(0.0, 2.0) * 0.40;
-            let key = second_ch.to_string();
-            let slot = bonuses.entry(key).or_insert(0.0_f32);
-            *slot = slot.max(bonus);
-        }
-    }
-    bonuses
-}
-
-fn extract_context_anchors(left_context: &str) -> (String, String) {
-    let trimmed = left_context.trim_end_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '，' | '。' | '！' | '？' | '：' | ',' | '.')
-    });
-    if trimmed.is_empty() {
-        return (String::new(), String::new());
-    }
-    if let Some(last_ascii) = trimmed
-        .rsplit(|c: char| !c.is_ascii_alphanumeric())
-        .next()
-        .filter(|s| !s.is_empty())
-    {
-        return (String::new(), last_ascii.to_string());
-    }
-
-    let chars: Vec<char> = trimmed.chars().collect();
-    let n = chars.len();
-    let last_ch = chars[n - 1].to_string();
-    if is_transparent_particle(&last_ch) && n >= 3 {
-        let prev_content: String = chars[n - 3..n - 1].iter().collect();
-        return (prev_content, last_ch);
-    }
-    let last_two: String = chars[n.saturating_sub(2)..].iter().collect();
-    let prev_two: String = if n >= 4 {
-        chars[n - 4..n - 2].iter().collect()
-    } else {
-        String::new()
-    };
-    (prev_two, last_two)
-}
-
-/// Applies the 60ms Anti-Jitter Freeze Window when an asynchronous Stage-2 rerank arrives.
-#[must_use]
-pub fn apply_anti_jitter_freeze_window(
-    displayed: &[Candidate],
-    reranked: Vec<Candidate>,
-    elapsed_ms: u64,
-    freeze_after_ms: u64,
-) -> Vec<Candidate> {
-    if elapsed_ms <= freeze_after_ms || displayed.is_empty() || reranked.is_empty() {
-        return reranked;
-    }
-    let frozen_top = &displayed[0];
-    if reranked[0].text == frozen_top.text {
-        return reranked;
-    }
-
-    let mut stabilized = Vec::with_capacity(reranked.len() + 1);
-    stabilized.push(frozen_top.clone());
-    for cand in reranked {
-        if cand.text != frozen_top.text {
-            stabilized.push(cand);
-        }
-    }
-    stabilized
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3078,14 +2478,23 @@ mod tests {
 
         let cands = dec.decode("woshiyigebing", &lex, &store, &ctx);
         assert_eq!(cands[0].text, "我是一个兵");
-        let top6: Vec<&str> = cands.iter().take(6).map(|c| c.text.as_str()).collect();
+        // On a 5-char sentence, Slot #2..#5 immediately offer word-by-word prefix candidates
+        // (`我是`, ...), while alternative full-sentence beams (`我是一个饼`) remain in the
+        // full-span pool for Stage-2 neural reranking & later pages without dangling `并`!
+        assert_eq!(cands[1].text, "我是");
+        let full_texts: Vec<&str> = cands
+            .iter()
+            .filter(|c| c.consumed_bytes == "woshiyigebing".len())
+            .map(|c| c.text.as_str())
+            .collect();
         assert!(
-            top6.contains(&"我是一个饼"),
-            "expected 我是一个饼 in top-6 candidates, got {top6:?}"
+            full_texts.contains(&"我是一个饼"),
+            "expected 我是一个饼 in full-span candidate pool, got {full_texts:?}"
         );
         assert!(
-            !top6.iter().any(|t| t.ends_with('并')),
-            "dangling conjunction 并 after classifier 一个 must not enter top-6: {top6:?}"
+            !full_texts.iter().take(6).any(|t| t.ends_with('并')),
+            "dangling conjunction 并 after classifier 一个 must not enter top-6 full beams: \
+             {full_texts:?}"
         );
 
         let cands_chile = dec.decode("chilelianggebing", &lex, &store, &ctx);
@@ -3199,6 +2608,120 @@ mod tests {
         assert!(
             cands.iter().take(3).any(|c| c.text == "我的"),
             "2D touch hints should surface 我的 near top for near-miss woda: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn test_should_decode_mixed_jianpin_quanpin_and_limit_long_sentence_candidates() {
+        let mut lex = Lexicon::with_builtin_seed();
+        lex.insert_pinyin_word("可以", "ke yi", -2.5, false);
+        lex.insert_pinyin_word("愧", "kui", -5.2, false);
+        lex.insert_pinyin_word("不是", "bu shi", -2.4, false);
+        lex.insert_pinyin_word("怎么", "zen me", -2.6, false);
+        lex.insert_pinyin_word("现在", "xian zai", -2.7, false);
+        lex.insert_pinyin_word("知道", "zhi dao", -2.5, false);
+        lex.insert_pinyin_word("找到", "zhao dao", -3.2, false);
+        lex.insert_pinyin_word("你", "ni", -2.1, false);
+        lex.insert_pinyin_word("今天", "jin tian", -2.5, false);
+        lex.insert_pinyin_word("今天下午", "jin tian xia wu", -3.2, false);
+        lex.insert_pinyin_word("我们", "wo men", -2.3, false);
+        lex.insert_pinyin_word("一起", "yi qi", -2.6, false);
+        lex.insert_pinyin_word("去", "qu", -2.2, false);
+        lex.insert_pinyin_word("区", "qu", -3.5, false);
+        lex.insert_pinyin_word("取", "qu", -3.6, false);
+        lex.insert_pinyin_word("吃饭", "chi fan", -2.8, false);
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext::default();
+
+        // 1. Mixed Jianpin + Quanpin (`kyi` -> `可以`, `nikyi` -> `你可以`, `bshi` -> `不是`, `zme`
+        //    -> `怎么`, `zhdao` -> `知道`, `xianz` -> `现在`) consumes the FULL byte span!
+        let kyi = dec.decode("kyi", &lex, &store, &ctx);
+        assert_eq!(kyi[0].text, "可以");
+        assert_eq!(kyi[0].consumed_bytes, 3);
+        let nikyi = dec.decode("nikyi", &lex, &store, &ctx);
+        assert_eq!(nikyi[0].text, "你可以");
+        assert_eq!(nikyi[0].consumed_bytes, 5);
+        assert_eq!(dec.decode("bshi", &lex, &store, &ctx)[0].text, "不是");
+        assert_eq!(dec.decode("zme", &lex, &store, &ctx)[0].text, "怎么");
+        assert_eq!(dec.decode("zhdao", &lex, &store, &ctx)[0].text, "知道");
+        assert_eq!(dec.decode("xianz", &lex, &store, &ctx)[0].text, "现在");
+
+        // 2. Long sentences (`>= 5` chars) show ONLY #1 full-sentence prediction, immediately
+        //    followed by word-by-word prefix candidates (`今天下午`, `今天`, ...) in Slots #2..#5!
+        let long_q = "jintianxiawuwomenyiqiquchifan";
+        let long_cands = dec.decode(long_q, &lex, &store, &ctx);
+        assert_eq!(long_cands[0].text, "今天下午我们一起去吃饭");
+        assert_eq!(long_cands[0].consumed_bytes, long_q.len());
+        assert!(
+            long_cands[1].consumed_bytes < long_q.len(),
+            "slot #2 on long sentence must be a prefix word candidate, got {:?}",
+            long_cands[1]
+        );
+        assert_eq!(long_cands[1].text, "今天下午");
+        assert_eq!(long_cands[2].text, "今天");
+    }
+
+    #[test]
+    fn test_single_syllable_exposes_all_homophones_beyond_top_36() {
+        let mut lex = Lexicon::new();
+        let yan_chars = [
+            "言", "演", "烟", "眼", "盐", "严", "沿", "研", "验", "岩", "艳", "颜", "延", "铅",
+            "厌", "炎", "彦", "燕", "焉", "宴", "淹", "阎", "腌", "晏", "殷", "阉", "掩", "咽",
+            "谚", "雁", "妍", "谳", "衍", "焰", "闫", "俨", "偃", "檐", "砚", "嫣", "兖", "湮",
+            "奄", "魇", "堰", "咽", "琰",
+        ];
+        for (i, &ch) in yan_chars.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            lex.insert_pinyin_word(ch, "yan", -3.0 - (i as f32) * 0.05, false);
+        }
+        // Also populate 2-syllable completions to ensure they never push out #31+ single chars.
+        for (i, &w) in [
+            "研究", "严重", "颜色", "眼睛", "延迟", "延续", "严格", "验证",
+        ]
+        .iter()
+        .enumerate()
+        {
+            #[allow(clippy::cast_precision_loss)]
+            lex.insert_pinyin_word(w, "yan jiu", -2.5 - (i as f32) * 0.1, false);
+        }
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext::default();
+        let cands = dec.decode("yan", &lex, &store, &ctx);
+        for target in ["言", "妍", "衍", "焰", "闫", "檐", "砚", "嫣", "堰", "琰"] {
+            assert!(
+                cands.iter().any(|c| c.text == target),
+                "expected single-syllable yan to include `{target}`, total={}",
+                cands.len()
+            );
+        }
+        // Exhaustive Unicode CJK fallback: characters not even in `lex` (`玙`, `晟`, `晗`, `犇`)
+        // remain reachable strictly AFTER corpus-ranked characters!
+        let yan_idx_yan = cands.iter().position(|c| c.text == "言").unwrap_or(999);
+        let yan_idx_nv = cands.iter().position(|c| c.text == "妍").unwrap_or(999);
+        assert!(yan_idx_yan < yan_idx_nv);
+        assert!(
+            dec.decode("yu", &lex, &store, &ctx)
+                .iter()
+                .any(|c| c.text == "玙")
+        );
+        assert!(
+            dec.decode("sheng", &lex, &store, &ctx)
+                .iter()
+                .any(|c| c.text == "晟")
+        );
+        assert!(
+            dec.decode("han", &lex, &store, &ctx)
+                .iter()
+                .any(|c| c.text == "晗")
+        );
+        assert!(
+            dec.decode("ben", &lex, &store, &ctx)
+                .iter()
+                .any(|c| c.text == "犇")
         );
     }
 }

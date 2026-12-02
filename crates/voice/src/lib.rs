@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+mod deliver_hygiene;
+mod edit_tagger;
 mod error;
 mod mel;
 mod model;
@@ -18,9 +20,11 @@ mod postprocess;
 mod protocol;
 mod session;
 mod tokenizer;
+mod vad;
 mod worker;
 
 pub use crate::{
+    edit_tagger::{BidirEditTagger, EditTagDecision, reconstruct_from_tags, split_edit_atoms},
     error::VoiceError,
     mel::{
         HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, WhisperMelExtractor, compute_level,
@@ -30,10 +34,11 @@ pub use crate::{
         AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, VoiceModelConfig,
         VoiceQuantConfig,
     },
-    phonetic_rag::{PhoneticMemoryIndex, normalize_fuzzy_syllable},
+    phonetic_rag::{PackDictRag, PhoneticMemoryIndex, normalize_fuzzy_syllable},
     postprocess::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style},
     protocol::{HostMsg, VoiceDebugTrace, WorkerMsg},
     session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},
+    vad::{CausalMelVad, VadFrame, VadStreamState, VadTrimStats, discover_vad_model_path},
     worker::{DEFAULT_IDLE_EXIT_SECS, deliver_single_utterance, run_stdio_worker},
 };

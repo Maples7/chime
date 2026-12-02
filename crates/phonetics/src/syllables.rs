@@ -1,5 +1,9 @@
 //! Canonical sorted Mandarin Pinyin syllable inventory (toneless).
 
+use std::sync::OnceLock;
+
+use pinyin::ToPinyinMulti;
+
 /// Compact 16-bit identifier for a valid Mandarin syllable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SyllableId(pub u16);
@@ -84,6 +88,89 @@ pub fn canonical_syllable(id: SyllableId) -> &'static str {
         .get(usize::from(id.0))
         .copied()
         .unwrap_or("")
+}
+
+/// Returns `true` if `s` is a valid Mandarin Pinyin consonant initial (`b..w`, `zh`, `ch`, `sh`).
+#[must_use]
+pub fn is_pinyin_initial(s: &str) -> bool {
+    matches!(
+        s,
+        "b" | "p"
+            | "m"
+            | "f"
+            | "d"
+            | "t"
+            | "n"
+            | "l"
+            | "g"
+            | "k"
+            | "h"
+            | "j"
+            | "q"
+            | "x"
+            | "z"
+            | "c"
+            | "s"
+            | "r"
+            | "y"
+            | "w"
+            | "zh"
+            | "ch"
+            | "sh"
+    )
+}
+
+/// Expands a Mandarin consonant initial (`k`, `b`, `z`, `zh`, `sh`, ...) into all canonical
+/// [`SyllableId`]s sharing that prefix (for `z`/`c`/`s`, also includes `zh`/`ch`/`sh` so mixed
+/// Jianpin+Quanpin like `zme` recovers both `怎么` and `这么`).
+#[must_use]
+pub fn syllables_for_initial(init: &str) -> Vec<SyllableId> {
+    if !is_pinyin_initial(init) {
+        return Vec::new();
+    }
+    let start = CANONICAL_SYLLABLES.partition_point(|&s| s < init);
+    let mut out = Vec::with_capacity(24);
+    for (offset, &syl) in CANONICAL_SYLLABLES[start..].iter().enumerate() {
+        if !syl.starts_with(init) {
+            break;
+        }
+        if matches!(syl, "m" | "n" | "ng") {
+            continue;
+        }
+        if let Ok(id) = u16::try_from(start + offset) {
+            out.push(SyllableId(id));
+        }
+    }
+    out
+}
+
+/// Returns every Unicode CJK Unified Ideograph (`U+4E00..=U+9FFF`) whose Mandarin reading
+/// (including heteronyms) maps to `id`, lazily built once on first single-syllable lookup (~2 ms).
+#[must_use]
+pub fn unicode_chars_for_syllable(id: SyllableId) -> &'static [char] {
+    static INDEX: OnceLock<Vec<Vec<char>>> = OnceLock::new();
+    let table = INDEX.get_or_init(|| {
+        let mut buckets: Vec<Vec<char>> = vec![Vec::new(); CANONICAL_SYLLABLES.len()];
+        for cp in 0x4E00_u32..=0x9FFF_u32 {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let Some(multi) = ch.to_pinyin_multi() else {
+                continue;
+            };
+            for py in multi {
+                let norm = normalize_pinyin_syllable(py.plain());
+                if let Some(sid) = lookup_syllable(&norm) {
+                    let bucket = &mut buckets[usize::from(sid.0)];
+                    if bucket.last().copied() != Some(ch) && !bucket.contains(&ch) {
+                        bucket.push(ch);
+                    }
+                }
+            }
+        }
+        buckets
+    });
+    table.get(usize::from(id.0)).map_or(&[], Vec::as_slice)
 }
 
 #[cfg(test)]

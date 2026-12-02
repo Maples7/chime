@@ -681,6 +681,104 @@ code {
   border-bottom: none;
 }
 
+/* Release Notes Timeline Grid */
+.release-grid {
+  margin-top: 28px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.release-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px 22px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.release-card-latest {
+  border-color: var(--accent);
+  background: linear-gradient(180deg, rgba(230, 240, 242, 0.42) 0%, var(--surface) 48%);
+}
+
+.release-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.release-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.release-tag {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.release-badge-latest {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+}
+
+.release-date {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink-faint);
+}
+
+.release-link {
+  font-size: 0.8rem;
+  color: var(--ink-muted);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.release-link:hover {
+  color: var(--accent);
+}
+
+.release-card h3 {
+  font-size: 1rem;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.release-list {
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.88rem;
+  color: var(--ink-muted);
+}
+
+.release-list code {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  background: var(--surface-alt);
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--ink);
+}
+
 .footer {
   border-top: 1px solid var(--border);
   padding: 28px 0;
@@ -704,7 +802,8 @@ code {
   .hero-grid,
   .arch-grid,
   .pack-grid,
-  .diy-box {
+  .diy-box,
+  .release-grid {
     grid-template-columns: 1fr;
   }
   .metrics-strip {

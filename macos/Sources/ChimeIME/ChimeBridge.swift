@@ -144,13 +144,53 @@ public struct ChimeFuzzyDTO: Codable, Sendable, Equatable {
     public var in_ing: Bool
     public var ian_iang: Bool
     public var uan_uang: Bool
+    public var ue_ve: Bool
     public var fuzzy_penalty: Float
 
     public static let `default` = ChimeFuzzyDTO(
-        z_zh: true, c_ch: true, s_sh: true, n_l: false, f_h: false, r_l: false,
-        an_ang: true, en_eng: true, in_ing: true, ian_iang: true, uan_uang: true,
+        z_zh: false, c_ch: false, s_sh: false, n_l: false, f_h: false, r_l: false,
+        an_ang: false, en_eng: false, in_ing: false, ian_iang: false, uan_uang: false,
+        ue_ve: true,
         fuzzy_penalty: 0.52
     )
+
+    public init(
+        z_zh: Bool, c_ch: Bool, s_sh: Bool, n_l: Bool, f_h: Bool, r_l: Bool,
+        an_ang: Bool, en_eng: Bool, in_ing: Bool, ian_iang: Bool, uan_uang: Bool,
+        ue_ve: Bool = true,
+        fuzzy_penalty: Float = 0.52
+    ) {
+        self.z_zh = z_zh
+        self.c_ch = c_ch
+        self.s_sh = s_sh
+        self.n_l = n_l
+        self.f_h = f_h
+        self.r_l = r_l
+        self.an_ang = an_ang
+        self.en_eng = en_eng
+        self.in_ing = in_ing
+        self.ian_iang = ian_iang
+        self.uan_uang = uan_uang
+        self.ue_ve = ue_ve
+        self.fuzzy_penalty = fuzzy_penalty
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.z_zh = try c.decodeIfPresent(Bool.self, forKey: .z_zh) ?? false
+        self.c_ch = try c.decodeIfPresent(Bool.self, forKey: .c_ch) ?? false
+        self.s_sh = try c.decodeIfPresent(Bool.self, forKey: .s_sh) ?? false
+        self.n_l = try c.decodeIfPresent(Bool.self, forKey: .n_l) ?? false
+        self.f_h = try c.decodeIfPresent(Bool.self, forKey: .f_h) ?? false
+        self.r_l = try c.decodeIfPresent(Bool.self, forKey: .r_l) ?? false
+        self.an_ang = try c.decodeIfPresent(Bool.self, forKey: .an_ang) ?? false
+        self.en_eng = try c.decodeIfPresent(Bool.self, forKey: .en_eng) ?? false
+        self.in_ing = try c.decodeIfPresent(Bool.self, forKey: .in_ing) ?? false
+        self.ian_iang = try c.decodeIfPresent(Bool.self, forKey: .ian_iang) ?? false
+        self.uan_uang = try c.decodeIfPresent(Bool.self, forKey: .uan_uang) ?? false
+        self.ue_ve = try c.decodeIfPresent(Bool.self, forKey: .ue_ve) ?? true
+        self.fuzzy_penalty = try c.decodeIfPresent(Float.self, forKey: .fuzzy_penalty) ?? 0.52
+    }
 }
 
 /// Offline MLX hold-to-talk voice dictation settings (`[voice]` in `config.toml`).
@@ -229,6 +269,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var page_size: Int
     public var candidate_font_size: Int
     public var candidate_layout: String
+    public var candidate_theme: String
     public var auto_check_updates: Bool
     public var emoji_suggestions: Bool
     public var kaomoji_suggestions: Bool
@@ -260,6 +301,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         page_size: 5,
         candidate_font_size: 15,
         candidate_layout: "horizontal",
+        candidate_theme: "system",
         auto_check_updates: true,
         emoji_suggestions: true,
         kaomoji_suggestions: true,
@@ -292,6 +334,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         page_size: Int,
         candidate_font_size: Int,
         candidate_layout: String,
+        candidate_theme: String = "system",
         auto_check_updates: Bool,
         emoji_suggestions: Bool,
         kaomoji_suggestions: Bool,
@@ -322,6 +365,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.page_size = page_size
         self.candidate_font_size = candidate_font_size
         self.candidate_layout = candidate_layout
+        self.candidate_theme = candidate_theme
         self.auto_check_updates = auto_check_updates
         self.emoji_suggestions = emoji_suggestions
         self.kaomoji_suggestions = kaomoji_suggestions
@@ -355,6 +399,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.page_size = try c.decodeIfPresent(Int.self, forKey: .page_size) ?? 5
         self.candidate_font_size = try c.decodeIfPresent(Int.self, forKey: .candidate_font_size) ?? 15
         self.candidate_layout = try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
+        self.candidate_theme = try c.decodeIfPresent(String.self, forKey: .candidate_theme) ?? "system"
         self.auto_check_updates = try c.decodeIfPresent(Bool.self, forKey: .auto_check_updates) ?? true
         self.emoji_suggestions = try c.decodeIfPresent(Bool.self, forKey: .emoji_suggestions) ?? true
         self.kaomoji_suggestions = try c.decodeIfPresent(Bool.self, forKey: .kaomoji_suggestions) ?? true
@@ -438,6 +483,8 @@ public final class ChimeEngineBridge {
         }
         if let cfg = self.getConfig() {
             self.cachedConfig = cfg
+            CandidatePanel.shared.applyTheme(id: cfg.candidate_theme)
+            StatusToastPanel.shared.applyTheme(id: cfg.candidate_theme)
         }
 
         CandidatePanel.shared.onSelectCandidate = { [weak self] pageRelIdx in
@@ -1340,6 +1387,8 @@ public final class ChimeEngineBridge {
         }
         if ok {
             cachedConfig = config
+            CandidatePanel.shared.applyTheme(id: config.candidate_theme)
+            StatusToastPanel.shared.applyTheme(id: config.candidate_theme)
         }
         return ok
     }
@@ -1370,12 +1419,39 @@ public final class ChimeEngineBridge {
         chime_reload_assets(handle)
         if let cfg = getConfig() {
             cachedConfig = cfg
+            CandidatePanel.shared.applyTheme(id: cfg.candidate_theme)
+            StatusToastPanel.shared.applyTheme(id: cfg.candidate_theme)
         }
     }
 
     public func clearUserHabits() {
         guard let handle else { return }
         chime_clear_user_habits(handle)
+    }
+
+    public struct UserSyncImportReport: Decodable, Sendable {
+        public let habits_merged: Int
+        public let bigrams_merged: Int
+        public let app_affinity_merged: Int
+        public let negative_feedback_merged: Int
+        public let total_habits: Int
+    }
+
+    public func exportUserSyncData() -> Data? {
+        guard let handle, let rawPtr = chime_export_user_sync_json(handle) else { return nil }
+        defer { chime_string_free(rawPtr) }
+        return String(cString: rawPtr).data(using: .utf8)
+    }
+
+    public func importUserSyncData(_ data: Data) -> UserSyncImportReport? {
+        guard let handle, let jsonStr = String(data: data, encoding: .utf8) else { return nil }
+        let rawPtr: UnsafeMutablePointer<CChar>? = jsonStr.withCString { ptr in
+            chime_import_user_sync_json(handle, ptr)
+        }
+        guard let rawPtr else { return nil }
+        defer { chime_string_free(rawPtr) }
+        guard let respData = String(cString: rawPtr).data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(UserSyncImportReport.self, from: respData)
     }
 
     private func scheduleAsyncRerankPoll(controllerKey: ObjectIdentifier, sessionId: UInt64) {

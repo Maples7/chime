@@ -1,6 +1,168 @@
 import AppKit
 import QuartzCore
 
+/// Subtle, low-saturation color palettes for Chime's floating candidate bar and status HUD,
+/// each adapting smoothly to both macOS Light Mode and Dark Mode.
+public enum CandidateThemePalette: String, CaseIterable, Sendable {
+    case system = "system"
+    case mistBlue = "mist_blue"
+    case celadon = "celadon"
+    case ricePaper = "rice_paper"
+    case sakuraMist = "sakura_mist"
+    case inkSlate = "ink_slate"
+
+    public static func resolve(_ raw: String) -> CandidateThemePalette {
+        CandidateThemePalette(rawValue: raw) ?? .system
+    }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .mistBlue: return "雾蓝晴空"
+        case .celadon: return "淡青玉竹"
+        case .ricePaper: return "宣纸暖白"
+        case .sakuraMist: return "浅樱烟霞"
+        case .inkSlate: return "墨玉素灰"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .system: return "原生毛玻璃"
+        case .mistBlue: return "清透浅蓝"
+        case .celadon: return "素雅青绿"
+        case .ricePaper: return "温润米白"
+        case .sakuraMist: return "淡雅烟粉"
+        case .inkSlate: return "极简素灰"
+        }
+    }
+
+    private static func dynamic(light: (CGFloat, CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat, CGFloat)) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
+        }
+    }
+
+    /// Subtle translucent tint drawn over `NSVisualEffectView` (`.clear` for native system look).
+    public var panelTint: NSColor {
+        switch self {
+        case .system:
+            return .clear
+        case .mistBlue:
+            return Self.dynamic(light: (0.945, 0.969, 0.992, 0.84), dark: (0.102, 0.137, 0.184, 0.84))
+        case .celadon:
+            return Self.dynamic(light: (0.945, 0.973, 0.961, 0.84), dark: (0.102, 0.149, 0.133, 0.84))
+        case .ricePaper:
+            return Self.dynamic(light: (0.980, 0.965, 0.933, 0.88), dark: (0.153, 0.141, 0.122, 0.86))
+        case .sakuraMist:
+            return Self.dynamic(light: (0.992, 0.957, 0.965, 0.85), dark: (0.165, 0.118, 0.137, 0.85))
+        case .inkSlate:
+            return Self.dynamic(light: (0.965, 0.969, 0.973, 0.88), dark: (0.122, 0.125, 0.137, 0.88))
+        }
+    }
+
+    public var borderColor: NSColor {
+        switch self {
+        case .system:
+            return NSColor.separatorColor.withAlphaComponent(0.35)
+        case .mistBlue:
+            return Self.dynamic(light: (0.690, 0.800, 0.902, 0.65), dark: (0.310, 0.455, 0.608, 0.50))
+        case .celadon:
+            return Self.dynamic(light: (0.686, 0.824, 0.761, 0.65), dark: (0.298, 0.486, 0.412, 0.50))
+        case .ricePaper:
+            return Self.dynamic(light: (0.855, 0.808, 0.725, 0.72), dark: (0.431, 0.376, 0.306, 0.52))
+        case .sakuraMist:
+            return Self.dynamic(light: (0.906, 0.769, 0.804, 0.65), dark: (0.518, 0.341, 0.396, 0.50))
+        case .inkSlate:
+            return Self.dynamic(light: (0.800, 0.816, 0.835, 0.70), dark: (0.325, 0.341, 0.369, 0.55))
+        }
+    }
+
+    public var accentColor: NSColor {
+        switch self {
+        case .system:
+            return NSColor.controlAccentColor
+        case .mistBlue:
+            return Self.dynamic(light: (0.220, 0.482, 0.745, 1.0), dark: (0.478, 0.725, 0.957, 1.0))
+        case .celadon:
+            return Self.dynamic(light: (0.208, 0.522, 0.412, 1.0), dark: (0.443, 0.773, 0.655, 1.0))
+        case .ricePaper:
+            return Self.dynamic(light: (0.635, 0.400, 0.212, 1.0), dark: (0.847, 0.635, 0.435, 1.0))
+        case .sakuraMist:
+            return Self.dynamic(light: (0.745, 0.376, 0.471, 1.0), dark: (0.910, 0.588, 0.671, 1.0))
+        case .inkSlate:
+            return Self.dynamic(light: (0.310, 0.341, 0.392, 1.0), dark: (0.678, 0.710, 0.761, 1.0))
+        }
+    }
+
+    public var selectedBackground: NSColor {
+        switch self {
+        case .system:
+            return NSColor.controlAccentColor.withAlphaComponent(0.20)
+        default:
+            return accentColor.withAlphaComponent(0.17)
+        }
+    }
+
+    public var selectedHoverBackground: NSColor {
+        switch self {
+        case .system:
+            return NSColor.controlAccentColor.withAlphaComponent(0.28)
+        default:
+            return accentColor.withAlphaComponent(0.25)
+        }
+    }
+
+    public var normalBackground: NSColor {
+        switch self {
+        case .system:
+            return NSColor.quaternaryLabelColor.withAlphaComponent(0.05)
+        default:
+            return accentColor.withAlphaComponent(0.04)
+        }
+    }
+
+    public var normalHoverBackground: NSColor {
+        switch self {
+        case .system:
+            return NSColor.quaternaryLabelColor.withAlphaComponent(0.16)
+        default:
+            return accentColor.withAlphaComponent(0.11)
+        }
+    }
+
+    public var primaryText: NSColor {
+        switch self {
+        case .system:
+            return NSColor.labelColor
+        case .ricePaper:
+            return Self.dynamic(light: (0.196, 0.165, 0.133, 1.0), dark: (0.941, 0.914, 0.867, 1.0))
+        default:
+            return Self.dynamic(light: (0.125, 0.145, 0.173, 1.0), dark: (0.933, 0.945, 0.961, 1.0))
+        }
+    }
+
+    public var secondaryText: NSColor {
+        switch self {
+        case .system:
+            return NSColor.secondaryLabelColor
+        default:
+            return primaryText.withAlphaComponent(0.62)
+        }
+    }
+
+    public var tertiaryText: NSColor {
+        switch self {
+        case .system:
+            return NSColor.tertiaryLabelColor
+        default:
+            return primaryText.withAlphaComponent(0.45)
+        }
+    }
+}
+
 /// Interactive borderless, non-activating 120Hz candidate panel supporting:
 /// 1. Compact `1x5` horizontal/vertical candidate bar with `[中/英]` & `[中。/英.]` toggles + `⌄` expand;
 /// 2. Doubao-style `5x5` 2D candidate grid (`↓` key) with phrases + single characters;
@@ -23,7 +185,10 @@ public final class CandidatePanel: NSPanel {
     public var onTogglePunctuation: (() -> Void)?
     public var onToggleEnglish: (() -> Void)?
 
+    private let vibrancy = NSVisualEffectView()
+    private let tintOverlay = NSView()
     private let rootStack = NSStackView()
+    private var theme: CandidateThemePalette = .system
 
     // Composition-session anchor state (cleared on `hide()`)
     private var sessionAnchorCaret: NSRect?
@@ -33,6 +198,20 @@ public final class CandidatePanel: NSPanel {
     /// Returns the currently locked composition caret anchor if the panel is visible.
     public var activeAnchorCaret: NSRect? {
         isVisible ? sessionAnchorCaret : nil
+    }
+
+    /// Updates the floating candidate panel's color theme immediately.
+    public func applyTheme(id: String) {
+        self.theme = CandidateThemePalette.resolve(id)
+        refreshChromeColors()
+    }
+
+    private func refreshChromeColors() {
+        let appearance = self.effectiveAppearance
+        appearance.performAsCurrentDrawingAppearance {
+            vibrancy.layer?.borderColor = theme.borderColor.cgColor
+            tintOverlay.layer?.backgroundColor = theme.panelTint.cgColor
+        }
     }
 
     private init() {
@@ -48,15 +227,18 @@ public final class CandidatePanel: NSPanel {
         self.hasShadow = true
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let vibrancy = NSVisualEffectView()
         vibrancy.material = .popover
         vibrancy.blendingMode = .behindWindow
         vibrancy.state = .active
         vibrancy.wantsLayer = true
         vibrancy.layer?.cornerRadius = 11.0
         vibrancy.layer?.masksToBounds = true
-        vibrancy.layer?.borderWidth = 0.5
-        vibrancy.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        vibrancy.layer?.borderWidth = 0.75
+        vibrancy.layer?.borderColor = theme.borderColor.cgColor
+
+        tintOverlay.wantsLayer = true
+        tintOverlay.layer?.backgroundColor = theme.panelTint.cgColor
+        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
 
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
@@ -64,8 +246,13 @@ public final class CandidatePanel: NSPanel {
         rootStack.edgeInsets = NSEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)
         rootStack.translatesAutoresizingMaskIntoConstraints = false
 
+        vibrancy.addSubview(tintOverlay)
         vibrancy.addSubview(rootStack)
         NSLayoutConstraint.activate([
+            tintOverlay.leadingAnchor.constraint(equalTo: vibrancy.leadingAnchor),
+            tintOverlay.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor),
+            tintOverlay.topAnchor.constraint(equalTo: vibrancy.topAnchor),
+            tintOverlay.bottomAnchor.constraint(equalTo: vibrancy.bottomAnchor),
             rootStack.leadingAnchor.constraint(equalTo: vibrancy.leadingAnchor),
             rootStack.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor),
             rootStack.topAnchor.constraint(equalTo: vibrancy.topAnchor),
@@ -93,6 +280,7 @@ public final class CandidatePanel: NSPanel {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
+        refreshChromeColors()
         rootStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let fontSize = CGFloat(max(13, min(20, response.candidate_font_size)))
         let lockedCellHeight = ceil(fontSize * 1.45) + 8.0
@@ -206,11 +394,11 @@ public final class CandidatePanel: NSPanel {
         let iconBadge = makeTagBadge(text: "⇥ 联想", accent: true)
         let textLabel = NSTextField(labelWithString: ghostText)
         textLabel.font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
-        textLabel.textColor = NSColor.labelColor
+        textLabel.textColor = theme.primaryText
 
         let hintLabel = NSTextField(labelWithString: "Tab 补全 · Esc 忽略")
         hintLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        hintLabel.textColor = NSColor.tertiaryLabelColor
+        hintLabel.textColor = theme.tertiaryText
 
         row.addArrangedSubview(iconBadge)
         row.addArrangedSubview(textLabel)
@@ -279,7 +467,7 @@ public final class CandidatePanel: NSPanel {
 
         let preeditLabel = NSTextField(labelWithString: response.preedit_text)
         preeditLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
-        preeditLabel.textColor = NSColor.secondaryLabelColor
+        preeditLabel.textColor = theme.secondaryText
         header.addArrangedSubview(preeditLabel)
 
         let spacer = NSView()
@@ -290,7 +478,7 @@ public final class CandidatePanel: NSPanel {
             let pageText = "\(response.page_index + 1)/\(response.total_pages)  (-/= 翻页)"
             let pageBadge = NSTextField(labelWithString: pageText)
             pageBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-            pageBadge.textColor = NSColor.tertiaryLabelColor
+            pageBadge.textColor = theme.tertiaryText
             header.addArrangedSubview(pageBadge)
         }
 
@@ -371,12 +559,8 @@ public final class CandidatePanel: NSPanel {
         fixedWidth: CGFloat?,
         fixedHeight: CGFloat
     ) -> NSView {
-        let baseBg = isSelected
-            ? NSColor.controlAccentColor.withAlphaComponent(0.20)
-            : NSColor.quaternaryLabelColor.withAlphaComponent(0.05)
-        let hoverBg = isSelected
-            ? NSColor.controlAccentColor.withAlphaComponent(0.28)
-            : NSColor.quaternaryLabelColor.withAlphaComponent(0.16)
+        let baseBg = isSelected ? theme.selectedBackground : theme.normalBackground
+        let hoverBg = isSelected ? theme.selectedHoverBackground : theme.normalHoverBackground
         let container = ClickableCandidateView(
             candidateIndex: clickIndex,
             normalColor: baseBg,
@@ -386,7 +570,9 @@ public final class CandidatePanel: NSPanel {
         }
         container.wantsLayer = true
         container.layer?.cornerRadius = 6.0
-        container.layer?.backgroundColor = baseBg.cgColor
+        self.effectiveAppearance.performAsCurrentDrawingAppearance {
+            container.layer?.backgroundColor = baseBg.cgColor
+        }
 
         let label = NSTextField(
             labelWithAttributedString: formatCandidate(
@@ -424,14 +610,14 @@ public final class CandidatePanel: NSPanel {
         if let num = displayNumber {
             let indexAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: idxSize, weight: .medium),
-                .foregroundColor: isSelected ? NSColor.controlAccentColor : NSColor.secondaryLabelColor
+                .foregroundColor: isSelected ? theme.accentColor : theme.secondaryText
             ]
             result.append(NSAttributedString(string: "\(num). ", attributes: indexAttrs))
         }
 
         var wordAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: fontSize, weight: isSelected ? .semibold : .regular),
-            .foregroundColor: NSColor.labelColor
+            .foregroundColor: theme.primaryText
         ]
         if item.kind == "TypoCorrected" {
             wordAttrs[.underlineStyle] = NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue
@@ -442,7 +628,7 @@ public final class CandidatePanel: NSPanel {
         if item.kind == "Completion" {
             let tabAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-                .foregroundColor: NSColor.controlAccentColor
+                .foregroundColor: theme.accentColor
             ]
             result.append(NSAttributedString(string: " ⇥", attributes: tabAttrs))
         }
@@ -453,13 +639,15 @@ public final class CandidatePanel: NSPanel {
         let box = NSView()
         box.wantsLayer = true
         box.layer?.cornerRadius = 5.0
-        box.layer?.backgroundColor = (accent ? NSColor.controlAccentColor : NSColor.secondaryLabelColor)
-            .withAlphaComponent(0.16).cgColor
+        let badgeColor = accent ? theme.accentColor : theme.secondaryText
+        self.effectiveAppearance.performAsCurrentDrawingAppearance {
+            box.layer?.backgroundColor = badgeColor.withAlphaComponent(0.16).cgColor
+        }
         box.translatesAutoresizingMaskIntoConstraints = false
 
         let lbl = NSTextField(labelWithString: text)
         lbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        lbl.textColor = accent ? NSColor.controlAccentColor : NSColor.secondaryLabelColor
+        lbl.textColor = badgeColor
         lbl.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(lbl)
         NSLayoutConstraint.activate([
@@ -480,11 +668,13 @@ public final class CandidatePanel: NSPanel {
         btn.toolTip = tooltip
         btn.wantsLayer = true
         btn.layer?.cornerRadius = 5.0
-        btn.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.18).cgColor
+        self.effectiveAppearance.performAsCurrentDrawingAppearance {
+            btn.layer?.backgroundColor = theme.normalHoverBackground.cgColor
+        }
 
         let lbl = NSTextField(labelWithString: title)
         lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        lbl.textColor = NSColor.secondaryLabelColor
+        lbl.textColor = theme.secondaryText
         lbl.translatesAutoresizingMaskIntoConstraints = false
         btn.addSubview(lbl)
         NSLayoutConstraint.activate([
@@ -556,8 +746,24 @@ public final class CandidatePanel: NSPanel {
 public final class StatusToastPanel: NSPanel {
     public static let shared = StatusToastPanel()
 
+    private let vibrancy = NSVisualEffectView()
+    private let tintOverlay = NSView()
     private let label = NSTextField(labelWithString: "中")
     private var dismissTask: Task<Void, Never>?
+    private var theme: CandidateThemePalette = .system
+
+    public func applyTheme(id: String) {
+        self.theme = CandidateThemePalette.resolve(id)
+        refreshChromeColors()
+    }
+
+    private func refreshChromeColors() {
+        self.effectiveAppearance.performAsCurrentDrawingAppearance {
+            vibrancy.layer?.borderColor = theme.borderColor.cgColor
+            tintOverlay.layer?.backgroundColor = theme.panelTint.cgColor
+        }
+        label.textColor = theme.primaryText
+    }
 
     private init() {
         super.init(
@@ -573,23 +779,31 @@ public final class StatusToastPanel: NSPanel {
         self.ignoresMouseEvents = true
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let vibrancy = NSVisualEffectView()
         vibrancy.material = .hudWindow
         vibrancy.blendingMode = .behindWindow
         vibrancy.state = .active
         vibrancy.wantsLayer = true
         vibrancy.layer?.cornerRadius = 8.0
         vibrancy.layer?.masksToBounds = true
-        vibrancy.layer?.borderWidth = 0.5
-        vibrancy.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        vibrancy.layer?.borderWidth = 0.75
+        vibrancy.layer?.borderColor = theme.borderColor.cgColor
+
+        tintOverlay.wantsLayer = true
+        tintOverlay.layer?.backgroundColor = theme.panelTint.cgColor
+        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
 
         label.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        label.textColor = NSColor.labelColor
+        label.textColor = theme.primaryText
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
+        vibrancy.addSubview(tintOverlay)
         vibrancy.addSubview(label)
 
         NSLayoutConstraint.activate([
+            tintOverlay.leadingAnchor.constraint(equalTo: vibrancy.leadingAnchor),
+            tintOverlay.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor),
+            tintOverlay.topAnchor.constraint(equalTo: vibrancy.topAnchor),
+            tintOverlay.bottomAnchor.constraint(equalTo: vibrancy.bottomAnchor),
             label.leadingAnchor.constraint(equalTo: vibrancy.leadingAnchor, constant: 10),
             label.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor, constant: -10),
             label.topAnchor.constraint(equalTo: vibrancy.topAnchor, constant: 6),
@@ -606,6 +820,7 @@ public final class StatusToastPanel: NSPanel {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        refreshChromeColors()
         label.stringValue = badge
         self.contentView?.layoutSubtreeIfNeeded()
         let rawFitting = self.contentView?.fittingSize ?? NSSize(width: 44, height: 30)

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Chime 拼音 — macOS Apple Silicon 端侧神经拼音与离线语音输入法</title>
-  <meta name="description" content="100% 离线、零遥测的 macOS 14+ Apple Silicon 中文神经拼音与离线双语语音输入法。键盘侧 BI-12L SOUP-50 + SNLM（139.6 MB / 逐键 13.1 ms）单模型盲测 94.06% / Tier-2 94.55%；语音侧 Wave 10 联合编解码 QAT 双语技术词 CER 仅 0.85%，支持 Phonetic RAG 与外挂 MLX LoRA。" />
+  <meta name="description" content="100% 离线、零遥测的 macOS 14+ Apple Silicon 中文神经拼音与双档离线双语语音输入法。键盘侧 BI-12L SOUP-50 + SNLM（139.6 MB / 逐键 13.1 ms）单模型盲测 94.06% / Tier-2 94.55%；语音侧支持 Wave 15 0.6B 标准版（460 MB）与 Mac Pro 1.7B 旗舰版（853 MB）一键切换，Deliver-75 达 75/75 满分，并支持 Mac ↔ iPhone .chimesync 词库同步。" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -21,6 +21,7 @@
         <a href="#benchmarks" data-i18n="nav.bench">官方基准</a>
         <a href="#packs" data-i18n="nav.packs">LoRA &amp; Tier-2</a>
         <a href="#diy" data-i18n="nav.diy">私有卡带</a>
+        <a href="#releases" data-i18n="nav.releases">更新日志</a>
         <a href="chime-paper.pdf" target="_blank" rel="noopener">Paper (PDF) ↗</a>
         <a class="gh-link" id="repo-link" href="https://github.com/tyrchen/chime" target="_blank" rel="noopener">GitHub ↗</a>
         <button id="lang-toggle" class="lang-btn" type="button" aria-label="Switch language">EN</button>
@@ -35,7 +36,7 @@
           <p class="eyebrow" data-i18n="hero.eyebrow">macOS 14+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0</p>
           <h1 data-i18n="hero.title">139.6 MB 十二层 SNLM 单模型破 94%，+481 MB Tier-2 盲测冲上 94.55%。</h1>
           <p class="lead" data-i18n="hero.lead">
-            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法与离线语音听写引擎（Rust + Swift 6）。键盘侧基于 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>实现纯单模型盲测 <strong>94.06%</strong>，挂载 <strong>481 MB <code>14B-BI-16L</code></strong> Tier-2 达 <strong>94.55%</strong>（<code>MRR 0.9560</code>）；语音侧搭载 <strong>Chime Deliver Protocol v1（Wave 10 联合编解码 QAT）</strong>，双语技术词有偏置 CER 仅 <strong>0.85%</strong>，集成终身个人记忆 Phonetic RAG、中文拆字说明自动抹除、<code>1.93×</code> 投机解码加速与可热插拔外挂 MLX LoRA。
+            Chime 是一款专为 Apple Silicon 打造的 100% 离线中文神经输入法与双档离线语音引擎（Rust + Swift 6）。键盘侧基于 <strong>BI-12L <code>SOUP-50 + SNLM</code>（139.6 MB · 逐键 <code>p50 = 13.1 ms</code>）</strong>实现纯单模型盲测 <strong>94.06%</strong>，挂载 <strong>481 MB <code>14B-BI-16L</code></strong> Tier-2 达 <strong>94.55%</strong>（<code>MRR 0.9560</code>），支持 AirDrop <code>.chimesync</code> 跨设备同步个人词库；语音侧提供 <strong>Wave 15 标准版（0.6B · 460 MB）</strong> 与可选 <strong>Mac Pro 旗舰版（1.7B · 853 MB）</strong>一键切换，真实人声中英混说 <code>ASCEND</code> CER 低至 <strong>5.79%</strong>、<code>Deliver-75</code> 动作准确率 <strong>75/75 (100%)</strong>。
           </p>
           <div class="cta-row">
             <a class="btn btn-primary" id="dl-pkg" href="https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg">
@@ -53,8 +54,8 @@
               <span class="metric-lbl" data-i18n="m.holdout">拼音单模型 / +481MB T2 盲测</span>
             </div>
             <div class="metric">
-              <span class="metric-val">0.85% CER</span>
-              <span class="metric-lbl" data-i18n="m.voiceCer">Wave 10 双语技术词有偏置</span>
+              <span class="metric-val">75/75 · 5.79%</span>
+              <span class="metric-lbl" data-i18n="m.voiceCer">Deliver 满分 / Pro 1.7B 实声混说</span>
             </div>
             <div class="metric">
               <span class="metric-val">13.1 ms / 0.011 RTF</span>
@@ -106,10 +107,10 @@
     <section class="section" id="architecture">
       <div class="container">
         <div class="section-header">
-          <p class="eyebrow" data-i18n="arch.eyebrow">BI-12L SNLM 拼音引擎 · EAGLE-1L 灰字 · &lt;500 MB Tier-2 · Wave 10 离线双语语音</p>
-          <h2 data-i18n="arch.title">端侧键盘拼音与离线双语语音双擎架构</h2>
+          <p class="eyebrow" data-i18n="arch.eyebrow">BI-12L SNLM 拼音引擎 · EAGLE-1L 灰字 · &lt;500 MB Tier-2 · 双档离线双语语音</p>
+          <h2 data-i18n="arch.title">端侧键盘拼音与双档离线语音协同架构</h2>
           <p data-i18n="arch.desc">
-            键盘侧通过 Born-Again + <code>Qwen3-14B-Base</code> 在线蒸馏权重融合（<code>SOUP-50</code>）与原生自归一化输出头（<code>SNLM</code>）将主力模型精简至 12 层 <code>139.6 MB</code>，共享隐状态挂载 <code>EAGLE-1L</code> 与智能标点头；语音侧以同一套混合精度定律驱动 <code>Qwen3-ASR-0.6B</code> 两阶段同模型听写与润色，并支持应用升级时自动同步新版语音与基础模型。
+            键盘侧通过 Born-Again + <code>Qwen3-14B-Base</code> 在线蒸馏权重融合（<code>SOUP-50</code>）与原生自归一化输出头（<code>SNLM</code>）将主力模型精简至 12 层 <code>139.6 MB</code>，并支持 <code>.chimesync</code> 离线词库快照跨设备同步；语音侧提供 <code>Wave 15 0.6B</code>（460 MB）与 <code>Mac Pro 1.7B</code>（853 MB）双档同模型两阶段引擎，并支持应用升级自动同步更新。
           </p>
         </div>
 
@@ -136,10 +137,10 @@
             </p>
           </article>
           <article class="arch-card">
-            <div class="arch-step">04 · Wave 10 Joint QAT + Deliver Protocol v1 (550 MB)</div>
-            <h3 data-i18n="arch.c4Title">同模型两阶段离线双语语音：0.85% 技术词 CER 与可插拔 LoRA</h3>
+            <div class="arch-step">04 · Dual-Tier Voice: Wave 15 0.6B (460 MB) &amp; Pro 1.7B (853 MB)</div>
+            <h3 data-i18n="arch.c4Title">双档同模型两阶段离线语音：Deliver 75/75 满分与实声混说 2–3× 降错</h3>
             <p data-i18n="arch.c4Body">
-              复用常驻 <code>Qwen3-ASR-0.6B</code> 解码器零额外显存完成 Pass 1 声学听写与 Pass 2 全局润色（<code>[APPEND]/[REWRITE]/[NOOP]</code>），结合联合编解码 QAT、终身个人记忆 Phonetic RAG、中文拆字自动抹除、滞回 VAD Min-Cut、<code>1.93×</code> 投机解码与外挂双路 MLX LoRA，实测加载 <code>64 ms</code>、<code>RTF 0.011</code>。
+              默认 <strong>Wave 15 标准版（0.6B · 460 MB）</strong>由 <code>Pro 1.7B</code> 教师蒸馏并经联合编解码 QAT，真实人声中英混说 <code>ASCEND</code> CER 骤降至 <strong>8.10%</strong>；可选 <strong>Mac Pro 旗舰版（1.7B · 853 MB）</strong>更达 <strong>4.71%</strong> <code>FLEURS</code> 与 <strong>5.79%</strong> <code>ASCEND</code>。全系支持两阶段 <code>Chime Deliver Protocol v1</code>、终身 Phonetic RAG 与外挂双路 MLX LoRA。
             </p>
           </article>
         </div>
@@ -150,9 +151,9 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.21.0 · 键盘拼音 + 离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.26.1 · 键盘拼音 + 双档离线语音）</h2>
           <p data-i18n="bench.desc">
-            键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>Wave10-Eval-15</code>（Phonetic RAG / 拆字抹除 / 静音回声）。
+            键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
         </div>
 
@@ -218,7 +219,7 @@
                 <td class="num">82.07% (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.18.0–v0.21.0</code> · 动态个人实体 + 半简拼 + 混输纠错 + 跨模态语音记忆（纯单模型）</td>
+                <td><code>v0.18.0–v0.22.0</code> · 动态个人实体 + Route-A 混合简拼 + 混输纠错 + <code>.chimesync</code> 同步（纯单模型）</td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (MRR 0.9707)</td>
                 <td class="num"><strong>94.06%</strong> (MRR 0.9530)</td>
@@ -226,7 +227,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.18.0–v0.21.0</code> · + 可选 <code>&lt;500 MB</code> <code>14B-BI-16L</code> Tier-2 (14.5%)</td>
+                <td><code>v0.18.0–v0.22.0</code> · + 可选 <code>&lt;500 MB</code> <code>14B-BI-16L</code> Tier-2 (14.5%)</td>
                 <td class="num"><strong>139.6 MB (+481 MB)</strong></td>
                 <td class="num"><strong>96.10%</strong> (MRR 0.9746)</td>
                 <td class="num"><strong>94.55%</strong> (MRR 0.9560)</td>
@@ -241,11 +242,11 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>离线双语语音 · 版本与 Wave 演进（120K 词表 Qwen3-ASR-0.6B）</th>
+                <th>离线双语语音 · 版本与 Wave 演进（120K 词表 Qwen3-ASR）</th>
                 <th class="num">模型体积</th>
                 <th class="num">FLEURS CER ↓</th>
-                <th class="num">技术词无偏置 CER ↓</th>
-                <th class="num">技术词有偏置 CER / 召回</th>
+                <th class="num">ASCEND 实声混说 ↓</th>
+                <th class="num">技术词 / 毕业套件</th>
                 <th class="num">Deliver-75 (Act / FR / Sil)</th>
               </tr>
             </thead>
@@ -254,7 +255,7 @@
                 <td>Base · 原始 <code>Qwen3-ASR-0.6B</code> PTQ (<code>a4e8d4</code>)</td>
                 <td class="num">470 MB</td>
                 <td class="num">5.11%</td>
-                <td class="num">8.61%</td>
+                <td class="num">—</td>
                 <td class="num">—</td>
                 <td class="num">— (无 Deliver 协议)</td>
               </tr>
@@ -278,7 +279,7 @@
                 <td><code>v0.20.0</code> · Wave 8 TechAudio QAT (<code>a8e8d4</code>)</td>
                 <td class="num">559 MB</td>
                 <td class="num">4.50%</td>
-                <td class="num">6.51%</td>
+                <td class="num">—</td>
                 <td class="num">2.48% / 96.0%</td>
                 <td class="num">7.63% (75/75 · 0/18 · 0/10)</td>
               </tr>
@@ -286,17 +287,33 @@
                 <td>Wave 9 · 联合编解码 QAT (<code>a4e8d4</code> / <code>a8e8d4</code>，量化差缩小 12×)</td>
                 <td class="num">470 / 559 MB</td>
                 <td class="num">4.79% / 4.86%</td>
-                <td class="num">4.56% / 4.24%</td>
+                <td class="num">—</td>
                 <td class="num">1.32% / <strong>100%</strong></td>
                 <td class="num">7.78% (75/75 · 0/18 · 0/10)</td>
               </tr>
-              <tr class="highlight">
-                <td><code>v0.21.0</code> · <strong>Wave 10 联合编解码 QAT + Modes H–M2</strong> (<code>a8e8d4</code> · RAG 4/4 · 拆字 4/4)</td>
-                <td class="num"><strong>550 MB (.zip)</strong></td>
-                <td class="num"><strong>4.81%</strong></td>
-                <td class="num"><strong>3.33%</strong> (68.0%)</td>
+              <tr>
+                <td><code>v0.21.0</code> · Wave 10 联合编解码 QAT + Modes H–M2 (<code>a8e8d4</code>)</td>
+                <td class="num">486 MB</td>
+                <td class="num">4.81%</td>
+                <td class="num">—</td>
                 <td class="num"><strong>0.85% / 98.7%</strong></td>
-                <td class="num"><strong>8.48%</strong> (74/75 · <strong>0/18</strong> · <strong>0/10</strong>)</td>
+                <td class="num">8.48% (74/75 · 0/18 · 0/10)</td>
+              </tr>
+              <tr class="highlight">
+                <td><code>v0.22.0</code> · <strong>Wave 15 标准版 0.6B</strong>（Pro-1.7B 蒸馏 + Joint QAT <code>a4e8d4</code>）</td>
+                <td class="num"><strong>460 MB (.zip)</strong></td>
+                <td class="num"><strong>5.30%</strong></td>
+                <td class="num"><strong>8.10%</strong> (-2.1×)</td>
+                <td class="num">W12-Grad <strong>23/24</strong></td>
+                <td class="num"><strong>5.58%</strong> (<strong>75/75</strong> · <strong>0/18</strong> · <strong>0/10</strong>)</td>
+              </tr>
+              <tr class="highlight">
+                <td><code>v0.22.0</code> · <strong>Mac Pro 旗舰版 1.7B</strong>（S2 Joint QAT <code>a4e8d4</code>）</td>
+                <td class="num"><strong>853 MB (.zip)</strong></td>
+                <td class="num"><strong>4.71%</strong></td>
+                <td class="num"><strong>5.79%</strong> (-3.0×)</td>
+                <td class="num">W12-Grad <strong>24/24</strong></td>
+                <td class="num"><strong>5.04%</strong> (<strong>75/75</strong> · <strong>0/18</strong> · <strong>0/10</strong>)</td>
               </tr>
             </tbody>
           </table>
@@ -392,23 +409,47 @@
           <article class="pack-card">
             <div class="pack-top">
               <div>
-                <span class="routing-tag routing-classical">Offline Voice · Wave 10 Joint QAT</span>
+                <span class="routing-tag routing-classical">Offline Voice · Standard (0.6B · Default)</span>
                 <h3>qwen3-asr-0.6b-a8e8d4-g64</h3>
-                <p class="pack-subtitle" data-i18n="p4.sub">同模型两阶段离线双语语音引擎（支持外挂 MLX LoRA）</p>
+                <p class="pack-subtitle" data-i18n="p4.sub">默认推荐 · 100% 稳定标点与 0.85% 技术词 CER</p>
               </div>
-              <span class="pack-version" id="ver-voice">556 MB</span>
+              <span class="pack-version" id="ver-voice">486 MB</span>
             </div>
             <p class="pack-body" data-i18n="p4.body">
-              基于 <code>Qwen3-ASR-0.6B</code> 联合编解码 QAT 蒸馏（Wave 10），双语技术词有偏置 CER 仅 <strong>0.85%</strong>，内置 <strong>Chime Deliver Protocol v1</strong>、终身个人记忆 Phonetic RAG、中文拆字说明自动抹除（4/4）与 <code>1.93×</code> 投机解码。推荐在「偏好设置 → 语音输入」一键下载更新，亦可挂载外部 <code>adapters/*.safetensors</code> LoRA。
+              采用经过千锤百炼的 <code>Wave 10</code> 联合编解码 QAT（<code>a8e8d4-g64</code>，<strong>486 MB</strong>）：100% 稳定中文标点、双语技术词有偏置 CER 仅 <strong>0.85%</strong>、原生支持 <code>PR #33</code> 自动井号 ITN 与句首口误重说回退、零静音回声（<code>0/10</code>）。推荐在「偏好设置 → 语音输入」一键下载更新。
             </p>
             <ul class="pack-specs">
               <li><strong>model.safetensors</strong>: Audio 8-bit · Embed 8-bit · Decoder 4-bit (G64)</li>
-              <li><strong>端侧实测</strong>: 加载 <code>64 ms</code> · <code>RTF 0.011</code> · 零静音回声 (<code>0/10</code>)</li>
+              <li><strong>核心指标</strong>: <code>100% 标点</code> · <code>Tech CER 0.85%</code> · <code>0/10</code> 静音回声</li>
               <li><strong>SHA-256</strong>: <code id="sha-voice">见发布页 SHA256SUMS.txt</code></li>
             </ul>
             <div class="pack-footer">
               <a class="btn btn-primary btn-sm" id="dl-voice" href="https://github.com/tyrchen/chime/releases/latest/download/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip" data-i18n="packs.dlVoice">
-                下载离线语音模型包 (.zip)
+                下载标准版语音包 (486 MB)
+              </a>
+            </div>
+          </article>
+
+          <article class="pack-card">
+            <div class="pack-top">
+              <div>
+                <span class="routing-tag routing-dev">Offline Voice · Mac Pro Flagship (1.7B)</span>
+                <h3>pro-1.7b-a4e8d4-g64</h3>
+                <p class="pack-subtitle" data-i18n="p5.sub">Mac 旗舰可选 · 极致口音与中英混说精度</p>
+              </div>
+              <span class="pack-version" id="ver-voice-pro">853 MB</span>
+            </div>
+            <p class="pack-body" data-i18n="p5.body">
+              基于 <code>Qwen3-ASR-1.7B</code> 联合编解码 QAT（S2），专为大内存 Apple Silicon Mac 打造：<code>FLEURS</code> CER 压至 <strong>4.71%</strong>、真实人声中英混说 <code>ASCEND</code> 低至 <strong>5.79%</strong>、<code>Deliver-75</code> <strong>75/75 (100%)</strong>（<code>5.04%</code> CER）且 <code>W12-Grad24</code> 达 <strong>24/24 满分</strong>。在「偏好设置 → 语音输入」中可随时一键切换。
+            </p>
+            <ul class="pack-specs">
+              <li><strong>model.safetensors</strong>: 1.7B Audio 4-bit · Embed 8-bit · Decoder 4-bit (G64)</li>
+              <li><strong>核心指标</strong>: <code>FLEURS 4.71%</code> · <code>ASCEND 5.79%</code> · <code>W12-Grad 24/24</code></li>
+              <li><strong>SHA-256</strong>: <code id="sha-voice-pro">见发布页 SHA256SUMS.txt</code></li>
+            </ul>
+            <div class="pack-footer">
+              <a class="btn btn-primary btn-sm" id="dl-voice-pro" href="https://github.com/tyrchen/chime/releases/latest/download/chime-voice-pro-1.7b-a4e8d4-g64.zip" data-i18n="packs.dlVoicePro">
+                下载 Mac Pro 1.7B 语音包 (853 MB)
               </a>
             </div>
           </article>
@@ -445,6 +486,207 @@ chime pack build /tmp/chime_private/personal-style.imepack \
   --tsv /tmp/chime_private/personal_lexicon.tsv \
   --lora /tmp/chime_private/personal_lora.safetensors
 chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="releases">
+      <div class="container">
+        <div class="section-header">
+          <p class="eyebrow" data-i18n="rel.eyebrow">Release Notes · 最近 12 个版本更新日志</p>
+          <h2 data-i18n="rel.title">最近版本更新记录</h2>
+          <p data-i18n="rel.desc">
+            以下为 Chime 最近 12 个正式公证版本的中文更新日志（持续热升级，老用户仅需下载约 17 MB 瘦身差分包，无需重复下载大模型）。
+          </p>
+        </div>
+
+        <div class="release-grid">
+          <article class="release-card release-card-latest">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.26.1</span>
+                <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-01</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.26.1" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>单音节全量汉字零截断翻页与官网中文更新日志</h3>
+            <ul class="release-list">
+              <li><strong>彻底修复单字翻页截断</strong>：移除单音节 36 字上限及 Route-A 合并溢出截断，输入任意单音节（如 <code>yan</code>、<code>xian</code>、<code>yi</code>、<code>yu</code>）时，可按词频顺序一页一页翻完词库内全部同音字（「妍」「嫣」「琰」「闫」「砚」「檐」等不再漏字）。</li>
+              <li><strong>全量 Unicode 汉字兜底</strong>：基于 <code>U+4E00..=U+9FFF</code>（20,992 字）构建延迟加载倒排兜底索引，紧随常用词库单字之后展示，连「玙」「晟」「晗」「煊」「犇」「骉」等生僻人名用字也可顺序翻到，选中后自动学习提权。</li>
+              <li><strong>官网更新日志板块</strong>：Landing Page 底部新增最近 12 个版本的完整中文 Release Notes。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.26.0</span>
+                <span class="release-date">2026-12-01</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.26.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>6 套清淡素雅候选栏配色、内置 78 KB 因果神经 VAD v2 与默认拼音优化</h3>
+            <ul class="release-list">
+              <li><strong>6 套清淡素雅配色主题</strong>：偏好设置新增「跟随系统 / 雾蓝晴空 / 淡青玉竹 / 宣纸暖白 / 浅樱烟霞 / 墨玉素灰」6 套低饱和度外观，自动适配 macOS 深浅色模式并提供实时候选栏预览。</li>
+              <li><strong><code>ue ↔ ve</code> 默认开启 + 模糊音新装默认关闭</strong>：<code>lue</code>/<code>lve</code> 均可零惩罚首位出「略」（<code>lueguo → 略过</code>、<code>nuedai → 虐待</code>）；11 项传统模糊音新装默认关闭，野生 <code>tail500</code> 盲测免费提升 <strong>+1.40%</strong>（<code>72.00% → 73.40%</code>）。</li>
+              <li><strong>内置 78 KB 因果神经 VAD v2</strong>：纯 Rust CPU 零依赖静音裁剪（<code>1.4–8.6 ms</code>，零 GPU 争抢），随 App 内置免额外下载，真实录音 100% 逐字一致。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.25.0</span>
+                <span class="release-date">2026-12-01</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.25.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>3 ms 非自回归双向润色引擎（BidirEditTagger）与 Pass 1 全量无损校验</h3>
+            <ul class="release-list">
+              <li><strong><code>&lt; 4 ms</code> 双向编辑标注 Pass 2</strong>：引入 6 层双向 <code>Qwen3-0.6B</code> 51K 词表 <code>BF16 + 4-bit</code> 编辑标注头（74 MB），较自回归润色提速 40–80×，输出严格受限于保留/删除/6 类标点/双线性实体指针，数学上杜绝幻觉与截断。</li>
+              <li><strong>Pass 1 全量无损并行投机校验</strong>：取消最终落盘时未校验前缀强塞，流式收尾与冷转写 100% 比特一致，彻底根治重复词与数字串扰。</li>
+              <li><strong>底层 MLX 架构重构</strong>：抽取共享 <code>chime-mlx</code> 层、融合 QKV/GateUp 投影减少 84 次 Metal GEMM 调度，加载提速且热路径零冗余分配。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.23.0</span>
+                <span class="release-date">2026-12-01</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.23.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>853 MB 3-bit QAT 旗舰 1.7B 语音包、51.6K 无损词表瘦身与跨语种音素 RAG</h3>
+            <ul class="release-list">
+              <li><strong>3-bit QAT 旗舰语音包大幅瘦身</strong>：<code>Mac Pro 1.7B</code> 经 Group-64 3-bit Decoder QAT 与 51.6K 无损双语词表压缩，体积从 1.16 GB 降至 <strong>853 MB</strong>（-27%），Apple Silicon Metal 推理反而提速 4.4%。</li>
+              <li><strong>跨语种音素 RAG</strong>：强化中英文混合技术名词（<code>Claude</code>、<code>MLX</code>、<code>Kubernetes</code> 等）与个人实体的同音/近音召回纠偏。</li>
+              <li><strong>端到端全标点稳定</strong>：<code>FLEURS</code> 与 <code>ASCEND</code> 100% 标点率，零中文空格泄漏、零误重写。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.22.1</span>
+                <span class="release-date">2026-12-01</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.22.1" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>恢复 100% 稳定标点默认语音包与破坏性重写防护</h3>
+            <ul class="release-list">
+              <li><strong>100% 标点默认标准包</strong>：将默认标准版语音包回归至千锤百炼的 Wave 10（<code>a8e8d4</code>，486 MB），确保中文标点与技术词精度零退化。</li>
+              <li><strong>防吞字与防误重写护栏</strong>：修复短句误触发 <code>[NOOP]</code> 吞字问题及 <code>#252</code> 破坏性重写风险，严格校验实质内容保留率。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.22.0</span>
+                <span class="release-date">2026-11-30</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.22.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>双档离线语音一键切换与 AirDrop <code>.chimesync</code> 跨设备词库同步</h3>
+            <ul class="release-list">
+              <li><strong>双档离线语音引擎</strong>：偏好设置支持在标准版 <code>0.6B</code> 与大内存旗舰版 <code>Mac Pro 1.7B</code> 间一键切换，真实中英混说 <code>ASCEND</code> CER 最低 5.79%、<code>Deliver-75</code> 满分 75/75。</li>
+              <li><strong><code>.chimesync</code> 跨设备同步</strong>：支持一键导出/导入个人词频、二元组、应用偏好与负反馈，通过 AirDrop 无云端同步 Mac 与 iPhone 词库。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.21.1</span>
+                <span class="release-date">2026-11-30</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.21.1" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>2×–3.2× 无损语音提速、Route-A 混合简拼与统一双语 Phonetic RAG</h3>
+            <ul class="release-list">
+              <li><strong>无损语音大幅提速</strong>：通过 8 秒声学编码窗增量复用与宽投机校验，将离线语音收尾耗时压低 2×–3.2×。</li>
+              <li><strong>Route-A 神经混合简拼</strong>：原生支持全拼+简拼混输（如 <code>kyi → 可以</code>、<code>bshi → 不是</code>、<code>nikyi → 你可以</code>），全句连打更顺手。</li>
+              <li><strong>统一双语 Phonetic RAG 与标签防泄漏</strong>：彻底杜绝 <code>[APPEND]</code>/<code>[REWRITE]</code> 协议标记泄漏到正文。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.21.0</span>
+                <span class="release-date">2026-11-30</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.21.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>Wave 10 联合编解码 QAT、双路 MLX LoRA 与静默模型自动同步</h3>
+            <ul class="release-list">
+              <li><strong>Wave 10 Joint QAT</strong>：编解码联合量化感知训练，技术词 CER 低至 0.85%、静音回声 0/10，原生支持 <code>PR #33</code> 井号与数字 ITN。</li>
+              <li><strong>双路外挂 MLX LoRA</strong>：支持免改底座热挂载口音/领域 LoRA 适配器。</li>
+              <li><strong>自动静默模型同步</strong>：应用热升级后自动校验 <code>SHA-256</code> 并在后台静默更新已安装的官方模型包。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.20.0</span>
+                <span class="release-date">2026-11-29</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.20.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>Chime Deliver Protocol v1 与语音闭环实体偏置学习</h3>
+            <ul class="release-list">
+              <li><strong>三态语音交付协议</strong>：引入 <code>[APPEND]</code>（顺畅追加）、<code>[REWRITE]</code>（就地改写上句）、<code>[NOOP]</code>（口头取消不落字）三态智能交付。</li>
+              <li><strong>闭环个人实体学习</strong>：自动记住用户在语音后手动修改的人名、项目名与专有术语，后续口述直接精准出词。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.19.6</span>
+                <span class="release-date">2026-11-29</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.19.6" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>打字 IMK XPC 通信减至 1 次与词库+BI-12L 同音字救援</h3>
+            <ul class="release-list">
+              <li><strong>极速按键响应</strong>：将输入过程中每次按键的 macOS IMK XPC 跨进程调用从 7 次压缩到 1 次，高频连打丝滑零丢键。</li>
+              <li><strong>长句语音全量落盘 &amp; 同音字救援</strong>：解除语音长句收尾截断，并融合词典与 BI-12L 神经网络做同音字上下文救援。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.19.5</span>
+                <span class="release-date">2026-11-29</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.19.5" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>消除 200–562 ms 偶发卡顿与后台守护进程防断连</h3>
+            <ul class="release-list">
+              <li><strong>守护进程稳定性</strong>：忽略 <code>SIGPIPE</code> 彻底根治语音子进程管道关闭导致的静默退出。</li>
+              <li><strong>禁用 App Nap 延迟抖动</strong>：声明 <code>NSAppSleepDisabled</code>，消除 macOS 后台降频引起的 200–562 ms 偶发按键卡顿。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.19.0</span>
+                <span class="release-date">2026-11-29</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.19.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>100% 本地离线 MLX <code>Qwen3-ASR</code> 双语语音输入正式亮相</h3>
+            <ul class="release-list">
+              <li><strong>原生端侧语音引擎</strong>：复用 <code>mlx-rs</code> Metal 运行时实现按住说话实时流式预览，零第三方动态库、音频绝不上传云端。</li>
+              <li><strong>独立隔离进程 + 内存自动归还</strong>：通过 <code>--voice-worker</code> 子进程运行推理，空闲 2 分钟自动退出并 100% 归还系统统一内存。</li>
+            </ul>
+          </article>
         </div>
       </div>
     </section>

@@ -6,6 +6,7 @@ mod voice;
 
 use std::{
     ffi::{CStr, CString, c_char},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -27,9 +28,61 @@ fn current_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn encode_json<T: serde::Serialize>(val: &T) -> *mut c_char {
-    let json = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string());
-    CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
+/// Panic boundary ensuring no Rust panic can ever unwind across an `extern "C"` ABI boundary and
+/// abort the host `macOS` `IMKServer` process.
+pub(crate) fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+pub(crate) fn to_c_string(s: &str) -> *mut c_char {
+    if !s.as_bytes().contains(&0) {
+        return CString::new(s).map_or(std::ptr::null_mut(), CString::into_raw);
+    }
+    CString::new(s.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Serializes `val` directly into a NUL-terminated JSON `Vec<u8>` buffer (single allocation).
+pub(crate) fn encode_json<T: serde::Serialize>(val: &T) -> *mut c_char {
+    let mut buf = Vec::with_capacity(256);
+    if serde_json::to_writer(&mut buf, val).is_err() {
+        buf.clear();
+        buf.extend_from_slice(b"{}");
+    }
+    if buf.contains(&0) {
+        buf.retain(|&b| b != 0);
+    }
+    buf.push(0);
+    CString::from_vec_with_nul(buf).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+unsafe fn with_engine_mut<T>(
+    engine: *mut ChimeEngineHandle,
+    fallback: T,
+    f: impl FnOnce(&mut ChimeEngine) -> T,
+) -> T {
+    if engine.is_null() {
+        return fallback;
+    }
+    ffi_guard(fallback, || {
+        // SAFETY: Caller guarantees `engine` is valid and isolated to `@MainActor`.
+        let eng = unsafe { &mut *engine };
+        f(&mut eng.inner)
+    })
+}
+
+unsafe fn with_engine_ref<T>(
+    engine: *mut ChimeEngineHandle,
+    fallback: T,
+    f: impl FnOnce(&ChimeEngine) -> T,
+) -> T {
+    if engine.is_null() {
+        return fallback;
+    }
+    ffi_guard(fallback, || {
+        // SAFETY: Caller guarantees `engine` is valid and non-null.
+        let eng = unsafe { &*engine };
+        f(&eng.inner)
+    })
 }
 
 unsafe fn opt_cstr_to_path(ptr: *const c_char) -> Option<PathBuf> {
@@ -48,9 +101,11 @@ unsafe fn opt_cstr_to_path(ptr: *const c_char) -> Option<PathBuf> {
 /// Allocates an in-memory [`ChimeEngineHandle`] configured with default settings.
 #[unsafe(no_mangle)]
 pub extern "C" fn chime_engine_new() -> *mut ChimeEngineHandle {
-    Box::into_raw(Box::new(ChimeEngineHandle {
-        inner: ChimeEngine::new(ChimeConfig::default()),
-    }))
+    ffi_guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(ChimeEngineHandle {
+            inner: ChimeEngine::new(ChimeConfig::default()),
+        }))
+    })
 }
 
 /// Allocates a persistent [`ChimeEngineHandle`] backed by `app_support_dir` (`config.toml`,
@@ -64,17 +119,19 @@ pub unsafe extern "C" fn chime_engine_new_with_dirs(
     app_support_dir: *const c_char,
     bundle_resources_dir: *const c_char,
 ) -> *mut ChimeEngineHandle {
-    // SAFETY: Validated by `opt_cstr_to_path` precondition.
-    let support = unsafe { opt_cstr_to_path(app_support_dir) };
-    // SAFETY: Validated by `opt_cstr_to_path` precondition.
-    let res = unsafe { opt_cstr_to_path(bundle_resources_dir) };
+    ffi_guard(std::ptr::null_mut(), || {
+        // SAFETY: Validated by `opt_cstr_to_path` precondition.
+        let support = unsafe { opt_cstr_to_path(app_support_dir) };
+        // SAFETY: Validated by `opt_cstr_to_path` precondition.
+        let res = unsafe { opt_cstr_to_path(bundle_resources_dir) };
 
-    let inner = if let Some(dir) = support {
-        ChimeEngine::with_data_dir(&dir, res.as_deref()).unwrap_or_default()
-    } else {
-        ChimeEngine::default()
-    };
-    Box::into_raw(Box::new(ChimeEngineHandle { inner }))
+        let inner = if let Some(dir) = support {
+            ChimeEngine::with_data_dir(&dir, res.as_deref()).unwrap_or_default()
+        } else {
+            ChimeEngine::default()
+        };
+        Box::into_raw(Box::new(ChimeEngineHandle { inner }))
+    })
 }
 
 /// Frees a [`ChimeEngineHandle`] previously created by [`chime_engine_new`] or
@@ -86,10 +143,12 @@ pub unsafe extern "C" fn chime_engine_new_with_dirs(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_engine_free(engine: *mut ChimeEngineHandle) {
     if !engine.is_null() {
-        // SAFETY: Allocated via `Box::into_raw`.
-        unsafe {
-            drop(Box::from_raw(engine));
-        }
+        ffi_guard((), || {
+            // SAFETY: Allocated via `Box::into_raw`.
+            unsafe {
+                drop(Box::from_raw(engine));
+            }
+        });
     }
 }
 
@@ -103,20 +162,18 @@ pub unsafe extern "C" fn chime_session_create(
     engine: *mut ChimeEngineHandle,
     app_bundle_id: *const c_char,
 ) -> u64 {
-    if engine.is_null() {
-        return 0;
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, 0, |eng| {
+            let bundle = if app_bundle_id.is_null() {
+                String::new()
+            } else {
+                // SAFETY: Valid NUL-terminated string when non-null.
+                CStr::from_ptr(app_bundle_id).to_string_lossy().into_owned()
+            };
+            eng.create_session(bundle)
+        })
     }
-    let bundle = if app_bundle_id.is_null() {
-        String::new()
-    } else {
-        // SAFETY: Valid NUL-terminated string when non-null.
-        unsafe { CStr::from_ptr(app_bundle_id) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    // SAFETY: `engine` is non-null and isolated to `@MainActor`.
-    let eng = unsafe { &mut *engine };
-    eng.inner.create_session(bundle)
 }
 
 /// Destroys `session_id` when an `IMKInputController` deactivates.
@@ -126,10 +183,9 @@ pub unsafe extern "C" fn chime_session_create(
 /// `engine` must be null or a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_session_destroy(engine: *mut ChimeEngineHandle, session_id: u64) {
-    if !engine.is_null() {
-        // SAFETY: `engine` is valid and non-null.
-        let eng = unsafe { &mut *engine };
-        eng.inner.destroy_session(session_id);
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| eng.destroy_session(session_id));
     }
 }
 
@@ -140,10 +196,9 @@ pub unsafe extern "C" fn chime_session_destroy(engine: *mut ChimeEngineHandle, s
 /// `engine` must be null or a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_reset_session(engine: *mut ChimeEngineHandle, session_id: u64) {
-    if !engine.is_null() {
-        // SAFETY: `engine` is valid and non-null.
-        let eng = unsafe { &mut *engine };
-        eng.inner.reset_session(session_id);
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| eng.reset_session(session_id));
     }
 }
 
@@ -158,13 +213,12 @@ pub unsafe extern "C" fn chime_commit_composition(
     engine: *mut ChimeEngineHandle,
     session_id: u64,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            encode_json(&eng.commit_composition_if_active(session_id))
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    let resp = eng.inner.commit_composition_if_active(session_id);
-    encode_json(&resp)
 }
 
 /// Synchronizes `session_id`'s sliding `left_context` window from the host app's live text before
@@ -179,14 +233,16 @@ pub unsafe extern "C" fn chime_sync_context(
     session_id: u64,
     surrounding_left: *const c_char,
 ) {
-    if engine.is_null() || surrounding_left.is_null() {
+    if surrounding_left.is_null() {
         return;
     }
-    // SAFETY: Valid NUL-terminated UTF-8 C string.
-    let text = unsafe { CStr::from_ptr(surrounding_left) }.to_string_lossy();
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    eng.inner.sync_surrounding_context(session_id, &text);
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| {
+            let text = CStr::from_ptr(surrounding_left).to_string_lossy();
+            eng.sync_surrounding_context(session_id, &text);
+        });
+    }
 }
 
 /// Toggles inline English mode on a clean `< 250ms` single Left-Shift tap, returning JSON.
@@ -199,13 +255,13 @@ pub unsafe extern "C" fn chime_toggle_english(
     engine: *mut ChimeEngineHandle,
     session_id: u64,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let resp: EngineResponse = eng.toggle_inline_english(session_id);
+            encode_json(&resp)
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    let resp: EngineResponse = eng.inner.toggle_inline_english(session_id);
-    encode_json(&resp)
 }
 
 /// Toggles Chinese full-width (`。，`) vs ASCII (`.,`) punctuation, persisting to `config.toml`.
@@ -218,13 +274,13 @@ pub unsafe extern "C" fn chime_toggle_punctuation(
     engine: *mut ChimeEngineHandle,
     session_id: u64,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let resp: EngineResponse = eng.toggle_punctuation(session_id);
+            encode_json(&resp)
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    let resp: EngineResponse = eng.inner.toggle_punctuation(session_id);
-    encode_json(&resp)
 }
 
 /// Toggles Chinese-English/number Pangu auto-spacing, persisting to `config.toml`.
@@ -237,13 +293,13 @@ pub unsafe extern "C" fn chime_toggle_pangu_spacing(
     engine: *mut ChimeEngineHandle,
     session_id: u64,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let resp: EngineResponse = eng.toggle_pangu_spacing(session_id);
+            encode_json(&resp)
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    let resp: EngineResponse = eng.inner.toggle_pangu_spacing(session_id);
-    encode_json(&resp)
 }
 
 /// Toggles the Doubao-style `5x5` expanded candidate grid (`grid_expanded`).
@@ -256,13 +312,13 @@ pub unsafe extern "C" fn chime_toggle_grid(
     engine: *mut ChimeEngineHandle,
     session_id: u64,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let resp: EngineResponse = eng.toggle_grid_expanded(session_id);
+            encode_json(&resp)
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    let resp: EngineResponse = eng.inner.toggle_grid_expanded(session_id);
-    encode_json(&resp)
 }
 
 /// Processes a single key event synchronously and returns a newly allocated JSON snapshot string.
@@ -280,23 +336,23 @@ pub unsafe extern "C" fn chime_process_key(
     has_command_or_ctrl: bool,
     secure_input: bool,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let resp = eng.process_key(
+                session_id,
+                KeyEvent {
+                    ascii_char,
+                    key_code,
+                    shift,
+                    has_command_or_ctrl,
+                    secure_input,
+                },
+                current_epoch_secs(),
+            );
+            encode_json(&resp)
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    let resp = eng.inner.process_key(
-        session_id,
-        KeyEvent {
-            ascii_char,
-            key_code,
-            shift,
-            has_command_or_ctrl,
-            secure_input,
-        },
-        current_epoch_secs(),
-    );
-    encode_json(&resp)
 }
 
 #[derive(Debug, Deserialize)]
@@ -413,15 +469,12 @@ pub unsafe extern "C" fn chime_select_candidate(
     session_id: u64,
     index: usize,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            encode_json(&eng.select_candidate(session_id, index, current_epoch_secs()))
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    let resp = eng
-        .inner
-        .select_candidate(session_id, index, current_epoch_secs());
-    encode_json(&resp)
 }
 
 /// Polls completed asynchronous Stage-2 neural reranks. Returns null if no update is ready,
@@ -435,14 +488,13 @@ pub unsafe extern "C" fn chime_poll_async_rerank(
     engine: *mut ChimeEngineHandle,
     session_id: u64,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            eng.poll_async_rerank(session_id)
+                .map_or(std::ptr::null_mut(), |resp| encode_json(&resp))
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    eng.inner
-        .poll_async_rerank(session_id)
-        .map_or(std::ptr::null_mut(), |resp| encode_json(&resp))
 }
 
 /// Imports an external dictionary or `.imepack` path and hot-mounts it. Returns imported count, or
@@ -456,20 +508,18 @@ pub unsafe extern "C" fn chime_import_asset(
     engine: *mut ChimeEngineHandle,
     asset_path: *const c_char,
 ) -> i64 {
-    if engine.is_null() {
-        return -1;
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, -1, |eng| {
+            let Some(path) = opt_cstr_to_path(asset_path) else {
+                return -1;
+            };
+            eng.import_external_asset(&path)
+                .ok()
+                .and_then(|n| i64::try_from(n).ok())
+                .unwrap_or(-1)
+        })
     }
-    // SAFETY: Validated by `opt_cstr_to_path` precondition.
-    let Some(path) = (unsafe { opt_cstr_to_path(asset_path) }) else {
-        return -1;
-    };
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    eng.inner
-        .import_external_asset(&path)
-        .ok()
-        .and_then(|n| i64::try_from(n).ok())
-        .unwrap_or(-1)
 }
 
 /// Removes an installed `.imepack` cartridge by slug (`"classics-poetry"`, `"tech-developer"`, …)
@@ -483,14 +533,16 @@ pub unsafe extern "C" fn chime_remove_pack(
     engine: *mut ChimeEngineHandle,
     pack_id: *const c_char,
 ) -> bool {
-    if engine.is_null() || pack_id.is_null() {
+    if pack_id.is_null() {
         return false;
     }
-    // SAFETY: `pack_id` is a valid NUL-terminated UTF-8 string.
-    let slug = unsafe { CStr::from_ptr(pack_id) }.to_string_lossy();
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    eng.inner.remove_installed_pack(&slug)
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, false, |eng| {
+            let slug = CStr::from_ptr(pack_id).to_string_lossy();
+            eng.remove_installed_pack(&slug)
+        })
+    }
 }
 
 /// Reloads `config.toml`, dictionaries, and neural models from disk.
@@ -500,10 +552,9 @@ pub unsafe extern "C" fn chime_remove_pack(
 /// `engine` must be null or a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_reload_assets(engine: *mut ChimeEngineHandle) {
-    if !engine.is_null() {
-        // SAFETY: `engine` is valid and non-null.
-        let eng = unsafe { &mut *engine };
-        eng.inner.reload_assets();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), ChimeEngine::reload_assets);
     }
 }
 
@@ -514,10 +565,9 @@ pub unsafe extern "C" fn chime_reload_assets(engine: *mut ChimeEngineHandle) {
 /// `engine` must be null or a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_clear_user_habits(engine: *mut ChimeEngineHandle) {
-    if !engine.is_null() {
-        // SAFETY: `engine` is valid and non-null.
-        let eng = unsafe { &mut *engine };
-        eng.inner.clear_user_habits();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), ChimeEngine::clear_user_habits);
     }
 }
 
@@ -531,13 +581,12 @@ pub unsafe extern "C" fn chime_clear_user_habits(engine: *mut ChimeEngineHandle)
 pub unsafe extern "C" fn chime_export_user_sync_json(
     engine: *mut ChimeEngineHandle,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_ref(engine, std::ptr::null_mut(), |eng| {
+            encode_json(&eng.export_user_sync_snapshot())
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &*engine };
-    let snapshot = eng.inner.export_user_sync_snapshot();
-    encode_json(&snapshot)
 }
 
 /// Idempotently merges a `.chimesync` JSON snapshot into RAM and `SQLite`, returning a JSON
@@ -552,19 +601,21 @@ pub unsafe extern "C" fn chime_import_user_sync_json(
     engine: *mut ChimeEngineHandle,
     sync_json: *const c_char,
 ) -> *mut c_char {
-    if engine.is_null() || sync_json.is_null() {
+    if sync_json.is_null() {
         return std::ptr::null_mut();
     }
-    // SAFETY: `sync_json` is a valid NUL-terminated UTF-8 string.
-    let raw = unsafe { CStr::from_ptr(sync_json) }.to_string_lossy();
-    let Ok(snapshot) = serde_json::from_str::<chime_core::UserSyncSnapshot>(&raw) else {
-        return std::ptr::null_mut();
-    };
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    match eng.inner.import_user_sync_snapshot(snapshot) {
-        Ok(report) => encode_json(&report),
-        Err(_) => std::ptr::null_mut(),
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let raw = CStr::from_ptr(sync_json).to_string_lossy();
+            let Ok(snapshot) = serde_json::from_str::<chime_core::UserSyncSnapshot>(&raw) else {
+                return std::ptr::null_mut();
+            };
+            match eng.import_user_sync_snapshot(snapshot) {
+                Ok(report) => encode_json(&report),
+                Err(_) => std::ptr::null_mut(),
+            }
+        })
     }
 }
 
@@ -575,12 +626,8 @@ pub unsafe extern "C" fn chime_import_user_sync_json(
 /// `engine` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_reload_user_habits(engine: *mut ChimeEngineHandle) -> bool {
-    if engine.is_null() {
-        return false;
-    }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    eng.inner.reload_user_habits().is_ok()
+    // SAFETY: Caller contract.
+    unsafe { with_engine_mut(engine, false, |eng| eng.reload_user_habits().is_ok()) }
 }
 
 /// Serializes the active [`ChimeConfig`] as JSON for the `SwiftUI` Settings window.
@@ -590,12 +637,12 @@ pub unsafe extern "C" fn chime_reload_user_habits(engine: *mut ChimeEngineHandle
 /// `engine` must be valid. Returned string must be freed via [`chime_string_free`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_get_config_json(engine: *mut ChimeEngineHandle) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_ref(engine, std::ptr::null_mut(), |eng| {
+            encode_json(eng.config())
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &*engine };
-    encode_json(eng.inner.config())
 }
 
 /// Updates and saves [`ChimeConfig`] from a JSON string emitted by the `SwiftUI` Settings window.
@@ -608,17 +655,19 @@ pub unsafe extern "C" fn chime_set_config_json(
     engine: *mut ChimeEngineHandle,
     config_json: *const c_char,
 ) -> bool {
-    if engine.is_null() || config_json.is_null() {
+    if config_json.is_null() {
         return false;
     }
-    // SAFETY: `config_json` is a valid NUL-terminated UTF-8 string.
-    let raw = unsafe { CStr::from_ptr(config_json) }.to_string_lossy();
-    let Ok(new_cfg) = serde_json::from_str::<ChimeConfig>(&raw) else {
-        return false;
-    };
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    eng.inner.update_config(new_cfg).is_ok()
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, false, |eng| {
+            let raw = CStr::from_ptr(config_json).to_string_lossy();
+            let Ok(new_cfg) = serde_json::from_str::<ChimeConfig>(&raw) else {
+                return false;
+            };
+            eng.update_config(new_cfg).is_ok()
+        })
+    }
 }
 
 /// Returns live [`chime_core::EngineStatus`] diagnostics as JSON.
@@ -628,12 +677,12 @@ pub unsafe extern "C" fn chime_set_config_json(
 /// `engine` must be valid. Returned string must be freed via [`chime_string_free`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_get_status_json(engine: *mut ChimeEngineHandle) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_ref(engine, std::ptr::null_mut(), |eng| {
+            encode_json(&eng.status())
+        })
     }
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &*engine };
-    encode_json(&eng.inner.status())
 }
 
 /// Builds a read-only context & personal-entity biasing prompt for offline `Qwen3-ASR-0.6B`,
@@ -649,21 +698,19 @@ pub unsafe extern "C" fn chime_voice_bias_prompt(
     session_id: u64,
     surrounding_text: *const c_char,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_ref(engine, std::ptr::null_mut(), |eng| {
+            let surrounding = if surrounding_text.is_null() {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                CStr::from_ptr(surrounding_text).to_string_lossy()
+            };
+            let prompt =
+                eng.voice_bias_prompt_with_context(session_id, &surrounding, current_epoch_secs());
+            to_c_string(&prompt)
+        })
     }
-    let surrounding = if surrounding_text.is_null() {
-        std::borrow::Cow::Borrowed("")
-    } else {
-        // SAFETY: Caller guarantees valid NUL-terminated C string when non-null.
-        unsafe { CStr::from_ptr(surrounding_text) }.to_string_lossy()
-    };
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &*engine };
-    let prompt =
-        eng.inner
-            .voice_bias_prompt_with_context(session_id, &surrounding, current_epoch_secs());
-    CString::new(prompt.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 /// Applies user custom fillers and optional `BI-12L` contextual polishing to a finalized voice
@@ -680,17 +727,17 @@ pub unsafe extern "C" fn chime_voice_polish_transcript(
     transcript: *const c_char,
     native_written: bool,
 ) -> *mut c_char {
-    if engine.is_null() || transcript.is_null() {
+    if transcript.is_null() {
         return std::ptr::null_mut();
     }
-    // SAFETY: Caller guarantees valid NUL-terminated C string.
-    let text = unsafe { CStr::from_ptr(transcript) }.to_string_lossy();
-    // SAFETY: `engine` is valid and exclusively accessed on main thread.
-    let eng = unsafe { &mut *engine };
-    let polished = eng
-        .inner
-        .polish_voice_transcript_ex(session_id, &text, native_written);
-    CString::new(polished.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let text = CStr::from_ptr(transcript).to_string_lossy();
+            let polished = eng.polish_voice_transcript_ex(session_id, &text, native_written);
+            to_c_string(&polished)
+        })
+    }
 }
 
 /// Records a finalized voice commit into the session's rolling context and short-window keyboard
@@ -705,15 +752,16 @@ pub unsafe extern "C" fn chime_voice_record_commit(
     session_id: u64,
     committed: *const c_char,
 ) {
-    if engine.is_null() || committed.is_null() {
+    if committed.is_null() {
         return;
     }
-    // SAFETY: Caller guarantees valid NUL-terminated C string.
-    let text = unsafe { CStr::from_ptr(committed) }.to_string_lossy();
-    // SAFETY: `engine` is valid and exclusively accessed on main thread.
-    let eng = unsafe { &mut *engine };
-    eng.inner
-        .record_voice_commit(session_id, &text, current_epoch_secs());
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| {
+            let text = CStr::from_ptr(committed).to_string_lossy();
+            eng.record_voice_commit(session_id, &text, current_epoch_secs());
+        });
+    }
 }
 
 /// Records an explicit voice repair (`[REPLACE]` or Selection-as-Replace), diff-extracting the
@@ -729,17 +777,17 @@ pub unsafe extern "C" fn chime_voice_record_correction(
     old_text: *const c_char,
     new_text: *const c_char,
 ) {
-    if engine.is_null() || old_text.is_null() || new_text.is_null() {
+    if old_text.is_null() || new_text.is_null() {
         return;
     }
-    // SAFETY: Caller guarantees valid NUL-terminated C strings.
-    let old_s = unsafe { CStr::from_ptr(old_text) }.to_string_lossy();
-    let new_s = unsafe { CStr::from_ptr(new_text) }.to_string_lossy();
-    // SAFETY: `engine` is valid and exclusively accessed on main thread.
-    let eng = unsafe { &mut *engine };
-    let _ = eng
-        .inner
-        .record_voice_correction(session_id, &old_s, &new_s, current_epoch_secs());
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| {
+            let old_s = CStr::from_ptr(old_text).to_string_lossy();
+            let new_s = CStr::from_ptr(new_text).to_string_lossy();
+            let _ = eng.record_voice_correction(session_id, &old_s, &new_s, current_epoch_secs());
+        });
+    }
 }
 
 /// Records a structured voice flight-recorder debug event (`voice_debug_log` + `input_timeline`)
@@ -754,18 +802,19 @@ pub unsafe extern "C" fn chime_voice_record_debug_event(
     session_id: u64,
     payload_json: *const c_char,
 ) {
-    if engine.is_null() || payload_json.is_null() {
+    if payload_json.is_null() {
         return;
     }
-    // SAFETY: Caller guarantees valid NUL-terminated C string.
-    let json_s = unsafe { CStr::from_ptr(payload_json) }.to_string_lossy();
-    // SAFETY: `engine` is valid and exclusively accessed on main thread.
-    let eng = unsafe { &mut *engine };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    eng.inner
-        .record_voice_debug_event_json(session_id, &json_s, now_ms);
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| {
+            let json_s = CStr::from_ptr(payload_json).to_string_lossy();
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            eng.record_voice_debug_event_json(session_id, &json_s, now_ms);
+        });
+    }
 }
 
 /// Frees a C string returned by any `chime_*` FFI function.
@@ -776,10 +825,12 @@ pub unsafe extern "C" fn chime_voice_record_debug_event(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_string_free(ptr: *mut c_char) {
     if !ptr.is_null() {
-        // SAFETY: `ptr` was allocated via `CString::into_raw`.
-        unsafe {
-            drop(CString::from_raw(ptr));
-        }
+        ffi_guard((), || {
+            // SAFETY: `ptr` was allocated via `CString::into_raw`.
+            unsafe {
+                drop(CString::from_raw(ptr));
+            }
+        });
     }
 }
 

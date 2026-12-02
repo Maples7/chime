@@ -7,8 +7,9 @@ use std::{collections::HashMap, path::Path};
 use cedarwood::Cedar;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
-use crate::LexiconError;
+use crate::{LexiconError, PairKey, PairKeyRef};
 
 /// Per-word dynamic statistics learned from user commits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,7 +23,7 @@ pub struct UserHabit {
 }
 
 /// Portable, privacy-safe snapshot of learned personal language habits exported/imported as a
-/// `.chimesync` file (e.g., via AirDrop between macOS and iOS).
+/// `.chimesync` file (e.g., via `AirDrop` between macOS and iOS).
 ///
 /// Strictly excludes raw keystrokes (`typing_samples`), voice audio/debug logs
 /// (`voice_debug_log`), and timeline history (`input_timeline`).
@@ -128,16 +129,17 @@ pub struct TypingSample {
 
 /// Online user adaptation store with zero-blocking RAM reads and `SQLite` WAL write-through.
 pub struct UserStore {
-    /// `(normalized_reading, surface) -> UserHabit`.
-    habits: HashMap<(String, String), UserHabit>,
+    /// `(normalized_reading, surface) -> UserHabit` (zero-allocation borrowed lookups).
+    habits: HashMap<PairKey, UserHabit>,
     /// Fast dynamic prefix Double-Array Trie (`cedarwood`) of custom user readings.
     custom_words: HashMap<String, Vec<(String, f32)>>,
     reading_trie: Cedar,
-    /// Backspace negative feedback: `(normalized_reading, rejected_surface, preferred_surface) ->
-    /// count`.
-    negative_overrides: HashMap<(String, String, String), u32>,
-    /// Per-App word affinity: `(app_bundle_id, surface) -> count`.
-    app_affinity: HashMap<(String, String), u32>,
+    /// Backspace negative feedback indexed by `normalized_reading` for O(1) lookup in
+    /// [`Self::score_boost`]: `reading -> Vec<(rejected_surface, preferred_surface, count)>`.
+    negative_overrides: HashMap<String, Vec<(String, String, u32)>>,
+    /// Per-App word affinity: `(app_bundle_id, surface) -> count` (zero-allocation borrowed
+    /// lookups).
+    app_affinity: HashMap<PairKey, u32>,
     /// Online user contextual transitions: `prev_surface -> Vec<(next_surface, count,
     /// last_used_secs)>`.
     user_bigrams: HashMap<String, Vec<(String, u32, u64)>>,
@@ -189,12 +191,6 @@ impl UserStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
-        #[cfg(target_os = "ios")]
-        {
-            // Strict Jetsam safeguard (`DES-359 §4.1`): cap SQLite page cache at 1 MiB inside
-            // iOS keyboard extensions.
-            let _ = conn.execute_batch("PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;");
-        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -274,6 +270,19 @@ impl UserStore {
         }
 
         let mut store = Self::new();
+        store.load_tables_from_conn(&conn)?;
+        store.conn = Some(conn);
+        Ok(store)
+    }
+
+    fn load_tables_from_conn(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+        self.habits.clear();
+        self.custom_words.clear();
+        self.reading_trie = Cedar::new();
+        self.negative_overrides.clear();
+        self.app_affinity.clear();
+        self.user_bigrams.clear();
+
         {
             let mut stmt = conn.prepare(
                 "SELECT reading, surface, weight, last_used_secs, commit_count FROM user_habits",
@@ -290,8 +299,8 @@ impl UserStore {
                     last_used_epoch_secs: u64::try_from(last_used).unwrap_or(0),
                     commit_count: u64::try_from(count).unwrap_or(1),
                 };
-                store.index_custom_phrase(&reading, &surface, weight);
-                store.habits.insert((reading, surface), habit);
+                self.index_custom_phrase(&reading, &surface, weight);
+                self.habits.insert(PairKey(reading, surface), habit);
             }
         }
         {
@@ -304,7 +313,7 @@ impl UserStore {
                 let rej: String = row.get(1)?;
                 let pref: String = row.get(2)?;
                 let c: u32 = row.get(3)?;
-                store.negative_overrides.insert((r, rej, pref), c);
+                self.upsert_negative_override_ram(&r, &rej, &pref, c, false);
             }
         }
         {
@@ -315,7 +324,7 @@ impl UserStore {
                 let app: String = row.get(0)?;
                 let surf: String = row.get(1)?;
                 let c: u32 = row.get(2)?;
-                store.app_affinity.insert((app, surf), c);
+                self.app_affinity.insert(PairKey(app, surf), c);
             }
         }
         {
@@ -328,14 +337,45 @@ impl UserStore {
                 let next: String = row.get(1)?;
                 let c: u32 = row.get(2)?;
                 let ts: i64 = row.get(3)?;
-                let list = store.user_bigrams.entry(prev).or_default();
-                list.push((next, c, u64::try_from(ts).unwrap_or(0)));
+                self.user_bigrams.entry(prev).or_default().push((
+                    next,
+                    c,
+                    u64::try_from(ts).unwrap_or(0),
+                ));
+            }
+            for list in self.user_bigrams.values_mut() {
                 list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
             }
         }
+        Ok(())
+    }
 
-        store.conn = Some(conn);
-        Ok(store)
+    fn upsert_negative_override_ram(
+        &mut self,
+        reading: &str,
+        rejected: &str,
+        preferred: &str,
+        value: u32,
+        increment: bool,
+    ) -> u32 {
+        let bucket = self
+            .negative_overrides
+            .entry(reading.to_string())
+            .or_default();
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|(rej, pref, _)| rej == rejected && pref == preferred)
+        {
+            if increment {
+                existing.2 = existing.2.saturating_add(value);
+            } else {
+                existing.2 = existing.2.max(value);
+            }
+            existing.2
+        } else {
+            bucket.push((rejected.to_string(), preferred.to_string(), value));
+            value
+        }
     }
 
     /// Records a positive commit (including custom user-composed phrases!) and persists to `SQLite`
@@ -350,55 +390,67 @@ impl UserStore {
         if reading.is_empty() || surface.is_empty() {
             return;
         }
-        let key = (reading.to_string(), surface.to_string());
-        let entry = self.habits.entry(key).or_insert(UserHabit {
-            weight: 0.0,
-            last_used_epoch_secs: now_secs,
-            commit_count: 0,
-        });
-        let decayed = Self::decay_weight(entry.weight, entry.last_used_epoch_secs, now_secs);
-        entry.weight = decayed + 1.0;
-        entry.last_used_epoch_secs = now_secs;
-        entry.commit_count = entry.commit_count.saturating_add(1);
-        let new_weight = entry.weight;
-        let new_count = entry.commit_count;
+        let (new_weight, new_count) = if let Some(entry) =
+            self.habits.get_mut(&(reading, surface) as &dyn PairKeyRef)
+        {
+            let decayed = Self::decay_weight(entry.weight, entry.last_used_epoch_secs, now_secs);
+            entry.weight = decayed + 1.0;
+            entry.last_used_epoch_secs = now_secs;
+            entry.commit_count = entry.commit_count.saturating_add(1);
+            (entry.weight, entry.commit_count)
+        } else {
+            self.habits.insert(
+                PairKey(reading.to_string(), surface.to_string()),
+                UserHabit {
+                    weight: 1.0,
+                    last_used_epoch_secs: now_secs,
+                    commit_count: 1,
+                },
+            );
+            (1.0, 1)
+        };
 
         self.index_custom_phrase(reading, surface, new_weight);
 
         let app_count = if app_bundle_id.is_empty() {
             0
-        } else {
-            let c = self
-                .app_affinity
-                .entry((app_bundle_id.to_string(), surface.to_string()))
-                .or_insert(0);
+        } else if let Some(c) = self
+            .app_affinity
+            .get_mut(&(app_bundle_id, surface) as &dyn PairKeyRef)
+        {
             *c = c.saturating_add(1);
             *c
+        } else {
+            self.app_affinity
+                .insert(PairKey(app_bundle_id.to_string(), surface.to_string()), 1);
+            1
         };
 
         if let Some(conn) = &self.conn {
-            let _ = conn.execute(
+            if let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT INTO user_habits (reading, surface, weight, last_used_secs, commit_count)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(reading, surface) DO UPDATE SET
                    weight = excluded.weight,
                    last_used_secs = excluded.last_used_secs,
                    commit_count = excluded.commit_count",
-                params![
+            ) {
+                let _ = stmt.execute(params![
                     reading,
                     surface,
                     new_weight,
                     i64::try_from(now_secs).unwrap_or(0),
                     i64::try_from(new_count).unwrap_or(1)
-                ],
-            );
-            if app_count > 0 {
-                let _ = conn.execute(
+                ]);
+            }
+            if app_count > 0
+                && let Ok(mut stmt) = conn.prepare_cached(
                     "INSERT INTO app_affinity (app_bundle_id, surface, count)
                      VALUES (?1, ?2, ?3)
                      ON CONFLICT(app_bundle_id, surface) DO UPDATE SET count = excluded.count",
-                    params![app_bundle_id, surface, app_count],
-                );
+                )
+            {
+                let _ = stmt.execute(params![app_bundle_id, surface, app_count]);
             }
         }
     }
@@ -409,12 +461,11 @@ impl UserStore {
         if reading.is_empty() || surface.is_empty() {
             return;
         }
-        let key = (reading.to_string(), surface.to_string());
         let mut should_remove = false;
         let mut updated_weight = 0.0_f32;
         let mut updated_count = 0_u64;
 
-        if let Some(entry) = self.habits.get_mut(&key) {
+        if let Some(entry) = self.habits.get_mut(&(reading, surface) as &dyn PairKeyRef) {
             entry.commit_count = entry.commit_count.saturating_sub(1);
             entry.weight = (entry.weight - 1.0).max(0.0);
             if entry.commit_count == 0 || entry.weight <= 0.05 {
@@ -428,29 +479,30 @@ impl UserStore {
         }
 
         if should_remove {
-            self.habits.remove(&key);
+            self.habits.remove(&(reading, surface) as &dyn PairKeyRef);
             if let Some(list) = self.custom_words.get_mut(reading) {
                 list.retain(|(s, _)| s != surface);
             }
-            if let Some(conn) = &self.conn {
-                let _ = conn.execute(
-                    "DELETE FROM user_habits WHERE reading = ?1 AND surface = ?2",
-                    params![reading, surface],
-                );
+            if let Some(conn) = &self.conn
+                && let Ok(mut stmt) = conn
+                    .prepare_cached("DELETE FROM user_habits WHERE reading = ?1 AND surface = ?2")
+            {
+                let _ = stmt.execute(params![reading, surface]);
             }
         } else {
             self.index_custom_phrase(reading, surface, updated_weight);
-            if let Some(conn) = &self.conn {
-                let _ = conn.execute(
+            if let Some(conn) = &self.conn
+                && let Ok(mut stmt) = conn.prepare_cached(
                     "UPDATE user_habits SET weight = ?3, commit_count = ?4
                      WHERE reading = ?1 AND surface = ?2",
-                    params![
-                        reading,
-                        surface,
-                        updated_weight,
-                        i64::try_from(updated_count).unwrap_or(1)
-                    ],
-                );
+                )
+            {
+                let _ = stmt.execute(params![
+                    reading,
+                    surface,
+                    updated_weight,
+                    i64::try_from(updated_count).unwrap_or(1)
+                ]);
             }
         }
     }
@@ -466,43 +518,38 @@ impl UserStore {
         if rejected.chars().count() <= 1 && preferred.chars().count() <= 1 {
             return;
         }
-        let key = (
-            reading.to_string(),
-            rejected.to_string(),
-            preferred.to_string(),
-        );
-        let count = self.negative_overrides.entry(key).or_insert(0);
-        *count = count.saturating_add(1);
-        let updated = *count;
+        let updated = self.upsert_negative_override_ram(reading, rejected, preferred, 1, true);
 
-        if let Some(conn) = &self.conn {
-            let _ = conn.execute(
+        if let Some(conn) = &self.conn
+            && let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT INTO negative_feedback (reading, rejected_surface, preferred_surface, \
                  count)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(reading, rejected_surface, preferred_surface)
                  DO UPDATE SET count = excluded.count",
-                params![reading, rejected, preferred, updated],
-            );
+            )
+        {
+            let _ = stmt.execute(params![reading, rejected, preferred, updated]);
         }
     }
 
     /// Appends an opt-in local typing sample (never called during `secure_input`) for Colab
     /// training.
     pub fn record_typing_sample(&self, sample: &TypingSample, now_secs: u64) {
-        if let Some(conn) = &self.conn {
-            let _ = conn.execute(
+        if let Some(conn) = &self.conn
+            && let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT INTO typing_samples (left_context, raw_keys, committed_surface, \
                  app_bundle_id, created_secs)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    sample.left_context,
-                    sample.raw_keys,
-                    sample.committed_surface,
-                    sample.app_bundle_id,
-                    i64::try_from(now_secs).unwrap_or(0)
-                ],
-            );
+            )
+        {
+            let _ = stmt.execute(params![
+                sample.left_context,
+                sample.raw_keys,
+                sample.committed_surface,
+                sample.app_bundle_id,
+                i64::try_from(now_secs).unwrap_or(0)
+            ]);
         }
     }
 
@@ -562,20 +609,21 @@ impl UserStore {
         };
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
 
-        if let Some(conn) = &self.conn {
-            let _ = conn.execute(
+        if let Some(conn) = &self.conn
+            && let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT INTO user_bigrams (prev_surface, next_surface, count, last_used_secs)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(prev_surface, next_surface) DO UPDATE SET
                    count = excluded.count,
                    last_used_secs = excluded.last_used_secs",
-                params![
-                    prev,
-                    next,
-                    updated_count,
-                    i64::try_from(now_secs).unwrap_or(0)
-                ],
-            );
+            )
+        {
+            let _ = stmt.execute(params![
+                prev,
+                next,
+                updated_count,
+                i64::try_from(now_secs).unwrap_or(0)
+            ]);
         }
     }
 
@@ -602,11 +650,12 @@ impl UserStore {
         if trimmed.is_empty() {
             return None;
         }
-        let chars: Vec<char> = trimmed.chars().collect();
-        let max_tail = chars.len().min(8);
-        for span in (2..=max_tail).rev() {
-            let suffix: String = chars[chars.len() - span..].iter().collect();
-            if let Some(list) = self.user_bigrams.get(&suffix)
+        let mut tail_starts: SmallVec<[usize; 8]> = SmallVec::new();
+        for (byte_idx, _) in trimmed.char_indices().rev().take(8) {
+            tail_starts.push(byte_idx);
+        }
+        for &byte_idx in tail_starts.iter().skip(1).rev() {
+            if let Some(list) = self.user_bigrams.get(&trimmed[byte_idx..])
                 && let Some((next, count, _)) = list.first()
                 && *count >= 2
                 && next.chars().count() >= 2
@@ -627,7 +676,9 @@ impl UserStore {
         now_secs: u64,
     ) -> f32 {
         let mut delta = 0.0;
-        if let Some(habit) = self.habits.get(&(reading.to_string(), surface.to_string())) {
+        if !self.habits.is_empty()
+            && let Some(habit) = self.habits.get(&(reading, surface) as &dyn PairKeyRef)
+        {
             let w = Self::decay_weight(habit.weight, habit.last_used_epoch_secs, now_secs);
             if w > 0.05 {
                 // Strong immediate promotion so picking a word once lifts it straight to #1 next
@@ -637,23 +688,26 @@ impl UserStore {
         }
 
         if !app_bundle_id.is_empty()
+            && !self.app_affinity.is_empty()
             && let Some(&app_cnt) = self
                 .app_affinity
-                .get(&(app_bundle_id.to_string(), surface.to_string()))
+                .get(&(app_bundle_id, surface) as &dyn PairKeyRef)
         {
             #[allow(clippy::cast_precision_loss)]
             let app_bonus = (1.0 + app_cnt as f32).ln() * 0.45;
             delta += app_bonus;
         }
 
-        for ((r, rej, pref), &count) in &self.negative_overrides {
-            if r == reading && !(rej.chars().count() <= 1 && pref.chars().count() <= 1) {
-                #[allow(clippy::cast_precision_loss)]
-                let strength = 1.45 + (count.min(5) as f32) * 0.95;
-                if surface == pref {
-                    delta += strength;
-                } else if surface == rej {
-                    delta -= strength;
+        if let Some(entries) = self.negative_overrides.get(reading) {
+            for (rej, pref, count) in entries {
+                if !(rej.chars().count() <= 1 && pref.chars().count() <= 1) {
+                    #[allow(clippy::cast_precision_loss)]
+                    let strength = 1.45 + ((*count).min(5) as f32) * 0.95;
+                    if surface == pref {
+                        delta += strength;
+                    } else if surface == rej {
+                        delta -= strength;
+                    }
                 }
             }
         }
@@ -674,7 +728,7 @@ impl UserStore {
             return Vec::new();
         }
         let mut ranked: Vec<(f32, String, String, f32)> = Vec::new();
-        for ((reading, surface), habit) in &self.habits {
+        for (PairKey(reading, surface), habit) in &self.habits {
             let char_cnt = surface.chars().count();
             if !(2..=6).contains(&char_cnt)
                 || reading.len() < 4
@@ -747,7 +801,7 @@ impl UserStore {
             return Vec::new();
         }
         let mut by_surface: HashMap<&str, f32> = HashMap::new();
-        for ((_reading, surface), habit) in &self.habits {
+        for (PairKey(_reading, surface), habit) in &self.habits {
             let char_cnt = surface.chars().count();
             if !(2..=24).contains(&char_cnt) {
                 continue;
@@ -785,7 +839,7 @@ impl UserStore {
             return Vec::new();
         }
         let mut by_surface: HashMap<&str, f32> = HashMap::new();
-        for ((_reading, surface), habit) in &self.habits {
+        for (PairKey(_reading, surface), habit) in &self.habits {
             let char_cnt = surface.chars().count();
             if !(2..=12).contains(&char_cnt) {
                 continue;
@@ -871,10 +925,13 @@ impl UserStore {
             return 0;
         }
         let row_id = conn.last_insert_rowid();
-        let _ = conn.execute(
-            "DELETE FROM voice_debug_log WHERE id <= (SELECT MAX(id) - 2000 FROM voice_debug_log)",
-            [],
-        );
+        if row_id % 128 == 0 {
+            let _ = conn.execute(
+                "DELETE FROM voice_debug_log WHERE id <= (SELECT MAX(id) - 2000 FROM \
+                 voice_debug_log)",
+                [],
+            );
+        }
         row_id
     }
 
@@ -895,11 +952,12 @@ impl UserStore {
         let Some(conn) = &self.conn else {
             return;
         };
-        let _ = conn.execute(
+        if let Ok(mut stmt) = conn.prepare_cached(
             "INSERT INTO input_timeline (
                  created_ms, modality, app_bundle_id, text, diff_old, diff_new, voice_log_id
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
+        ) && stmt
+            .execute(params![
                 created_ms as i64,
                 modality,
                 app_bundle_id,
@@ -907,12 +965,16 @@ impl UserStore {
                 diff_old,
                 diff_new,
                 voice_log_id,
-            ],
-        );
-        let _ = conn.execute(
-            "DELETE FROM input_timeline WHERE id <= (SELECT MAX(id) - 10000 FROM input_timeline)",
-            [],
-        );
+            ])
+            .is_ok()
+            && conn.last_insert_rowid() % 128 == 0
+        {
+            let _ = conn.execute(
+                "DELETE FROM input_timeline WHERE id <= (SELECT MAX(id) - 10000 FROM \
+                 input_timeline)",
+                [],
+            );
+        }
     }
 
     /// Returns the number of learned `(reading, surface)` habits in RAM.
@@ -921,8 +983,8 @@ impl UserStore {
         self.habits.len()
     }
 
-    /// Reclaims transient `SQLite` page-cache and WAL memory on low-memory warnings (critical for
-    /// staying well under the iOS keyboard extension Jetsam ceiling).
+    /// Releases SQLite page cache and runs a passive WAL checkpoint to stay within iOS keyboard
+    /// extension Jetsam memory limits.
     pub fn trim_memory(&self) {
         if let Some(conn) = &self.conn {
             let _ = conn.execute_batch(
@@ -959,7 +1021,7 @@ impl UserStore {
         let mut habits: Vec<UserSyncHabit> = self
             .habits
             .iter()
-            .map(|((reading, surface), h)| UserSyncHabit {
+            .map(|(PairKey(reading, surface), h)| UserSyncHabit {
                 reading: reading.clone(),
                 surface: surface.clone(),
                 weight: h.weight,
@@ -967,7 +1029,11 @@ impl UserStore {
                 commit_count: h.commit_count,
             })
             .collect();
-        habits.sort_by(|a, b| a.reading.cmp(&b.reading).then_with(|| a.surface.cmp(&b.surface)));
+        habits.sort_by(|a, b| {
+            a.reading
+                .cmp(&b.reading)
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
 
         let mut user_bigrams: Vec<UserSyncBigram> = self
             .user_bigrams
@@ -990,7 +1056,7 @@ impl UserStore {
         let mut app_affinity: Vec<UserSyncAppAffinity> = self
             .app_affinity
             .iter()
-            .map(|((app, surface), count)| UserSyncAppAffinity {
+            .map(|(PairKey(app, surface), count)| UserSyncAppAffinity {
                 app_bundle_id: app.clone(),
                 surface: surface.clone(),
                 count: *count,
@@ -1005,11 +1071,14 @@ impl UserStore {
         let mut negative_feedback: Vec<UserSyncNegativeFeedback> = self
             .negative_overrides
             .iter()
-            .map(|((r, rej, pref), count)| UserSyncNegativeFeedback {
-                reading: r.clone(),
-                rejected_surface: rej.clone(),
-                preferred_surface: pref.clone(),
-                count: *count,
+            .flat_map(|(r, list)| {
+                list.iter()
+                    .map(move |(rej, pref, count)| UserSyncNegativeFeedback {
+                        reading: r.clone(),
+                        rejected_surface: rej.clone(),
+                        preferred_surface: pref.clone(),
+                        count: *count,
+                    })
             })
             .collect();
         negative_feedback.sort_by(|a, b| {
@@ -1035,7 +1104,12 @@ impl UserStore {
 
     /// Performs an idempotent, lossless incremental merge of a `.chimesync` [`UserSyncSnapshot`]
     /// into both RAM indexes and `SQLite` WAL storage using element-wise `max` semantics so
-    /// repeated AirDrop syncs between Mac and iPhone never double-count frequencies.
+    /// repeated `AirDrop` syncs between Mac and iPhone never double-count frequencies.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`rusqlite::Error`] if the backing `SQLite` transaction fails.
+    #[allow(clippy::too_many_lines)]
     pub fn import_sync_snapshot(
         &mut self,
         snapshot: UserSyncSnapshot,
@@ -1056,7 +1130,7 @@ impl UserStore {
                 }
                 let weight = h.weight.clamp(0.0, 20.0);
                 let count = h.commit_count.max(1);
-                let key = (h.reading.clone(), h.surface.clone());
+                let key = PairKey(h.reading.clone(), h.surface.clone());
                 let merged = match self.habits.get(&key) {
                     Some(existing) => UserHabit {
                         weight: existing.weight.max(weight),
@@ -1072,21 +1146,22 @@ impl UserStore {
                 self.index_custom_phrase(&h.reading, &h.surface, merged.weight);
                 self.habits.insert(key, merged.clone());
                 if let Some(conn) = &self.conn {
-                    conn.execute(
-                        "INSERT INTO user_habits (reading, surface, weight, last_used_secs, commit_count)
+                    conn.prepare_cached(
+                        "INSERT INTO user_habits (reading, surface, weight, last_used_secs, \
+                         commit_count)
                          VALUES (?1, ?2, ?3, ?4, ?5)
                          ON CONFLICT(reading, surface) DO UPDATE SET
                            weight = MAX(weight, excluded.weight),
                            last_used_secs = MAX(last_used_secs, excluded.last_used_secs),
                            commit_count = MAX(commit_count, excluded.commit_count)",
-                        params![
-                            h.reading,
-                            h.surface,
-                            merged.weight,
-                            merged.last_used_epoch_secs as i64,
-                            merged.commit_count as i64,
-                        ],
-                    )?;
+                    )?
+                    .execute(params![
+                        h.reading,
+                        h.surface,
+                        merged.weight,
+                        merged.last_used_epoch_secs.cast_signed(),
+                        merged.commit_count.cast_signed(),
+                    ])?;
                 }
                 habits_merged += 1;
             }
@@ -1106,36 +1181,48 @@ impl UserStore {
                     list.push((b.next_surface.clone(), b.count, b.last_used_secs));
                     (b.count, b.last_used_secs)
                 };
-                list.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| y.2.cmp(&x.2)));
                 if let Some(conn) = &self.conn {
-                    conn.execute(
-                        "INSERT INTO user_bigrams (prev_surface, next_surface, count, last_used_secs)
+                    conn.prepare_cached(
+                        "INSERT INTO user_bigrams (prev_surface, next_surface, count, \
+                         last_used_secs)
                          VALUES (?1, ?2, ?3, ?4)
                          ON CONFLICT(prev_surface, next_surface) DO UPDATE SET
                            count = MAX(count, excluded.count),
                            last_used_secs = MAX(last_used_secs, excluded.last_used_secs)",
-                        params![b.prev_surface, b.next_surface, merged_count, merged_ts as i64],
-                    )?;
+                    )?
+                    .execute(params![
+                        b.prev_surface,
+                        b.next_surface,
+                        merged_count,
+                        merged_ts.cast_signed()
+                    ])?;
                 }
                 bigrams_merged += 1;
+            }
+            for list in self.user_bigrams.values_mut() {
+                list.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| y.2.cmp(&x.2)));
             }
 
             for a in snapshot.app_affinity {
                 if a.app_bundle_id.is_empty() || a.surface.is_empty() || a.count == 0 {
                     continue;
                 }
-                let key = (a.app_bundle_id.clone(), a.surface.clone());
+                let key = PairKey(a.app_bundle_id.clone(), a.surface.clone());
                 let entry = self.app_affinity.entry(key).or_insert(0);
                 *entry = (*entry).max(a.count);
                 let merged_count = *entry;
                 if let Some(conn) = &self.conn {
-                    conn.execute(
+                    conn.prepare_cached(
                         "INSERT INTO app_affinity (app_bundle_id, surface, count)
                          VALUES (?1, ?2, ?3)
                          ON CONFLICT(app_bundle_id, surface) DO UPDATE SET
                            count = MAX(count, excluded.count)",
-                        params![a.app_bundle_id, a.surface, merged_count],
-                    )?;
+                    )?
+                    .execute(params![
+                        a.app_bundle_id,
+                        a.surface,
+                        merged_count
+                    ])?;
                 }
                 app_affinity_merged += 1;
             }
@@ -1148,27 +1235,27 @@ impl UserStore {
                 {
                     continue;
                 }
-                let key = (
-                    nf.reading.clone(),
-                    nf.rejected_surface.clone(),
-                    nf.preferred_surface.clone(),
+                let merged_count = self.upsert_negative_override_ram(
+                    &nf.reading,
+                    &nf.rejected_surface,
+                    &nf.preferred_surface,
+                    nf.count,
+                    false,
                 );
-                let entry = self.negative_overrides.entry(key).or_insert(0);
-                *entry = (*entry).max(nf.count);
-                let merged_count = *entry;
                 if let Some(conn) = &self.conn {
-                    conn.execute(
-                        "INSERT INTO negative_feedback (reading, rejected_surface, preferred_surface, count)
+                    conn.prepare_cached(
+                        "INSERT INTO negative_feedback (reading, rejected_surface, \
+                         preferred_surface, count)
                          VALUES (?1, ?2, ?3, ?4)
                          ON CONFLICT(reading, rejected_surface, preferred_surface) DO UPDATE SET
                            count = MAX(count, excluded.count)",
-                        params![
-                            nf.reading,
-                            nf.rejected_surface,
-                            nf.preferred_surface,
-                            merged_count,
-                        ],
-                    )?;
+                    )?
+                    .execute(params![
+                        nf.reading,
+                        nf.rejected_surface,
+                        nf.preferred_surface,
+                        merged_count,
+                    ])?;
                 }
                 negative_feedback_merged += 1;
             }
@@ -1181,6 +1268,8 @@ impl UserStore {
                 conn.execute_batch("COMMIT;")?;
             } else {
                 let _ = conn.execute_batch("ROLLBACK;");
+                // Re-sync RAM from SQLite so partial failure never leaves RAM ahead of disk.
+                let _ = self.reload_from_db();
             }
         }
         merge_result?;
@@ -1197,79 +1286,15 @@ impl UserStore {
     /// Reloads personal language habits, bigrams, app affinities, and negative overrides from
     /// the backing `SQLite` database into RAM (used when another process such as `Chime.app`
     /// completes a `.chimesync` import into the shared App Group DB).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`rusqlite::Error`] if querying the backing `SQLite` database fails.
     pub fn reload_from_db(&mut self) -> rusqlite::Result<()> {
         let Some(conn) = self.conn.take() else {
             return Ok(());
         };
-        let reload_res: rusqlite::Result<()> = (|| {
-            self.habits.clear();
-            self.custom_words.clear();
-            self.reading_trie = Cedar::new();
-            self.negative_overrides.clear();
-            self.app_affinity.clear();
-            self.user_bigrams.clear();
-
-            {
-                let mut stmt = conn.prepare(
-                    "SELECT reading, surface, weight, last_used_secs, commit_count FROM user_habits",
-                )?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let reading: String = row.get(0)?;
-                    let surface: String = row.get(1)?;
-                    let weight: f32 = row.get(2)?;
-                    let last_used: i64 = row.get(3)?;
-                    let count: i64 = row.get(4)?;
-                    let habit = UserHabit {
-                        weight,
-                        last_used_epoch_secs: u64::try_from(last_used).unwrap_or(0),
-                        commit_count: u64::try_from(count).unwrap_or(1),
-                    };
-                    self.index_custom_phrase(&reading, &surface, weight);
-                    self.habits.insert((reading, surface), habit);
-                }
-            }
-            {
-                let mut stmt = conn.prepare(
-                    "SELECT reading, rejected_surface, preferred_surface, count FROM negative_feedback",
-                )?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let r: String = row.get(0)?;
-                    let rej: String = row.get(1)?;
-                    let pref: String = row.get(2)?;
-                    let c: u32 = row.get(3)?;
-                    self.negative_overrides.insert((r, rej, pref), c);
-                }
-            }
-            {
-                let mut stmt =
-                    conn.prepare("SELECT app_bundle_id, surface, count FROM app_affinity")?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let app: String = row.get(0)?;
-                    let surf: String = row.get(1)?;
-                    let c: u32 = row.get(2)?;
-                    self.app_affinity.insert((app, surf), c);
-                }
-            }
-            {
-                let mut stmt = conn.prepare(
-                    "SELECT prev_surface, next_surface, count, last_used_secs FROM user_bigrams",
-                )?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let prev: String = row.get(0)?;
-                    let next: String = row.get(1)?;
-                    let c: u32 = row.get(2)?;
-                    let ts: i64 = row.get(3)?;
-                    let list = self.user_bigrams.entry(prev).or_default();
-                    list.push((next, c, u64::try_from(ts).unwrap_or(0)));
-                    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-                }
-            }
-            Ok(())
-        })();
+        let reload_res = self.load_tables_from_conn(&conn);
         self.conn = Some(conn);
         reload_res
     }
@@ -1377,8 +1402,10 @@ mod tests {
             .unwrap_or_else(|_| std::process::abort());
         assert_eq!(report2.total_habits, 2);
 
-        // Second handle simulating live keyboard extension picks up synced habits via reload_from_db.
-        let mut live_kbd = UserStore::open_sqlite(&ios_db).unwrap_or_else(|_| std::process::abort());
+        // Second handle simulating live keyboard extension picks up synced habits via
+        // reload_from_db.
+        let mut live_kbd =
+            UserStore::open_sqlite(&ios_db).unwrap_or_else(|_| std::process::abort());
         live_kbd
             .reload_from_db()
             .unwrap_or_else(|_| std::process::abort());

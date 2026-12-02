@@ -16,6 +16,10 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub enum HostMsg {
     /// Starts a new dictation utterance; loads `model_dir` lazily if not already resident.
     Init {
+        /// Monotonic host session identifier echoed back on every [`WorkerMsg`] for this
+        /// utterance so stale replies from an earlier session can never mutate a newer session.
+        #[serde(default)]
+        session_id: u64,
         /// Directory containing `model.safetensors`, `voice_config.json`, `vocab.json`,
         /// `merges.txt`.
         model_dir: String,
@@ -34,8 +38,6 @@ pub enum HostMsg {
         #[serde(default)]
         prev_commit: String,
     },
-    /// Appends a chunk of `16 kHz` mono `f32` PCM samples (binary payload follows header).
-    AudioChunk,
     /// Signals key release; worker runs final decode on the full utterance and emits `Final`.
     Flush,
     /// Aborts the active utterance without exiting the warm worker process.
@@ -91,12 +93,18 @@ pub struct VoiceDebugTrace {
 pub enum WorkerMsg {
     /// Worker loaded (or reused) the model and is ready for PCM frames.
     Ready {
+        /// Host session identifier echoed from [`HostMsg::Init`].
+        #[serde(default)]
+        session_id: u64,
         /// True when the loaded voice pack natively supports `mode: written` prosodic rewriting.
         #[serde(default)]
         native_written: bool,
     },
     /// Incremental streaming transcript while user is still holding the hotkey (active tail).
     Partial {
+        /// Host session identifier echoed from [`HostMsg::Init`].
+        #[serde(default)]
+        session_id: u64,
         /// Active uncommitted tail transcript so far.
         text: String,
         /// True when the model indicates this utterance is revising `prev_commit` in place.
@@ -106,11 +114,17 @@ pub enum WorkerMsg {
     /// Finalized rolling segment committed mid-utterance during long dictations so `markedText`
     /// stays short and completed paragraphs can never be lost on cutoff or client XPC limits.
     CommitSegment {
+        /// Host session identifier echoed from [`HostMsg::Init`].
+        #[serde(default)]
+        session_id: u64,
         /// Finalized punctuated segment ready for immediate permanent `insertText`.
         text: String,
     },
     /// Final trailing transcript after `Flush`.
     Final {
+        /// Host session identifier echoed from [`HostMsg::Init`].
+        #[serde(default)]
+        session_id: u64,
         /// Final punctuated tail transcript (empty when `replace_prev` deletes `prev_commit` or
         /// when `noop` discards an aborted draft).
         text: String,
@@ -129,9 +143,26 @@ pub enum WorkerMsg {
     },
     /// Non-fatal or fatal recognition error.
     Error {
+        /// Host session identifier echoed from [`HostMsg::Init`] (`0` for transport-level errors).
+        #[serde(default)]
+        session_id: u64,
         /// Human-readable error summary.
         message: String,
     },
+}
+
+impl WorkerMsg {
+    /// Returns the echoed host session identifier (`0` if unspecified / transport-level).
+    #[must_use]
+    pub const fn session_id(&self) -> u64 {
+        match self {
+            Self::Ready { session_id, .. }
+            | Self::Partial { session_id, .. }
+            | Self::CommitSegment { session_id, .. }
+            | Self::Final { session_id, .. }
+            | Self::Error { session_id, .. } => *session_id,
+        }
+    }
 }
 
 const TAG_JSON: u8 = 1;
@@ -148,10 +179,10 @@ pub fn write_json_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<()
     if payload.len() > MAX_FRAME_BYTES {
         return Err(VoiceError::Protocol("outbound JSON frame too large".into()));
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let len = (payload.len() as u32).to_le_bytes();
+    let len_u32 = u32::try_from(payload.len())
+        .map_err(|_| VoiceError::Protocol("outbound JSON frame too large".into()))?;
     w.write_all(&[TAG_JSON])?;
-    w.write_all(&len)?;
+    w.write_all(&len_u32.to_le_bytes())?;
     w.write_all(&payload)?;
     w.flush()?;
     Ok(())
@@ -167,10 +198,11 @@ pub fn write_pcm_frame<W: Write>(w: &mut W, samples: &[f32]) -> Result<(), Voice
     if byte_len > MAX_FRAME_BYTES {
         return Err(VoiceError::Protocol("outbound PCM frame too large".into()));
     }
+    let byte_len_u32 = u32::try_from(byte_len)
+        .map_err(|_| VoiceError::Protocol("outbound PCM frame too large".into()))?;
     let mut buf = Vec::with_capacity(5 + byte_len);
     buf.push(TAG_PCM);
-    #[allow(clippy::cast_possible_truncation)]
-    buf.extend_from_slice(&(byte_len as u32).to_le_bytes());
+    buf.extend_from_slice(&byte_len_u32.to_le_bytes());
     for &s in samples {
         buf.extend_from_slice(&s.to_le_bytes());
     }

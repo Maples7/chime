@@ -82,6 +82,8 @@ struct ChimeSettingsView: View {
     @State private var confirmClearHabits = false
     @State private var confirmCleanVoiceOnDisable = false
     @State private var confirmRemoveVoiceModel = false
+    @State private var selectedVoiceTier: VoiceModelTier = VoiceModelManager.shared.installedTier
+    @State private var syncStatusMessage: String?
     @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     @ObservedObject private var updater = ChimeUpdateManager.shared
     @ObservedObject private var voiceModels = VoiceModelManager.shared
@@ -232,6 +234,113 @@ struct ChimeSettingsView: View {
             }
 
             Section("候选栏外观") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("配色主题（清淡素雅 · 自动适配深浅色模式）")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 10),
+                            GridItem(.flexible(), spacing: 10),
+                            GridItem(.flexible(), spacing: 10)
+                        ],
+                        spacing: 10
+                    ) {
+                        ForEach(CandidateThemePalette.allCases, id: \.rawValue) { palette in
+                            let selected = config.candidate_theme == palette.rawValue
+                            Button {
+                                config.candidate_theme = palette.rawValue
+                            } label: {
+                                HStack(spacing: 8) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(
+                                                palette == .system
+                                                    ? Color(nsColor: .windowBackgroundColor)
+                                                    : Color(nsColor: palette.panelTint)
+                                            )
+                                            .frame(width: 22, height: 22)
+                                            .overlay(
+                                                Circle()
+                                                    .stroke(Color(nsColor: palette.borderColor), lineWidth: 1)
+                                            )
+                                        Circle()
+                                            .fill(Color(nsColor: palette.accentColor))
+                                            .frame(width: 9, height: 9)
+                                    }
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(palette.displayName)
+                                            .font(.callout.weight(selected ? .semibold : .regular))
+                                            .foregroundStyle(.primary)
+                                        Text(palette.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(
+                                            selected
+                                                ? Color(nsColor: palette.accentColor).opacity(0.12)
+                                                : Color(nsColor: .controlBackgroundColor).opacity(0.55)
+                                        )
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(
+                                            selected
+                                                ? Color(nsColor: palette.accentColor)
+                                                : Color(nsColor: .separatorColor).opacity(0.45),
+                                            lineWidth: selected ? 1.5 : 0.75
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // Live miniature preview of the selected candidate bar palette.
+                    let activePalette = CandidateThemePalette.resolve(config.candidate_theme)
+                    let previewItems = ["清风", "轻风", "清丰", "青峰", "晴风"]
+                    HStack(spacing: 6) {
+                        ForEach(Array(previewItems.enumerated()), id: \.offset) { idx, word in
+                            HStack(spacing: 3) {
+                                Text("\(idx + 1).")
+                                    .font(.system(size: max(11, CGFloat(config.candidate_font_size) - 2), weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.accentColor : activePalette.secondaryText))
+                                Text(word)
+                                    .font(.system(size: CGFloat(config.candidate_font_size), weight: idx == 0 ? .semibold : .regular))
+                                    .foregroundStyle(Color(nsColor: activePalette.primaryText))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(Color(nsColor: idx == 0 ? activePalette.selectedBackground : activePalette.normalBackground))
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(
+                                activePalette == .system
+                                    ? Color(nsColor: .windowBackgroundColor).opacity(0.92)
+                                    : Color(nsColor: activePalette.panelTint)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color(nsColor: activePalette.borderColor), lineWidth: 0.75)
+                    )
+                    .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
+                    .padding(.top, 2)
+                }
+
                 Picker("候选栏排列方向", selection: $config.candidate_layout) {
                     Text("横排单行（按下键 ↓ 可展开 5×5 面板）").tag("horizontal")
                     Text("竖排列表").tag("vertical")
@@ -250,7 +359,11 @@ struct ChimeSettingsView: View {
 
     private var fuzzyPinyinTab: some View {
         Form {
-            Section("快捷预设") {
+            Section("常用拼写兼容（默认开启）") {
+                Toggle("ue ↔ ve（略 lue/lve、虐 nue/nve）", isOn: $config.fuzzy.ue_ve)
+            }
+
+            Section("快捷预设（新安装默认全部关闭）") {
                 HStack(spacing: 12) {
                     Button("开启全部常用模糊音") {
                         config.fuzzy.z_zh = true
@@ -516,6 +629,23 @@ struct ChimeSettingsView: View {
                         confirmClearHabits = true
                     }
                 }
+
+                Divider()
+
+                HStack(spacing: 10) {
+                    Button("导出个人词库 (.chimesync · AirDrop 到 iPhone)…") {
+                        presentUserSyncExportPanel()
+                    }
+                    Button("导入 .chimesync 词库…") {
+                        presentUserSyncImportPanel()
+                    }
+                    Spacer()
+                }
+                if let syncMsg = syncStatusMessage {
+                    Text(syncMsg)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
@@ -615,9 +745,18 @@ struct ChimeSettingsView: View {
             }
 
             Section("本地语音模型（按需下载，关闭时可一键彻底清理）") {
+                Picker("语音模型档位", selection: $selectedVoiceTier) {
+                    ForEach(VoiceModelTier.allCases) { tier in
+                        Text(tier.title).tag(tier)
+                    }
+                }
+                .disabled(voiceModels.progressMessage != nil)
+
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(VoiceModelPack.defaultDisplayName)
+                        Text(selectedVoiceTier == .pro
+                             ? "Chime Voice Pro 1.7B (MLX a4e8d4 · FLEURS 3.76% · ASCEND 中英混说 6.05%)"
+                             : "Qwen3-ASR-0.6B Wave 15 (MLX a4e8d4 · 轻量极速 · ASCEND 中英混说 8.29%)")
                             .font(.body)
                         Text("独立复用 Chime 内置 MLX Metal 引擎 · 原生标点 / 数字 ITN / 中英混说 · 音频零上传、零落盘")
                             .font(.caption)
@@ -649,13 +788,20 @@ struct ChimeSettingsView: View {
                     HStack(spacing: 10) {
                         if voiceModels.installed {
                             let nextVoiceVer = voiceModels.availableUpdateVersion(manifest: updater.latestManifest)
-                            let statusSuffix = nextVoiceVer == nil ? " · 已是最新" : ""
-                            Text("已安装（模型 v\(voiceModels.installedVersion ?? "0.19.0")\(statusSuffix) · 占用 \(voiceModels.formattedDiskUsage)）")
+                            let tierMatches = voiceModels.installedTier == selectedVoiceTier
+                            let statusSuffix = (nextVoiceVer == nil && tierMatches) ? " · 已是最新" : ""
+                            Text("已安装 \(voiceModels.installedTier.shortName)（v\(voiceModels.installedVersion ?? "0.19.0")\(statusSuffix) · 占用 \(voiceModels.formattedDiskUsage)）")
                                 .foregroundStyle(.green)
                             Spacer()
-                            if let nextVoiceVer {
+                            if !tierMatches {
+                                Button("切换并下载 \(selectedVoiceTier.shortName)（\(selectedVoiceTier.approxSizeText)）") {
+                                    voiceModels.downloadOfficialPack(tier: selectedVoiceTier)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            } else if let nextVoiceVer {
                                 Button("热更新至 v\(nextVoiceVer)") {
-                                    voiceModels.downloadOfficialPack()
+                                    voiceModels.downloadOfficialPack(tier: selectedVoiceTier)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
@@ -665,7 +811,7 @@ struct ChimeSettingsView: View {
                             }
                             .controlSize(.small)
                         } else {
-                            let targetVoiceVer = updater.latestManifest?.effectiveVoiceModelVersion ?? "0.19.0"
+                            let targetVoiceVer = updater.latestManifest?.effectiveVoiceModelVersion ?? "0.22.0"
                             Text("未安装（本地占用 \(voiceModels.formattedDiskUsage)）")
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -673,8 +819,8 @@ struct ChimeSettingsView: View {
                                 presentVoiceModelImportPanel()
                             }
                             .controlSize(.small)
-                            Button("下载模型 v\(targetVoiceVer)（\(VoiceModelPack.approxDownloadSizeText)）") {
-                                voiceModels.downloadOfficialPack()
+                            Button("下载 \(selectedVoiceTier.shortName) v\(targetVoiceVer)（\(selectedVoiceTier.approxSizeText)）") {
+                                voiceModels.downloadOfficialPack(tier: selectedVoiceTier)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
@@ -685,6 +831,66 @@ struct ChimeSettingsView: View {
                 Text("语音模型与 Chime 主程序独立版本化；主程序升级时若模型无变化，无需重新下载。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                if voiceModels.installed && voiceModels.progressMessage == nil {
+                    let nextTaggerVer = voiceModels.availableEditTaggerUpdate(manifest: updater.latestManifest)
+                    HStack(spacing: 10) {
+                        if voiceModels.editTaggerInstalled {
+                            let taggerSuffix = nextTaggerVer == nil ? " · 4 ms 零幻觉 Pass 2" : ""
+                            Text("双向润色引擎：已安装（v\(voiceModels.editTaggerVersion ?? "0.25.0")\(taggerSuffix)）")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("双向润色引擎：未安装（安装后 Pass 2 提速 30× 且杜绝幻觉截断）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if let nextTaggerVer {
+                            Button(voiceModels.editTaggerInstalled ? "更新润色引擎 v\(nextTaggerVer)" : "下载双向润色引擎（约 70 MB）") {
+                                voiceModels.downloadOfficialEditTagger()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        if voiceModels.personalAdapterInstalled {
+                            let sizeStr = VoiceModelPack.formatByteCount(voiceModels.personalAdapterBytes)
+                            Text(
+                                voiceModels.personalAdapterEnabled
+                                    ? "个人声学 LoRA：已挂载（99_personal，\(sizeStr)，冻结底座零遗忘）"
+                                    : "个人声学 LoRA：已停用（\(sizeStr)，可随时重新挂载）"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(voiceModels.personalAdapterEnabled ? .green : .secondary)
+                        } else if voiceModels.activeExternalAdapterCount > 0 {
+                            Text("外部语音适配卡：已挂载 \(voiceModels.activeExternalAdapterCount) 个（冻结底座热插拔）")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("个人声学 / 方言 LoRA：未挂载（放入 adapters/*.safetensors 即自动热加载）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if voiceModels.personalAdapterInstalled {
+                            Button(voiceModels.personalAdapterEnabled ? "停用" : "启用") {
+                                voiceModels.togglePersonalAdapter()
+                            }
+                            .controlSize(.small)
+                            Button("移除", role: .destructive) {
+                                voiceModels.removePersonalAdapter()
+                            }
+                            .controlSize(.small)
+                        }
+                        Button("适配卡目录") {
+                            voiceModels.openAdaptersFolder()
+                        }
+                        .controlSize(.small)
+                    }
+                }
 
                 if let err = voiceModels.errorMessage {
                     Text(err)
@@ -748,6 +954,51 @@ struct ChimeSettingsView: View {
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
             voiceModels.importFromLocalDirectory(url)
+            selectedVoiceTier = voiceModels.installedTier
+        }
+    }
+
+    private func presentUserSyncExportPanel() {
+        guard let data = ChimeEngineBridge.shared.exportUserSyncData() else {
+            syncStatusMessage = "导出失败：引擎尚未就绪。"
+            return
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd"
+        let panel = NSSavePanel()
+        panel.title = "导出个人词库同步包（右键可用 AirDrop 发送至 iPhone）"
+        panel.nameFieldStringValue = "Chime-Mac-词库-\(formatter.string(from: Date())).chimesync"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try data.write(to: url, options: .atomic)
+                syncStatusMessage = "已导出个人词库（\(String(format: "%.1f KB", Double(data.count) / 1024.0))），可直接 AirDrop 至 iPhone。"
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch {
+                syncStatusMessage = "导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func presentUserSyncImportPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 .chimesync 个人词库同步包进行无损增量合并"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let data = try Data(contentsOf: url)
+                if let report = ChimeEngineBridge.shared.importUserSyncData(data) {
+                    status = ChimeEngineBridge.shared.getStatus()
+                    syncStatusMessage = "同步完成：已合并 \(report.habits_merged) 条个人词、\(report.bigrams_merged) 条连词（当前累计 \(report.total_habits) 条）。"
+                } else {
+                    syncStatusMessage = "导入失败：文件不是有效的 .chimesync 同步包。"
+                }
+            } catch {
+                syncStatusMessage = "读取同步文件失败：\(error.localizedDescription)"
+            }
         }
     }
 }

@@ -1,7 +1,11 @@
 //! Zero-dependency pure-Rust Qwen3 Byte-Level BPE tokenizer (`vocab.json` + `merges.txt`)
 //! tailored for Qwen3-ASR prompt construction and decoded transcript extraction.
+//!
+//! Delegates integer-ID BPE encoding and pre-decoded byte lookup to [`chime_mlx::ByteLevelBpe`].
 
 use std::{collections::HashMap, fs, path::Path};
+
+use chime_mlx::ByteLevelBpe;
 
 use crate::VoiceError;
 
@@ -23,13 +27,9 @@ pub const ASR_TEXT_TAG: &str = "<asr_text>";
 /// Compact Byte-Level BPE tokenizer for Qwen3-ASR.
 #[derive(Debug)]
 pub struct Qwen3Tokenizer {
-    token_to_id: HashMap<String, i32>,
-    id_to_token: HashMap<i32, String>,
+    bpe: ByteLevelBpe,
     special_tokens: HashMap<String, i32>,
     special_ids: HashMap<i32, String>,
-    merge_ranks: HashMap<(String, String), usize>,
-    byte_to_char: [char; 256],
-    char_to_byte: HashMap<char, u8>,
 }
 
 impl Qwen3Tokenizer {
@@ -40,35 +40,8 @@ impl Qwen3Tokenizer {
     /// Returns [`VoiceError::InvalidPack`] or [`VoiceError::Parse`] if files are missing or
     /// malformed.
     pub fn from_dir(dir: &Path) -> Result<Self, VoiceError> {
-        let vocab_path = dir.join("vocab.json");
-        let merges_path = dir.join("merges.txt");
-
-        let vocab_raw = fs::read_to_string(&vocab_path).map_err(|e| {
-            VoiceError::InvalidPack(format!("failed to read {}: {e}", vocab_path.display()))
-        })?;
-        let token_to_id: HashMap<String, i32> = serde_json::from_str(&vocab_raw)
-            .map_err(|e| VoiceError::Parse(format!("invalid vocab.json: {e}")))?;
-
-        let mut id_to_token = HashMap::with_capacity(token_to_id.len());
-        for (tok, &id) in &token_to_id {
-            id_to_token.insert(id, tok.clone());
-        }
-
-        let merges_raw = fs::read_to_string(&merges_path).map_err(|e| {
-            VoiceError::InvalidPack(format!("failed to read {}: {e}", merges_path.display()))
-        })?;
-        let mut merge_ranks = HashMap::new();
-        let mut rank = 0usize;
-        for line in merges_raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("#version:") {
-                continue;
-            }
-            if let Some((a, b)) = trimmed.split_once(' ') {
-                merge_ranks.insert((a.to_owned(), b.to_owned()), rank);
-                rank += 1;
-            }
-        }
+        let bpe =
+            ByteLevelBpe::from_dir(dir).map_err(|e| VoiceError::InvalidPack(e.to_string()))?;
 
         let mut special_tokens = HashMap::new();
         let mut special_ids = HashMap::new();
@@ -118,7 +91,9 @@ impl Qwen3Tokenizer {
             "<|audio_pad|>",
             ASR_TEXT_TAG,
         ] {
-            if let Some(&id) = token_to_id.get(tok) {
+            if let Some(raw_id) = bpe.raw_token_id(tok)
+                && let Ok(id) = i32::try_from(raw_id)
+            {
                 if let Some(old_id) = special_tokens.insert(tok.to_owned(), id)
                     && old_id != id
                 {
@@ -128,16 +103,10 @@ impl Qwen3Tokenizer {
             }
         }
 
-        let (byte_to_char, char_to_byte) = build_byte_unicode_tables();
-
         Ok(Self {
-            token_to_id,
-            id_to_token,
+            bpe,
             special_tokens,
             special_ids,
-            merge_ranks,
-            byte_to_char,
-            char_to_byte,
         })
     }
 
@@ -203,31 +172,10 @@ impl Qwen3Tokenizer {
         ids
     }
 
-    /// Encodes plain UTF-8 text (no special token parsing) via Byte-Level BPE.
+    /// Encodes plain UTF-8 text (no special token parsing) via zero-alloc integer-ID BPE.
     #[must_use]
     pub fn encode_plain(&self, text: &str) -> Vec<i32> {
-        let mut out = Vec::new();
-        for piece in pre_tokenize(text) {
-            let mapped: String = piece
-                .as_bytes()
-                .iter()
-                .map(|&b| self.byte_to_char[usize::from(b)])
-                .collect();
-            for token in self.bpe(&mapped) {
-                if let Some(&id) = self.token_to_id.get(&token) {
-                    out.push(id);
-                } else {
-                    // Fallback to individual mapped byte tokens.
-                    for ch in token.chars() {
-                        let single = ch.to_string();
-                        if let Some(&id) = self.token_to_id.get(&single) {
-                            out.push(id);
-                        }
-                    }
-                }
-            }
-        }
-        out
+        self.bpe.encode_i32(text)
     }
 
     /// Decodes generated token IDs into raw text (preserving `<asr_text>` tag so caller can strip
@@ -247,12 +195,8 @@ impl Qwen3Tokenizer {
                 }
                 continue;
             }
-            if let Some(tok) = self.id_to_token.get(&id) {
-                for ch in tok.chars() {
-                    if let Some(&b) = self.char_to_byte.get(&ch) {
-                        bytes.push(b);
-                    }
-                }
+            if let Ok(uid) = u32::try_from(id) {
+                bytes.extend_from_slice(self.bpe.decode_id_bytes(uid));
             }
         }
         if !bytes.is_empty() {
@@ -265,52 +209,6 @@ impl Qwen3Tokenizer {
     #[must_use]
     pub fn special_id(&self, name: &str) -> Option<i32> {
         self.special_tokens.get(name).copied()
-    }
-
-    fn bpe(&self, token: &str) -> Vec<String> {
-        let mut word: Vec<String> = token.chars().map(|c| c.to_string()).collect();
-        if word.len() <= 1 {
-            return word;
-        }
-
-        loop {
-            let mut best_rank = usize::MAX;
-            let mut best_idx: Option<usize> = None;
-            for i in 0..(word.len() - 1) {
-                if let Some(&rank) = self
-                    .merge_ranks
-                    .get(&(word[i].clone(), word[i + 1].clone()))
-                    && rank < best_rank
-                {
-                    best_rank = rank;
-                    best_idx = Some(i);
-                }
-            }
-            let Some(merge_at) = best_idx else {
-                break;
-            };
-            let first = word[merge_at].clone();
-            let second = word[merge_at + 1].clone();
-            let mut next_word = Vec::with_capacity(word.len());
-            let mut i = 0;
-            while i < word.len() {
-                if i + 1 < word.len() && word[i] == first && word[i + 1] == second {
-                    let mut merged = String::with_capacity(first.len() + second.len());
-                    merged.push_str(&first);
-                    merged.push_str(&second);
-                    next_word.push(merged);
-                    i += 2;
-                } else {
-                    next_word.push(word[i].clone());
-                    i += 1;
-                }
-            }
-            word = next_word;
-            if word.len() <= 1 {
-                break;
-            }
-        }
-        word
     }
 }
 
@@ -331,97 +229,6 @@ pub fn parse_asr_output(raw: &str) -> (Option<String>, String) {
         return (None, body.to_owned());
     }
     (None, raw.trim().to_owned())
-}
-
-/// GPT-2 / Qwen2 byte-to-unicode bijective mapping.
-fn build_byte_unicode_tables() -> ([char; 256], HashMap<char, u8>) {
-    let mut bs: Vec<u16> = Vec::with_capacity(256);
-    bs.extend(u16::from(b'!')..=u16::from(b'~'));
-    bs.extend(0xA1_u16..=0xAC_u16);
-    bs.extend(0xAE_u16..=0xFF_u16);
-
-    let mut cs = bs.clone();
-    let mut n = 0_u16;
-    for b in 0_u16..=255_u16 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-
-    let mut byte_to_char = ['\0'; 256];
-    let mut char_to_byte = HashMap::with_capacity(256);
-    for (b, c) in bs.into_iter().zip(cs) {
-        if let Some(ch) = char::from_u32(u32::from(c)) {
-            let b_u8 = u8::try_from(b).unwrap_or(0);
-            byte_to_char[usize::from(b_u8)] = ch;
-            char_to_byte.insert(ch, b_u8);
-        }
-    }
-    (byte_to_char, char_to_byte)
-}
-
-/// Lightweight GPT-2 / Qwen2-compatible pre-tokenizer splitting ASCII words, digits, newlines,
-/// CJK characters, and punctuation without pulling in regex engines.
-fn pre_tokenize(text: &str) -> Vec<&str> {
-    let mut pieces = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &text[i..];
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        if ch == '\n' || ch == '\r' {
-            let start = i;
-            i += ch.len_utf8();
-            pieces.push(&text[start..i]);
-            continue;
-        }
-        if ch == ' ' {
-            let start = i;
-            i += 1;
-            if let Some(next_ch) = text[i..].chars().next() {
-                if next_ch.is_alphabetic() {
-                    while let Some(c) = text[i..].chars().next() {
-                        if c.is_alphabetic() || (next_ch.is_ascii_alphabetic() && c == '\'') {
-                            i += c.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                } else if !next_ch.is_whitespace() && !next_ch.is_ascii_digit() {
-                    i += next_ch.len_utf8();
-                }
-            }
-            pieces.push(&text[start..i]);
-            continue;
-        }
-        if ch.is_alphabetic() {
-            let start = i;
-            let ascii_run = ch.is_ascii_alphabetic();
-            while let Some(c) = text[i..].chars().next() {
-                if c.is_alphabetic() || (ascii_run && c == '\'') {
-                    i += c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            pieces.push(&text[start..i]);
-            continue;
-        }
-        if ch.is_ascii_digit() {
-            let start = i;
-            i += 1;
-            pieces.push(&text[start..i]);
-            continue;
-        }
-        let start = i;
-        i += ch.len_utf8();
-        pieces.push(&text[start..i]);
-    }
-    pieces
 }
 
 #[cfg(test)]

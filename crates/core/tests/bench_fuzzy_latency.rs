@@ -1,4 +1,11 @@
-//! Benchmark 2-fuzzy vs 8-fuzzy latency across Stage-1 decoder and full ChimeEngine.
+//! Benchmark 2-fuzzy vs 8-fuzzy latency across Stage-1 decoder and full `ChimeEngine`.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::field_reassign_with_default
+)]
 
 use std::{path::Path, time::Instant};
 
