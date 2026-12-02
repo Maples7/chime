@@ -380,7 +380,7 @@ impl TokenPinyinIndex {
                     break;
                 }
                 let slice = &lower[start..end];
-                if let Some(sid) = lookup_syllable(slice) {
+                if let Some(sid) = fuzzy.lookup_exact(slice) {
                     syl_edges[start].push((end, sid, 0.0, true));
                     for (fid, fcost) in fuzzy.expand(slice) {
                         if fid != sid {
@@ -643,7 +643,7 @@ impl TokenPinyinIndex {
                 }
                 let slice = &lower[start..end];
                 let canonical = if slice.len() <= 6 {
-                    lookup_syllable(slice)
+                    fuzzy.lookup_exact(slice)
                 } else {
                     None
                 };

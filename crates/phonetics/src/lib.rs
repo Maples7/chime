@@ -24,55 +24,106 @@ pub use crate::{
 #[allow(clippy::struct_excessive_bools)]
 pub struct FuzzyConfig {
     /// Equate `z` and `zh`.
+    #[serde(default)]
     pub z_zh: bool,
     /// Equate `c` and `ch`.
+    #[serde(default)]
     pub c_ch: bool,
     /// Equate `s` and `sh`.
+    #[serde(default)]
     pub s_sh: bool,
     /// Equate initial `n` and `l`.
+    #[serde(default)]
     pub n_l: bool,
     /// Equate initial `f` and `h`.
+    #[serde(default)]
     pub f_h: bool,
     /// Equate initial `r` and `l`.
+    #[serde(default)]
     pub r_l: bool,
     /// Equate final `an` and `ang`.
+    #[serde(default)]
     pub an_ang: bool,
     /// Equate final `en` and `eng`.
+    #[serde(default)]
     pub en_eng: bool,
     /// Equate final `in` and `ing`.
+    #[serde(default)]
     pub in_ing: bool,
     /// Equate final `ian` and `iang`.
+    #[serde(default)]
     pub ian_iang: bool,
     /// Equate final `uan` and `uang`.
+    #[serde(default)]
     pub uan_uang: bool,
+    /// Equate `lue`/`nue` with canonical `lve`/`nve` at zero penalty (`ue -> ve`, enabled by
+    /// default so both `lue` and `lve` match `略`).
+    #[serde(default = "default_true")]
+    pub ue_ve: bool,
     /// Penalty added per fuzzy substitution (lower cost = higher rank).
+    #[serde(default = "default_fuzzy_penalty")]
     pub fuzzy_penalty: f32,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_fuzzy_penalty() -> f32 {
+    0.52
 }
 
 impl Default for FuzzyConfig {
     fn default() -> Self {
         Self {
-            z_zh: true,
-            c_ch: true,
-            s_sh: true,
+            z_zh: false,
+            c_ch: false,
+            s_sh: false,
             n_l: false,
             f_h: false,
             r_l: false,
-            an_ang: true,
-            en_eng: true,
-            in_ing: true,
-            ian_iang: true,
-            uan_uang: true,
+            an_ang: false,
+            en_eng: false,
+            in_ing: false,
+            ian_iang: false,
+            uan_uang: false,
+            ue_ve: true,
             fuzzy_penalty: 0.52,
         }
     }
 }
 
 impl FuzzyConfig {
+    /// Looks up a syllable exactly, transparently resolving `lue -> lve` and `nue -> nve` at zero
+    /// penalty when [`Self::ue_ve`] is enabled.
+    #[must_use]
+    pub fn lookup_exact(&self, syllable: &str) -> Option<SyllableId> {
+        lookup_syllable(syllable).or_else(|| {
+            if self.ue_ve {
+                match syllable {
+                    "lue" => lookup_syllable("lve"),
+                    "nue" => lookup_syllable("nve"),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    }
+
     /// Expands a canonical Pinyin syllable into enabled fuzzy equivalents and their penalties.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn expand(&self, syllable: &str) -> SmallVec<[(SyllableId, f32); 4]> {
+        let syllable = if self.ue_ve {
+            match syllable {
+                "lue" => "lve",
+                "nue" => "nve",
+                _ => syllable,
+            }
+        } else {
+            syllable
+        };
         let mut out = SmallVec::new();
         let mut initial_variants: SmallVec<[(&str, &str, u32); 3]> = SmallVec::new();
 
@@ -276,7 +327,7 @@ pub fn can_segment_exact(input: &str) -> bool {
         let max_len = (n - i).min(6);
         for len in 1..=max_len {
             let sub = &input[i..i + len];
-            if is_valid_syllable(sub) {
+            if is_valid_syllable(sub) || matches!(sub, "lue" | "nue") {
                 reachable[i + len] = true;
             }
         }
@@ -312,7 +363,7 @@ pub fn can_segment_strict_orthography(input: &str) -> bool {
         let max_len = (n - i).min(6);
         for len in 1..=max_len {
             let sub = &input[i..i + len];
-            if !is_valid_syllable(sub) {
+            if !(is_valid_syllable(sub) || matches!(sub, "lue" | "nue")) {
                 continue;
             }
             let end = i + len;
@@ -382,7 +433,7 @@ pub fn format_segmented_preedit(raw: &str, scheme: ShuangpinScheme) -> String {
         let mut chosen_len = 0usize;
         for len in (1..=max_len).rev() {
             let sub = &lower[pos..pos + len];
-            if !sub.contains('\'') && is_valid_syllable(sub) {
+            if !sub.contains('\'') && (is_valid_syllable(sub) || matches!(sub, "lue" | "nue")) {
                 // Avoid greedy over-bite (`fangan` -> prefer `fang'an` over `fan'gan` only when
                 // remainder valid; if `pos + len < n` and remainder starts with vowel like `n`/`g`
                 // where `len-1` leaves valid vowel, check!).
@@ -432,6 +483,7 @@ mod tests {
     #[test]
     fn test_should_expand_fuzzy_pinyin_without_invalid_syllables() {
         let cfg = FuzzyConfig {
+            s_sh: true,
             uan_uang: true,
             ..Default::default()
         };
@@ -445,6 +497,35 @@ mod tests {
         assert!(names.contains(&"shuan"));
         assert!(names.contains(&"suan"));
         assert!(!names.contains(&"suang"));
+    }
+
+    #[test]
+    fn test_default_fuzzy_off_and_ue_ve_on() {
+        let def = FuzzyConfig::default();
+        assert!(!def.z_zh && !def.c_ch && !def.s_sh);
+        assert!(!def.n_l && !def.f_h && !def.r_l);
+        assert!(!def.an_ang && !def.en_eng && !def.in_ing && !def.ian_iang && !def.uan_uang);
+        assert!(def.ue_ve);
+        assert!(def.expand("shuang").is_empty());
+
+        // `lue` / `lve` -> canonical `lve` (`略`), `nue` / `nve` -> canonical `nve` (`虐`).
+        assert_eq!(def.lookup_exact("lue"), lookup_syllable("lve"));
+        assert_eq!(def.lookup_exact("lve"), lookup_syllable("lve"));
+        assert_eq!(def.lookup_exact("nue"), lookup_syllable("nve"));
+        assert_eq!(def.lookup_exact("nve"), lookup_syllable("nve"));
+        assert!(can_segment_exact("lueguo"));
+        assert!(can_segment_strict_orthography("lueguo"));
+        assert_eq!(
+            format_segmented_preedit("lueguo", ShuangpinScheme::Full),
+            "lue'guo"
+        );
+
+        let off = FuzzyConfig {
+            ue_ve: false,
+            ..Default::default()
+        };
+        assert_eq!(off.lookup_exact("lue"), None);
+        assert_eq!(off.lookup_exact("lve"), lookup_syllable("lve"));
     }
 
     #[test]

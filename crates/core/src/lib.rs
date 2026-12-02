@@ -40,7 +40,8 @@ use thiserror::Error;
 use crate::voice_bridge::find_phonetic_repair_span;
 pub use crate::{
     config::{
-        CandidateLayout, ChimeConfig, ConfigError, EnglishToggleKey, ShiftCommitMode, VoiceConfig,
+        CandidateLayout, CandidateTheme, ChimeConfig, ConfigError, EnglishToggleKey,
+        ShiftCommitMode, VoiceConfig,
     },
     key::{KeyEvent, VirtualKey},
     personalize::{

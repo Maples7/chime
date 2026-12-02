@@ -234,6 +234,113 @@ struct ChimeSettingsView: View {
             }
 
             Section("候选栏外观") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("配色主题（清淡素雅 · 自动适配深浅色模式）")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 10),
+                            GridItem(.flexible(), spacing: 10),
+                            GridItem(.flexible(), spacing: 10)
+                        ],
+                        spacing: 10
+                    ) {
+                        ForEach(CandidateThemePalette.allCases, id: \.rawValue) { palette in
+                            let selected = config.candidate_theme == palette.rawValue
+                            Button {
+                                config.candidate_theme = palette.rawValue
+                            } label: {
+                                HStack(spacing: 8) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(
+                                                palette == .system
+                                                    ? Color(nsColor: .windowBackgroundColor)
+                                                    : Color(nsColor: palette.panelTint)
+                                            )
+                                            .frame(width: 22, height: 22)
+                                            .overlay(
+                                                Circle()
+                                                    .stroke(Color(nsColor: palette.borderColor), lineWidth: 1)
+                                            )
+                                        Circle()
+                                            .fill(Color(nsColor: palette.accentColor))
+                                            .frame(width: 9, height: 9)
+                                    }
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(palette.displayName)
+                                            .font(.callout.weight(selected ? .semibold : .regular))
+                                            .foregroundStyle(.primary)
+                                        Text(palette.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(
+                                            selected
+                                                ? Color(nsColor: palette.accentColor).opacity(0.12)
+                                                : Color(nsColor: .controlBackgroundColor).opacity(0.55)
+                                        )
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(
+                                            selected
+                                                ? Color(nsColor: palette.accentColor)
+                                                : Color(nsColor: .separatorColor).opacity(0.45),
+                                            lineWidth: selected ? 1.5 : 0.75
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // Live miniature preview of the selected candidate bar palette.
+                    let activePalette = CandidateThemePalette.resolve(config.candidate_theme)
+                    let previewItems = ["清风", "轻风", "清丰", "青峰", "晴风"]
+                    HStack(spacing: 6) {
+                        ForEach(Array(previewItems.enumerated()), id: \.offset) { idx, word in
+                            HStack(spacing: 3) {
+                                Text("\(idx + 1).")
+                                    .font(.system(size: max(11, CGFloat(config.candidate_font_size) - 2), weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.accentColor : activePalette.secondaryText))
+                                Text(word)
+                                    .font(.system(size: CGFloat(config.candidate_font_size), weight: idx == 0 ? .semibold : .regular))
+                                    .foregroundStyle(Color(nsColor: activePalette.primaryText))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(Color(nsColor: idx == 0 ? activePalette.selectedBackground : activePalette.normalBackground))
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(
+                                activePalette == .system
+                                    ? Color(nsColor: .windowBackgroundColor).opacity(0.92)
+                                    : Color(nsColor: activePalette.panelTint)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color(nsColor: activePalette.borderColor), lineWidth: 0.75)
+                    )
+                    .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
+                    .padding(.top, 2)
+                }
+
                 Picker("候选栏排列方向", selection: $config.candidate_layout) {
                     Text("横排单行（按下键 ↓ 可展开 5×5 面板）").tag("horizontal")
                     Text("竖排列表").tag("vertical")
@@ -252,7 +359,11 @@ struct ChimeSettingsView: View {
 
     private var fuzzyPinyinTab: some View {
         Form {
-            Section("快捷预设") {
+            Section("常用拼写兼容（默认开启）") {
+                Toggle("ue ↔ ve（略 lue/lve、虐 nue/nve）", isOn: $config.fuzzy.ue_ve)
+            }
+
+            Section("快捷预设（新安装默认全部关闭）") {
                 HStack(spacing: 12) {
                     Button("开启全部常用模糊音") {
                         config.fuzzy.z_zh = true

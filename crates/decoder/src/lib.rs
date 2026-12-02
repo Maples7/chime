@@ -710,7 +710,7 @@ impl LatticeDecoder {
         let n = raw_input.len();
         let lower_all = raw_input.to_ascii_lowercase();
         let single_exact_syl = if ctx.scheme == ShuangpinScheme::Full && !raw_input.contains('\'') {
-            lookup_syllable(&lower_all)
+            ctx.fuzzy.lookup_exact(&lower_all)
         } else {
             None
         };
@@ -742,7 +742,7 @@ impl LatticeDecoder {
                             && e.kind == MatchKind::Exact
                             && e.end <= lower_all.len()
                     })
-                    .and_then(|e| lookup_syllable(&lower_all[..e.end]))
+                    .and_then(|e| ctx.fuzzy.lookup_exact(&lower_all[..e.end]))
             });
             lead_syl
                 .map_or_default(|syl| cross_boundary_compound_chars(ctx.left_context, syl, lexicon))
@@ -1574,13 +1574,13 @@ impl LatticeDecoder {
                     && matches!(bytes[i], b'a' | b'o' | b'e')
                     && (1..=3.min(i)).any(|back| {
                         !lower[i - back..=i].contains('\'')
-                            && lookup_syllable(&lower[i - back..=i]).is_some()
+                            && ctx.fuzzy.lookup_exact(&lower[i - back..=i]).is_some()
                     }) {
                     if i + 1 < n { -3.40 } else { -1.80 }
                 } else {
                     0.0
                 };
-                let is_exact_syl = lookup_syllable(sub);
+                let is_exact_syl = ctx.fuzzy.lookup_exact(sub);
                 if let Some(id) = is_exact_syl {
                     spans[i].push((i + len, id, cross_vowel_pen, MatchKind::Exact));
                 }

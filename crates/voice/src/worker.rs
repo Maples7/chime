@@ -28,6 +28,7 @@ use crate::{
     protocol::{
         HostMsg, InboundHostFrame, VoiceDebugTrace, WorkerMsg, read_host_frame, write_json_frame,
     },
+    vad::{CausalMelVad, discover_vad_model_path},
 };
 
 /// Default idle warm-residency timeout (`120` seconds) before the worker exits to reclaim RAM.
@@ -1567,6 +1568,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
     let mut loaded_dir: Option<PathBuf> = None;
     let mut engine: Option<Qwen3AsrEngine> = None;
     let mut edit_tagger: Option<BidirEditTagger> = None;
+    let mut neural_vad: Option<CausalMelVad> = None;
     let mut prompt_cache = WorkerPromptCache::default();
     let mut current: Option<ActiveUtterance> = None;
     let mut pending_frame: Option<InboundHostFrame> = None;
@@ -1628,6 +1630,8 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         Ok(loaded) => {
                             edit_tagger = discover_edit_tagger_dir(&dir_path)
                                 .and_then(|d| BidirEditTagger::load_from_dir(&d).ok());
+                            neural_vad = discover_vad_model_path(&dir_path)
+                                .and_then(|p| CausalMelVad::load_from_file(&p).ok());
                             engine = Some(loaded);
                             loaded_dir = Some(dir_path);
                         }
@@ -1840,6 +1844,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 finish_utterance(
                     engine.as_ref(),
                     edit_tagger.as_ref(),
+                    neural_vad.as_ref(),
                     current.take(),
                     &mut stdout,
                 )?;
@@ -1853,6 +1858,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
 fn finish_utterance<W: io::Write>(
     engine: Option<&Qwen3AsrEngine>,
     edit_tagger: Option<&BidirEditTagger>,
+    neural_vad: Option<&CausalMelVad>,
     utt: Option<ActiveUtterance>,
     stdout: &mut W,
 ) -> Result<(), VoiceError> {
@@ -1886,7 +1892,7 @@ fn finish_utterance<W: io::Write>(
         .and_then(|dir| plan_debug_wav_path(&dir, utt.active_pcm.len()).map(|(p, s)| (dir, p, s)));
     let wav_path = planned_wav.as_ref().map(|(_, _, s)| s.clone());
 
-    let res = finish_utterance_inner(eng, edit_tagger, &mut utt, wav_path, stdout);
+    let res = finish_utterance_inner(eng, edit_tagger, neural_vad, &mut utt, wav_path, stdout);
 
     if let Some((dir, path, _)) = planned_wav {
         spawn_save_debug_wav(dir, path, utt.active_pcm);
@@ -1897,6 +1903,7 @@ fn finish_utterance<W: io::Write>(
 fn finish_utterance_inner<W: io::Write>(
     eng: &Qwen3AsrEngine,
     edit_tagger: Option<&BidirEditTagger>,
+    neural_vad: Option<&CausalMelVad>,
     utt: &mut ActiveUtterance,
     wav_path: Option<String>,
     stdout: &mut W,
@@ -1922,11 +1929,26 @@ fn finish_utterance_inner<W: io::Write>(
         return Ok(());
     }
 
-    // WhisperX-inspired VAD silence compression: only rewrite `final_pcm` (and invalidate cached
-    // acoustic windows) when the utterance actually contained >= 4.0 s of dead room air. When
-    // debug WAV saving is off (production default), reuse `utt.active_pcm` in place without
-    // cloning up to 2.3 MB of PCM samples!
-    let mut final_pcm = if utt.active_pcm.len() > SAMPLE_RATE * 6 {
+    // Neural CausalMelVad dead-air trimming (preferred when the 80 KB VAD model is installed):
+    // - Utterances >= 8.0 s preserve sample 0 so cached 8.0 s AuT windows stay 100% valid while
+    //   still stripping trailing dead air (> 250 ms, 180 ms safety margin).
+    // - Utterances < 8.0 s have zero cached full windows, so leading + trailing dead air and
+    //   internal > 900 ms pauses are trimmed cleanly while retaining `prev_out_ids` for lossless
+    //   speculative verification.
+    let mut final_pcm = if let Some(vad) = neural_vad {
+        let preserve_leading = utt.active_pcm.len() >= SAMPLE_RATE * 8;
+        let (trimmed, stats) = vad.trim_and_compress_pcm(&utt.active_pcm, preserve_leading);
+        if stats.applied && has_speech_energy(&trimmed) {
+            if !preserve_leading && (stats.saved_leading_ms > 0 || stats.saved_internal_ms > 0) {
+                utt.stream_cache.reset_audio_keep_draft();
+            }
+            trimmed
+        } else if wav_path.is_some() {
+            utt.active_pcm.clone()
+        } else {
+            std::mem::take(&mut utt.active_pcm)
+        }
+    } else if utt.active_pcm.len() > SAMPLE_RATE * 6 {
         let compressed = compress_long_silences(&utt.active_pcm);
         if compressed.len() + SAMPLE_RATE * 4 <= utt.active_pcm.len()
             && has_speech_energy(&compressed)

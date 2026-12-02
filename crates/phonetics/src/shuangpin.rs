@@ -296,13 +296,16 @@ fn map_finals(scheme: ShuangpinScheme, key: u8) -> &'static [&'static str] {
 }
 
 fn compose_initial_final(initial: &str, fin: &str) -> String {
-    // Handle `j`/`q`/`x`/`y` + `v`/`ve` orthography (`ju`, `jue`, `yu`, `yue`).
+    // Handle `j`/`q`/`x`/`y` + `v`/`ve` orthography (`ju`, `jue`, `yu`, `yue`) and `l`/`n` + `ue`
+    // -> `lve`/`nve` (`略`, `虐`).
     if matches!(initial, "j" | "q" | "x" | "y") {
         match fin {
             "v" => return format!("{initial}u"),
             "ve" => return format!("{initial}ue"),
             _ => {}
         }
+    } else if matches!(initial, "l" | "n") && fin == "ue" {
+        return format!("{initial}ve");
     }
     let mut s = String::with_capacity(initial.len() + fin.len());
     s.push_str(initial);

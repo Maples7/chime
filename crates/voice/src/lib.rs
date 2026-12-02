@@ -20,6 +20,7 @@ mod postprocess;
 mod protocol;
 mod session;
 mod tokenizer;
+mod vad;
 mod worker;
 
 pub use crate::{
@@ -38,5 +39,6 @@ pub use crate::{
     protocol::{HostMsg, VoiceDebugTrace, WorkerMsg},
     session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},
+    vad::{CausalMelVad, VadFrame, VadStreamState, VadTrimStats, discover_vad_model_path},
     worker::{DEFAULT_IDLE_EXIT_SECS, run_stdio_worker},
 };

@@ -532,3 +532,109 @@ fn gate5_edit_tagger_blood_test() {
         failures.join("\n  ")
     );
 }
+
+#[test]
+#[ignore = "requires local voice pack, VAD safetensors, and live debug WAVs"]
+fn gate5_vad_and_lora_live_wav_bench() {
+    use chime_voice::CausalMelVad;
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/tchen".to_string());
+    let pack_dir = std::env::var("CHIME_VOICE_PACK_DIR").unwrap_or_else(|_| {
+        format!("{home}/Library/Application Support/Chime/voice-models/qwen3-asr-0.6b-a4e8d4-g64")
+    });
+    let vad_path = std::env::var("CHIME_VOICE_VAD_MODEL").unwrap_or_else(|_| {
+        "/tmp/chime_vad_v2/voice/vad_causal_mel_83kb_v2/vad_causal_mel_fp16.safetensors".to_string()
+    });
+    let wav_dir = std::env::var("CHIME_VOICE_WAV_DIR")
+        .unwrap_or_else(|_| format!("{home}/Library/Application Support/Chime/voice-debug"));
+
+    let engine = Qwen3AsrEngine::load_from_dir(Path::new(&pack_dir)).expect("load voice pack");
+    let vad = Path::new(&vad_path)
+        .is_file()
+        .then(|| CausalMelVad::load_from_file(Path::new(&vad_path)).expect("load VAD"));
+
+    let mut wavs: Vec<std::path::PathBuf> = std::fs::read_dir(&wav_dir)
+        .expect("read wav dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "wav"))
+        .collect();
+    wavs.sort();
+    let tail_wavs = if wavs.len() > 6 {
+        &wavs[wavs.len() - 6..]
+    } else {
+        &wavs[..]
+    };
+
+    // Warm up MLX Metal shaders once on the first clip.
+    if let Some(first) = tail_wavs.first() {
+        let pcm = read_pcm16_wav(first);
+        let _ = engine.transcribe(&pcm, "", 128);
+    }
+
+    let mut sum_raw_ms = 0.0_f64;
+    let mut sum_vad_ms = 0.0_f64;
+    let mut exact_matches = 0usize;
+    let mut trimmed_count = 0usize;
+
+    println!(
+        "=== Gate-5 Live WAV Bench (model={}) ===",
+        engine.model_version()
+    );
+    for wav in tail_wavs {
+        let name = wav.file_name().and_then(|s| s.to_str()).unwrap_or("wav");
+        let pcm = read_pcm16_wav(wav);
+        let t_raw = Instant::now();
+        let raw_txt = engine.transcribe(&pcm, "", 256).expect("raw transcribe");
+        let raw_ms = t_raw.elapsed().as_secs_f64() * 1000.0;
+        sum_raw_ms += raw_ms;
+
+        if let Some(ref v) = vad {
+            let preserve_leading = pcm.len() >= SAMPLE_RATE * 8;
+            let (trimmed, stats) = v.trim_and_compress_pcm(&pcm, preserve_leading);
+            let t_vad = Instant::now();
+            let vad_txt = engine
+                .transcribe(&trimmed, "", 256)
+                .expect("vad transcribe");
+            let vad_ms = t_vad.elapsed().as_secs_f64() * 1000.0;
+            sum_vad_ms += vad_ms;
+            let same = raw_txt.trim() == vad_txt.trim();
+            if same {
+                exact_matches += 1;
+            }
+            if stats.applied {
+                trimmed_count += 1;
+            }
+            println!(
+                "[LIVE {name}] {}ms->{}ms (lead=-{}ms tail=-{}ms eou={:.2} vad={:.2}ms) | \
+                 raw={:.1}ms vs vad={:.1}ms | exact={} | raw=\"{}\" | vad=\"{}\"",
+                stats.orig_ms,
+                stats.trimmed_ms,
+                stats.saved_leading_ms,
+                stats.saved_trailing_ms,
+                stats.tail_eou_prob,
+                stats.vad_infer_us as f64 / 1000.0,
+                raw_ms,
+                vad_ms,
+                same,
+                raw_txt.trim(),
+                vad_txt.trim(),
+            );
+        } else {
+            println!("[LIVE {name}] raw={raw_ms:.1}ms | \"{}\"", raw_txt.trim());
+        }
+    }
+    if vad.is_some() && !tail_wavs.is_empty() {
+        let n = tail_wavs.len() as f64;
+        println!(
+            "Summary ({} WAVs, trimmed={}): avg_raw={:.1}ms avg_vad={:.1}ms ({:+.1}%) exact={}/{}",
+            tail_wavs.len(),
+            trimmed_count,
+            sum_raw_ms / n,
+            sum_vad_ms / n,
+            100.0 * (sum_vad_ms - sum_raw_ms) / sum_raw_ms.max(1e-6),
+            exact_matches,
+            tail_wavs.len(),
+        );
+    }
+}

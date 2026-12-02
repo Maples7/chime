@@ -1101,6 +1101,7 @@ fn generate_lexicon_homophone_proposals(
         in_ing: true,
         ian_iang: true,
         uan_uang: true,
+        ue_ve: true,
         fuzzy_penalty: 0.35,
     };
     let empty_overrides: HashMap<&str, &str> = HashMap::new();
