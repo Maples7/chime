@@ -1,4 +1,4 @@
-\begin{thebibliography}{29}
+\begin{thebibliography}{30}
 
 \bibitem{andreas2015when}
 Jacob Andreas and Dan Klein.
@@ -89,6 +89,11 @@ Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang.
 Ji~Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, and Song Han.
 \newblock {AWQ}: Activation-aware weight quantization for on-device {LLM} compression and acceleration.
 \newblock In \emph{Proceedings of Machine Learning and Systems (MLSys)}, 2024. arXiv:2306.00978.
+
+\bibitem{malmi2019lasertagger}
+Eric Malmi, Sebastian Krause, Sascha Rothe, Daniil Mirylenka, and Aliaksei Severyn.
+\newblock Encode, tag, realize: High-precision text editing.
+\newblock In \emph{Proceedings of the 2019 Conference on Empirical Methods in Natural Language Processing and the 9th International Joint Conference on Natural Language Processing (EMNLP-IJCNLP)}, pages 5054--5065, 2019. arXiv:1909.01187.
 
 \bibitem{men2024shortgpt}
 Xin Men, Mingyu Xu, Qingyu Zhang, Bingning Wang, Hongyu Lin, Yaojie Lu, Xianpei Han, and Weipeng Chen.
