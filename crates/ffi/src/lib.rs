@@ -685,6 +685,42 @@ pub unsafe extern "C" fn chime_get_status_json(engine: *mut ChimeEngineHandle) -
     }
 }
 
+/// Ingests sanitized, RAM-only live screen/window/clipboard text into the shared cross-modal
+/// entity bus feeding BOTH Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
+///
+/// # Safety
+///
+/// `engine` must be valid; `text` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_ingest_live_context_text(
+    engine: *mut ChimeEngineHandle,
+    text: *const c_char,
+) -> usize {
+    if text.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, 0, |eng| {
+            let s = CStr::from_ptr(text).to_string_lossy();
+            eng.ingest_live_context_text(&s)
+        })
+    }
+}
+
+/// Clears all RAM-only live screen/window/clipboard entities immediately.
+///
+/// # Safety
+///
+/// `engine` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_clear_live_context(engine: *mut ChimeEngineHandle) {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), ChimeEngine::clear_live_context);
+    }
+}
+
 /// Builds a read-only context & personal-entity biasing prompt for offline `Qwen3-ASR-0.6B`,
 /// incorporating high-surprisal entities from both `user_store` and optional `surrounding_text`.
 ///

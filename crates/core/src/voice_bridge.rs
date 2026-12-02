@@ -39,14 +39,23 @@ impl ChimeEngine {
             return String::new();
         }
         // 1. Pre-speech Pass 1 context (Line 1): ONLY high-information entities currently visible
-        //    in the focused document (`surrounding_text`). Never dump stale historical habits into
-        //    Pass 1's unconditional pre-speech prompt — unrelated past terms hijack acoustics
-        //    before any draft exists (#131/#132). All lifetime personal terms (CJK +
-        //    ASCII/alphanumeric) flow through ONE unified bilingual `PhoneticMemoryIndex`
-        //    (`memory:` line) for Pass 2.
-        let terms = extract_surrounding_entities(&self.lexicon, surrounding_text, 8);
+        //    in the focused document (`surrounding_text`) plus the newest RAM-only live screen /
+        //    window / clipboard entities (`live_context_entities`, 10-min TTL). Never dump stale
+        //    historical habits into Pass 1's unconditional pre-speech prompt — unrelated past terms
+        //    hijack acoustics before any draft exists (#131/#132).
+        let mut terms = extract_surrounding_entities(&self.lexicon, surrounding_text, 8);
+        let live_entities = self.active_live_entities();
+        for ent in &live_entities {
+            if terms.len() >= 10 {
+                break;
+            }
+            if !terms.iter().any(|t| t.eq_ignore_ascii_case(ent)) {
+                terms.push(ent.clone());
+            }
+        }
 
-        // 2. Unified Lifetime Bilingual Personal Memory (`memory:` line): up to 450
+        // 2. Unified Lifetime Bilingual Personal Memory (`memory:` line): prioritize RAM-only live
+        //    screen/clipboard & 1-correction entities at the very front, followed by up to 450
         //    high-information personal entities across BOTH CJK (2..=6 chars) AND
         //    ASCII/alphanumeric/mixed terms (`Fn`, `4-bit`, `Qwen3`, `worktree`, `Hydrogen`,
         //    `瘦金体`, `基座`). `--voice-worker` keeps this line completely out of Pass 1 (zero
@@ -76,6 +85,14 @@ impl ChimeEngine {
         }
         memory_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut memory_terms: Vec<String> = Vec::with_capacity(450);
+        for ent in live_entities {
+            if !memory_terms.iter().any(|t| t.eq_ignore_ascii_case(&ent)) {
+                memory_terms.push(ent);
+                if memory_terms.len() >= 450 {
+                    break;
+                }
+            }
+        }
         for (_, surface) in memory_scored {
             if !memory_terms.contains(&surface) {
                 memory_terms.push(surface);
@@ -224,6 +241,7 @@ impl ChimeEngine {
                 self.user_store
                     .record_commit(&reading, &repaired_new, &app_id, now_secs);
             }
+            let _ = self.promote_live_entity(&repaired_new);
             self.user_store.record_timeline_event(
                 now_ms,
                 "voice_repair",
@@ -294,6 +312,7 @@ impl ChimeEngine {
         self.user_store
             .record_commit(&reading, &new_span, &app_id, now_epoch_secs);
         self.record_session_entity(&new_span);
+        let _ = self.promote_live_entity(&new_span);
         Some(new_span)
     }
 
@@ -553,6 +572,7 @@ pub(crate) fn is_high_information_entity(lexicon: &Lexicon, surface: &str) -> bo
 
 /// Extracts high-information ASCII/technical and rare 2..=4 char CJK domain entities from focused
 /// document `surrounding_text` (read once at `Fn`-down for pre-speech context immunity).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn extract_surrounding_entities(
     lexicon: &Lexicon,
     surrounding: &str,
@@ -563,22 +583,36 @@ pub(crate) fn extract_surrounding_entities(
     }
     let mut scores: HashMap<String, f32> = HashMap::new();
 
-    // 1. ASCII / mixed technical identifiers (e.g. `Fn`, `Chime`, `Qwen3-ASR`, `MLX`, `A100`).
+    // 1. ASCII / mixed technical identifiers (e.g. `Fn`, `Chime`, `Qwen3-ASR`, `MLX`, `A100`,
+    //    `BidirEditTagger`, `beam_decoder.rs -> beam_decoder`).
     let mut cur = String::new();
     for ch in surrounding.chars().chain(std::iter::once(' ')) {
         if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
             cur.push(ch);
         } else if !cur.is_empty() {
-            let tok = cur.trim_matches(|c| matches!(c, '-' | '_' | '.'));
+            let mut tok = cur.trim_matches(|c| matches!(c, '-' | '_' | '.'));
+            for ext in [
+                ".rs", ".swift", ".py", ".ts", ".tsx", ".js", ".jsx", ".md", ".json", ".toml",
+                ".yaml", ".yml", ".h", ".c", ".cpp", ".txt", ".log",
+            ] {
+                if let Some(stem) = tok.strip_suffix(ext)
+                    && stem.len() >= 2
+                {
+                    tok = stem;
+                    break;
+                }
+            }
             let len = tok.chars().count();
             let has_alpha = tok.chars().any(|c| c.is_ascii_alphabetic());
             let has_upper_or_digit = tok
                 .chars()
                 .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-            if (2..=24).contains(&len)
+            if (2..=28).contains(&len)
                 && has_alpha
                 && (has_upper_or_digit || len >= 5)
                 && !is_common_ascii_two_letter_stopword(tok)
+                && !is_ui_chrome_stopword(tok)
+                && !crate::sanitize::is_sensitive_or_secret_text(tok)
             {
                 *scores.entry(tok.to_string()).or_insert(0.0) += 6.0;
             }
@@ -644,11 +678,52 @@ pub(crate) fn extract_surrounding_entities(
             }
             cur = start;
         }
+        // Short standalone OOV CJK proper noun run (e.g. a person's name `"陈晓岚"` where `陈晓`
+        // exists in `core.imedict` leaving a trailing single char `岚`, or a coined term `"瘦金体"`
+        // in a window title / chat header): whenever the lexicon cannot cover the intact 2..=4 char
+        // delimited run as one whole word (`prev_idx[m] != 0`), preserve the whole run!
+        if prev_idx[m] != 0 && (2..=4).contains(&m) {
+            let whole: String = run.iter().collect();
+            if is_high_information_entity(lexicon, &whole)
+                && lexicon_cjk_unigram_log_prob(lexicon, &whole).is_none()
+            {
+                *scores.entry(whole).or_insert(0.0) += 7.5;
+            }
+        }
     }
 
     let mut ranked: Vec<(String, f32)> = scores.into_iter().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.into_iter().take(max_terms).map(|(t, _)| t).collect()
+}
+
+fn is_ui_chrome_stopword(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "untitled"
+            | "window"
+            | "finder"
+            | "document"
+            | "settings"
+            | "preferences"
+            | "downloads"
+            | "desktop"
+            | "applications"
+            | "messages"
+            | "notifications"
+            | "search"
+            | "google"
+            | "chrome"
+            | "safari"
+            | "firefox"
+            | "preview"
+            | "notes"
+            | "https"
+            | "http"
+            | "localhost"
+            | "index"
+            | "readme"
+    )
 }
 
 /// Computes the minimal changed `(old_span, new_span)` between a prior utterance and its in-place

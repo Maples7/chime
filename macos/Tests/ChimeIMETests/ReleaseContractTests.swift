@@ -89,6 +89,22 @@ final class ReleaseContractTests: XCTestCase {
             from: try XCTUnwrap(String(cString: importPtr).data(using: .utf8))
         )
         XCTAssertEqual(report.habits_merged, 0)
+
+        // 6. Cross-modal live context entity bus C-ABI round-trip + secret rejection
+        let secretCount = "export API_KEY=sk-proj-secret123456".withCString {
+            chime_ingest_live_context_text(engine, $0)
+        }
+        XCTAssertEqual(secretCount, 0)
+        let ingestedCount = "BidirEditTagger.rs — Clade 陈晓岚".withCString {
+            chime_ingest_live_context_text(engine, $0)
+        }
+        XCTAssertGreaterThanOrEqual(ingestedCount, 3)
+        let biasPtr = try XCTUnwrap("".withCString { chime_voice_bias_prompt(engine, sid, $0) })
+        defer { chime_string_free(biasPtr) }
+        let biasPrompt = String(cString: biasPtr)
+        XCTAssertTrue(biasPrompt.contains("BidirEditTagger"), "biasPrompt=\(biasPrompt)")
+        XCTAssertTrue(biasPrompt.contains("陈晓岚"), "biasPrompt=\(biasPrompt)")
+        chime_clear_live_context(engine)
     }
 
     func testAllSixCandidateThemesResolveDistinctlyAndFallbackSafely() {

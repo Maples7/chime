@@ -13,6 +13,30 @@ pub struct SanitizeReport {
     pub redacted_items: usize,
 }
 
+/// Returns `true` when `text` contains credential markers, PII, or high-entropy secrets and must
+/// never enter RAM-only live context entity caches or personal training corpora.
+#[must_use]
+pub(crate) fn is_sensitive_or_secret_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if contains_secret_marker(trimmed) {
+        return true;
+    }
+    trimmed
+        .split_whitespace()
+        .any(|tok| looks_like_pii_or_high_entropy_secret(tok) || looks_like_long_hex_hash(tok))
+}
+
+fn looks_like_long_hex_hash(token: &str) -> bool {
+    let clean = token.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '`'));
+    clean.len() >= 16
+        && clean.bytes().all(|b| b.is_ascii_hexdigit())
+        && clean.bytes().any(|b| b.is_ascii_digit())
+        && clean.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
 /// Scrubs API keys, tokens, emails, phone numbers, and high-entropy secrets from `raw_text`.
 #[must_use]
 pub fn sanitize_corpus_text(raw_text: &str) -> (Vec<String>, SanitizeReport) {

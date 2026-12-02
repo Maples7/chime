@@ -677,6 +677,7 @@ public final class VoiceModelManager: ObservableObject {
     @Published public private(set) var personalAdapterEnabled: Bool
     @Published public private(set) var personalAdapterBytes: UInt64
     @Published public private(set) var activeExternalAdapterCount: Int
+    @Published public private(set) var localVoiceSampleCount: Int
     @Published public private(set) var diskUsageBytes: UInt64
     @Published public private(set) var progressMessage: String?
     @Published public private(set) var downloadFraction: Double?
@@ -703,6 +704,7 @@ public final class VoiceModelManager: ObservableObject {
         self.personalAdapterEnabled = pa.enabled
         self.personalAdapterBytes = pa.bytes
         self.activeExternalAdapterCount = pack.activeExternalAdapterCount
+        self.localVoiceSampleCount = Self.countLocalVoiceDebugSamples()
         self.diskUsageBytes = pack.totalDiskUsageBytes
     }
 
@@ -745,7 +747,48 @@ public final class VoiceModelManager: ObservableObject {
         personalAdapterEnabled = pa.enabled
         personalAdapterBytes = pa.bytes
         activeExternalAdapterCount = pack.activeExternalAdapterCount
+        localVoiceSampleCount = Self.countLocalVoiceDebugSamples()
         diskUsageBytes = pack.totalDiskUsageBytes
+    }
+
+    private static func countLocalVoiceDebugSamples() -> Int {
+        let dir = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("Chime/voice-debug", isDirectory: true)
+        guard let dir,
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
+        else {
+            return 0
+        }
+        return entries.filter { $0.hasSuffix(".wav") }.count
+    }
+
+    public func importExternalAdapter() {
+        errorMessage = nil
+        let panel = NSOpenPanel()
+        panel.title = "导入个人 / 方言声学 LoRA 适配卡 (.safetensors)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let srcURL = panel.url {
+            guard srcURL.pathExtension.lowercased() == "safetensors" else {
+                errorMessage = "请选择 .safetensors 格式的语音 LoRA 适配卡文件"
+                return
+            }
+            let dir = pack.adaptersDirectory
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dst = dir.appendingPathComponent(srcURL.lastPathComponent)
+                if FileManager.default.fileExists(atPath: dst.path) {
+                    try FileManager.default.removeItem(at: dst)
+                }
+                try FileManager.default.copyItem(at: srcURL, to: dst)
+                refresh()
+            } catch {
+                errorMessage = "导入语音 LoRA 失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     public func togglePersonalAdapter() {

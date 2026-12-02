@@ -543,6 +543,7 @@ impl SafetensorsReranker {
                     surface: surf.clone(),
                     token_ids: ids,
                     bonus: scaled_bonus,
+                    is_ascii: surf.is_ascii(),
                 })
             })
             .collect()

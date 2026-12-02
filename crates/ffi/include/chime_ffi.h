@@ -67,6 +67,8 @@ bool chime_reload_user_habits(ChimeEngineHandle *engine);
 char *chime_get_config_json(ChimeEngineHandle *engine);
 bool chime_set_config_json(ChimeEngineHandle *engine, const char *config_json);
 char *chime_get_status_json(ChimeEngineHandle *engine);
+size_t chime_ingest_live_context_text(ChimeEngineHandle *engine, const char *text);
+void chime_clear_live_context(ChimeEngineHandle *engine);
 char *chime_voice_bias_prompt(
     ChimeEngineHandle *engine,
     uint64_t session_id,

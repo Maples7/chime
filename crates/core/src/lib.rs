@@ -342,6 +342,10 @@ pub struct ChimeEngine {
     /// RAM-only cross-window entity hot-memory `(entity, last_committed_at)` (max 64 entries,
     /// 30-min TTL, zero disk persistence).
     recent_entities: VecDeque<(String, Instant)>,
+    /// RAM-only live screen/window/clipboard context entities `(surface, compact_key, is_ascii,
+    /// last_seen)` shared across Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
+    /// Strictly 10-min TTL, max 64 entries, sanitized against secrets/PII, zero disk writes.
+    live_context_entities: VecDeque<(String, String, bool, Instant)>,
     /// RAM-only per-app cross-sentence rolling committed context `(app_bundle_id -> (tail_text,
     /// last_commit_at))` (3-min TTL) used as fallback whenever macOS AX returns empty
     /// `left_context` (common in terminals, Electron apps, and web inputs).
@@ -374,6 +378,7 @@ impl ChimeEngine {
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
             recent_entities: VecDeque::with_capacity(64),
+            live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
         }
     }
@@ -414,6 +419,7 @@ impl ChimeEngine {
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
             recent_entities: VecDeque::with_capacity(64),
+            live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
         };
         engine.reload_assets();
@@ -656,6 +662,8 @@ impl ChimeEngine {
         }
         self.recent_entities.clear();
         self.recent_entities.shrink_to_fit();
+        self.live_context_entities.clear();
+        self.live_context_entities.shrink_to_fit();
         self.app_rolling_context.clear();
         self.app_rolling_context.shrink_to_fit();
         self.user_store.trim_memory();
@@ -869,6 +877,94 @@ impl ChimeEngine {
             sess.left_context = chars[start..].iter().collect();
             sess.last_committed_char = sess.left_context.chars().last();
         }
+        let _ = self.ingest_live_context_text(surrounding_left);
+    }
+
+    /// Ingests sanitized, RAM-only entities from live macOS screen context (active window title,
+    /// focused document text, or newly updated non-secret clipboard snippet) into the shared
+    /// cross-modal entity bus feeding BOTH Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG`).
+    /// Returns the number of entities ingested.
+    pub fn ingest_live_context_text(&mut self, raw_text: &str) -> usize {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
+            return 0;
+        }
+        let extracted = voice_bridge::extract_surrounding_entities(&self.lexicon, trimmed, 20);
+        let mut count = 0usize;
+        for surface in extracted {
+            if self.promote_live_entity(&surface) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Clears all RAM-only live screen/clipboard entities immediately.
+    pub fn clear_live_context(&mut self) {
+        self.live_context_entities.clear();
+    }
+
+    /// Returns currently active (within 10-min TTL) live screen/clipboard & 1-correction entities,
+    /// newest first.
+    #[must_use]
+    pub fn active_live_entities(&self) -> Vec<String> {
+        let now = Instant::now();
+        self.live_context_entities
+            .iter()
+            .rev()
+            .filter(|(_, _, _, ts)| now.saturating_duration_since(*ts) < Duration::from_mins(10))
+            .map(|(surf, _, _, _)| surf.clone())
+            .collect()
+    }
+
+    pub(crate) fn promote_live_entity(&mut self, surface: &str) -> bool {
+        let trimmed = surface.trim();
+        if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
+            return false;
+        }
+        let is_ascii = trimmed.is_ascii();
+        let compact_key = if is_ascii {
+            let key: String = trimmed
+                .bytes()
+                .filter(u8::is_ascii_alphabetic)
+                .map(|b| char::from(b.to_ascii_lowercase()))
+                .collect();
+            if key.len() < 2 || key.len() > 28 {
+                return false;
+            }
+            key
+        } else {
+            let char_cnt = trimmed.chars().count();
+            if !(2..=6).contains(&char_cnt) {
+                return false;
+            }
+            let overrides: HashMap<&str, &str> = HashMap::new();
+            let Some(py_spaced) = chime_lexicon::annotate_chinese_word(trimmed, &overrides) else {
+                return false;
+            };
+            let key: String = py_spaced.chars().filter(|c| !c.is_whitespace()).collect();
+            if key.len() < 4 {
+                return false;
+            }
+            key
+        };
+
+        let now = Instant::now();
+        self.live_context_entities.retain(|(s, k, ascii, ts)| {
+            let fresh = now.saturating_duration_since(*ts) < Duration::from_mins(10);
+            let same = if *ascii && is_ascii {
+                k == &compact_key
+            } else {
+                s == trimmed
+            };
+            fresh && !same
+        });
+        if self.live_context_entities.len() >= 64 {
+            self.live_context_entities.pop_front();
+        }
+        self.live_context_entities
+            .push_back((trimmed.to_string(), compact_key, is_ascii, now));
+        true
     }
 
     /// Toggles Chinese full-width (`。，`) vs ASCII (`.,`) punctuation, persisting to
@@ -1099,7 +1195,7 @@ impl ChimeEngine {
                 &displayed,
                 merged,
                 ra.elapsed_ms,
-                freeze_ms.max(320),
+                freeze_ms.max(480),
             );
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
@@ -1658,9 +1754,11 @@ impl ChimeEngine {
         if raw_len < self.sessions[idx].last_route_a_checkpoint_len {
             self.sessions[idx].last_route_a_checkpoint_len = 0;
         }
+        let lower_raw = raw_clone.to_ascii_lowercase();
         let need_cp = burst_coalesce_ms > 0
             && raw_len.saturating_sub(self.sessions[idx].last_route_a_checkpoint_len) >= 22
-            && chime_phonetics::can_segment_exact(&raw_clone.to_ascii_lowercase());
+            && (chime_phonetics::can_segment_exact(&lower_raw)
+                || !has_incomplete_syllable_tail(&lower_raw));
         if need_cp {
             self.sessions[idx].last_route_a_checkpoint_len = raw_len;
         }
@@ -1795,9 +1893,89 @@ impl ChimeEngine {
             }
         }
         self.sessions[idx].all_candidates = cands;
+        self.inject_live_entity_stage1_matches(idx, &raw_clone);
         self.apply_emoji_suggestions(idx);
 
         self.build_snapshot(idx, true, String::new())
+    }
+
+    /// Surfaces exact or prefix-matched RAM-only live screen/clipboard entities (`BidirEditTagger`,
+    /// `Clade`, `陈晓岚`) directly into Frame-0 Stage-1 candidates so they appear with zero latency
+    /// even when absent from the static lexicon.
+    fn inject_live_entity_stage1_matches(&mut self, idx: usize, raw_clone: &str) {
+        if self.live_context_entities.is_empty() || raw_clone.len() < 2 {
+            return;
+        }
+        let raw_clean: String = raw_clone
+            .bytes()
+            .filter(|b| *b != b'\'')
+            .map(|b| char::from(b.to_ascii_lowercase()))
+            .collect();
+        if raw_clean.len() < 2 {
+            return;
+        }
+        let now = Instant::now();
+        let top_score = self.sessions[idx]
+            .all_candidates
+            .first()
+            .map_or(0.0, |c| c.score);
+        let mut exact_hits: Vec<String> = Vec::new();
+        let mut prefix_hits: Vec<String> = Vec::new();
+        for (surf, key, is_ascii, ts) in self.live_context_entities.iter().rev() {
+            if now.saturating_duration_since(*ts) >= Duration::from_mins(10) {
+                continue;
+            }
+            if key == &raw_clean {
+                if !exact_hits.contains(surf) {
+                    exact_hits.push(surf.clone());
+                }
+            } else if *is_ascii
+                && raw_clean.len() >= 4
+                && key.len() > raw_clean.len()
+                && key.starts_with(&raw_clean)
+                && !chime_phonetics::can_segment_exact(&raw_clean)
+                && !prefix_hits.contains(surf)
+                && prefix_hits.len() < 2
+            {
+                prefix_hits.push(surf.clone());
+            }
+        }
+        let cands = &mut self.sessions[idx].all_candidates;
+        for surf in exact_hits.into_iter().rev() {
+            if let Some(pos) = cands
+                .iter()
+                .position(|c| c.text == surf && c.consumed_bytes == raw_clone.len())
+            {
+                let mut item = cands.remove(pos);
+                item.score = top_score + 0.50;
+                item.kind = MatchKind::Exact;
+                cands.insert(0, item);
+            } else {
+                cands.insert(
+                    0,
+                    Candidate {
+                        text: surf,
+                        score: top_score + 0.50,
+                        kind: MatchKind::Exact,
+                        consumed_bytes: raw_clone.len(),
+                    },
+                );
+            }
+        }
+        for surf in prefix_hits {
+            if !cands.iter().any(|c| c.text == surf) {
+                let insert_at = cands.len().min(1);
+                cands.insert(
+                    insert_at,
+                    Candidate {
+                        text: surf,
+                        score: top_score - 0.15,
+                        kind: MatchKind::Completion,
+                        consumed_bytes: raw_clone.len(),
+                    },
+                );
+            }
+        }
     }
 
     fn apply_emoji_suggestions(&mut self, idx: usize) {
@@ -1969,17 +2147,18 @@ impl ChimeEngine {
             } else {
                 ScoringMode::ClosedSentence
             },
-            beam_width: if worker.is_pinyin_conditioned()
-                || worker.config().num_hidden_layers >= 20
-                || raw_clone.len() > 28
-            {
+            beam_width: if worker.config().num_hidden_layers >= 20 || raw_clone.len() > 32 {
                 4
             } else {
                 6
             },
             extra_stage1_candidates,
             session_entities: self.active_session_entities(),
-            dynamic_entities: self.active_dynamic_entities(&lower_raw, now_epoch_secs),
+            dynamic_entities: self.active_dynamic_entities(
+                &lower_raw,
+                app_bundle_id,
+                now_epoch_secs,
+            ),
         };
         let Some(ncands) = worker.decode_route_a_timed_or_async_with_coalesce(
             session_id,
@@ -2464,12 +2643,21 @@ impl ChimeEngine {
                 &top_rejected.text,
                 &chosen.text,
             );
+            // 1-correction instant cross-modal promotion: when the user explicitly selects a
+            // non-#1 high-information entity on keyboard, immediately promote it to the shared
+            // live entity bus so BOTH Keyboard and Voice recall it on the very next turn (`0 ms`).
+            if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
+                let _ = self.promote_live_entity(&final_text);
+            }
         } else if let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
             && *prev_reading == full_keys
             && *prev_word != final_text
         {
             self.user_store
                 .record_negative_feedback(&full_keys, prev_word, &final_text);
+            if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
+                let _ = self.promote_live_entity(&final_text);
+            }
         }
 
         let learn_key = if full_keys.is_empty() {
@@ -2490,8 +2678,13 @@ impl ChimeEngine {
             && now_epoch_secs.saturating_sub(voice_ts) <= 60
             && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, &final_text)
         {
+            // 1-correction instant cross-modal promotion: boost SQLite weight 3x AND push into
+            // the shared live entity bus so the next voice utterance recalls the exact fix at 0 ms!
             self.user_store
                 .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+            self.user_store
+                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+            let _ = self.promote_live_entity(&final_text);
             self.user_store.record_timeline_event(
                 now_ms,
                 "keyboard_repair",
@@ -2673,24 +2866,77 @@ impl ChimeEngine {
     fn active_dynamic_entities(
         &self,
         lower_raw: &str,
+        app_bundle_id: &str,
         now_epoch_secs: u64,
     ) -> Vec<(String, String, f32)> {
         let raw_clean: String = lower_raw.chars().filter(|&c| c != '\'').collect();
-        if raw_clean.len() < 4 {
+        if raw_clean.len() < 2 {
             return Vec::new();
         }
-        let mut out = self
-            .user_store
-            .matching_personal_entities(&raw_clean, now_epoch_secs, 48);
+        let mut out: Vec<(String, String, f32)> = Vec::new();
+        let now = Instant::now();
+        // 1. Live screen/window/clipboard & 1-correction entities (highest priority, both ASCII &
+        //    CJK, 10-min TTL, RAM-only).
+        for (surf, key, is_ascii, ts) in self.live_context_entities.iter().rev() {
+            if now.saturating_duration_since(*ts) >= Duration::from_mins(10) {
+                continue;
+            }
+            let min_len = if *is_ascii { 2 } else { 4 };
+            if key.len() >= min_len
+                && raw_clean.contains(key.as_str())
+                && !out.iter().any(|(_, s, _)| s == surf)
+            {
+                out.push((key.clone(), surf.clone(), 3.00));
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        // 2. Persistent SQLite personal entities (`user_store`).
+        if raw_clean.len() >= 4 {
+            for item in self
+                .user_store
+                .matching_personal_entities(&raw_clean, now_epoch_secs, 32)
+            {
+                if !out.iter().any(|(_, s, _)| s == &item.1) {
+                    out.push(item);
+                }
+            }
+        }
+        // 3. Recent cross-window committed entities (30-min TTL).
         let overrides: HashMap<&str, &str> = HashMap::new();
         for ent in self.active_session_entities() {
             if out.iter().any(|(_, s, _)| s == &ent) {
                 continue;
             }
-            if let Some(py_spaced) = chime_lexicon::annotate_chinese_word(&ent, &overrides) {
+            if ent.is_ascii() {
+                let compact: String = ent
+                    .bytes()
+                    .filter(u8::is_ascii_alphabetic)
+                    .map(|b| char::from(b.to_ascii_lowercase()))
+                    .collect();
+                if compact.len() >= 3 && raw_clean.contains(&compact) {
+                    out.push((compact, ent, 2.60));
+                }
+            } else if raw_clean.len() >= 4
+                && let Some(py_spaced) = chime_lexicon::annotate_chinese_word(&ent, &overrides)
+            {
                 let compact: String = py_spaced.chars().filter(|c| !c.is_whitespace()).collect();
                 if compact.len() >= 4 && raw_clean.contains(&compact) {
                     out.push((compact, ent, 2.80));
+                }
+            }
+        }
+        // 4. Curated Lexicon tech English & modern domain terminology bridge (calibrated mild
+        //    priors so rare technical compounds & non-frozen tech English survive beam pruning).
+        if raw_clean.len() >= 4 {
+            let is_dev_app = UserStore::is_developer_app(app_bundle_id);
+            for item in self
+                .lexicon
+                .matching_route_a_domain_hints(&raw_clean, is_dev_app, 10)
+            {
+                if !out.iter().any(|(_, s, _)| s == &item.1) {
+                    out.push(item);
                 }
             }
         }
@@ -3834,5 +4080,61 @@ mod tests {
         assert!(!has_incomplete_syllable_tail("zhog"));
         assert!(!has_incomplete_syllable_tail("hucihou"));
         assert!(!has_incomplete_syllable_tail("xyz"));
+    }
+
+    #[test]
+    fn test_live_context_entity_bus_privacy_stage1_and_voice_recall() {
+        let mut engine = ChimeEngine::default();
+        let sid = engine.create_session("com.mitchellh.ghostty");
+
+        // 1. Credentials / secrets must be rejected strictly before entering RAM entity bus.
+        assert_eq!(
+            engine.ingest_live_context_text("export OPENAI_API_KEY=sk-proj-1234567890abcdef"),
+            0
+        );
+        assert_eq!(
+            engine.ingest_live_context_text("contact user@example.com phone 13800138000"),
+            0
+        );
+        assert_eq!(engine.active_live_entities(), Vec::<String>::new());
+
+        // 2. Window title + clipboard technical/CJK entities enter the shared cross-modal bus.
+        let n = engine.ingest_live_context_text("BidirEditTagger.rs — Clade 架构评审 陈晓岚");
+        assert!(n >= 3, "expected >=3 live entities, got {n}");
+        let live = engine.active_live_entities();
+        assert!(live.iter().any(|e| e == "BidirEditTagger"), "live={live:?}");
+        assert!(live.iter().any(|e| e == "Clade"), "live={live:?}");
+        assert!(live.iter().any(|e| e == "陈晓岚"), "live={live:?}");
+
+        // 3. Frame-0 Stage-1 immediately surfaces exact and prefix-completed live entities.
+        let mut last = EngineResponse::default();
+        for ch in b"bidiredit" {
+            last = engine.process_key(sid, key(*ch, 0), 1_700_000_000);
+        }
+        assert!(
+            last.candidates.iter().any(|c| c.text == "BidirEditTagger"),
+            "expected BidirEditTagger prefix completion on Stage-1, got {:?}",
+            last.candidates
+        );
+        engine.reset_session(sid);
+        for ch in b"chenxiaolan" {
+            last = engine.process_key(sid, key(*ch, 0), 1_700_000_000);
+        }
+        assert_eq!(
+            last.candidates.first().map(|c| c.text.as_str()),
+            Some("陈晓岚"),
+            "expected 陈晓岚 at #1 on Stage-1 from live screen context"
+        );
+
+        // 4. Voice bias prompt automatically receives the same live entities in Line 1 & memory:.
+        let prompt = engine.voice_bias_prompt(sid, 1_700_000_005);
+        assert!(prompt.contains("BidirEditTagger"), "prompt={prompt}");
+        assert!(prompt.contains("Clade"), "prompt={prompt}");
+        assert!(prompt.contains("陈晓岚"), "prompt={prompt}");
+        assert!(prompt.contains("memory:"), "prompt={prompt}");
+
+        // 5. Clear live context wipes RAM bus cleanly.
+        engine.clear_live_context();
+        assert_eq!(engine.active_live_entities(), Vec::<String>::new());
     }
 }

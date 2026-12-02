@@ -637,6 +637,101 @@ impl Lexicon {
         })
     }
 
+    /// Extracts matching Route-A domain span hints `(compact_key, surface, boost)` from:
+    /// 1. Curated English tech terms (`english_casing.yaml` + mounted `.imepack` English entries),
+    ///    so tech words outside the frozen `token_pinyin.json` (e.g. `Copilot`, `Cursor`, `Pulumi`)
+    ///    still receive native multi-token Route-A beam spans; and
+    /// 2. Built-in modern engineering terminology (`domain_tech.yaml`) with calibrated mild priors
+    ///    so rare technical compounds (`锁粒度`, `余弦退火`, `束搜索`, `伪共享`, `幂等性`) stay
+    ///    alive inside Route-A beam search without overpowering neural context!
+    #[must_use]
+    pub fn matching_route_a_domain_hints(
+        &self,
+        lower_raw: &str,
+        is_dev_app: bool,
+        max_hits: usize,
+    ) -> Vec<(String, String, f32)> {
+        if max_hits == 0 || lower_raw.len() < 4 {
+            return Vec::new();
+        }
+        let raw_clean: String = lower_raw
+            .bytes()
+            .filter(|&b| b != b'\'')
+            .map(|b| char::from(b.to_ascii_lowercase()))
+            .collect();
+        let n = raw_clean.len();
+        if n < 4 {
+            return Vec::new();
+        }
+
+        let mut out: Vec<(String, String, f32)> = Vec::new();
+
+        // 1. Fast `< 5 µs` scan over curated tech English terms (`self.english_casing`, ~180
+        //    in-memory entries — ZERO `core.imedict` mmap binary searches on the UI thread!). Sort
+        //    matches longest-first so compound names (`SwiftUI`) take precedence over shorter
+        //    prefixes (`Swift`).
+        let mut en_matches: Vec<(&str, &str, f32)> = Vec::new();
+        for (lower_key, entry) in &self.english_casing {
+            if !entry.is_tech_term || lower_key.len() < 4 || lower_key.len() > n {
+                continue;
+            }
+            if !raw_clean.contains(lower_key.as_str()) {
+                continue;
+            }
+            let is_canonical_py = chime_phonetics::can_segment_exact(lower_key);
+            if !is_canonical_py || is_dev_app || lower_key.len() >= 6 {
+                let boost = if is_canonical_py { 1.45 } else { 1.85 };
+                en_matches.push((lower_key.as_str(), entry.surface.as_str(), boost));
+            }
+        }
+        en_matches.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+        for (lower_key, surface, boost) in en_matches {
+            if out
+                .iter()
+                .any(|(prev_k, prev_s, _)| prev_s == surface || prev_k.contains(lower_key))
+            {
+                continue;
+            }
+            out.push((lower_key.to_string(), surface.to_string(), boost));
+            if out.len() >= max_hits {
+                return out;
+            }
+        }
+
+        // 2. Rare BPE-fragmented engineering compounds (`beam_hint == true` in `domain_tech.yaml`),
+        //    capped cleanly so everyday non-tech writing pays ZERO latency overhead while technical
+        //    compounds (`锁粒度`, `伪共享`, `余弦退火`, `束搜索`, `背压`, `级联`, `快照隔离`)
+        //    survive early-syllable beam pruning!
+        let cjk_boost = if is_dev_app { 1.35 } else { 0.55 };
+        for &(surface, _, compact_py, beam_hint) in generated::DOMAIN_TECH_WORDS {
+            if !beam_hint {
+                continue;
+            }
+            let char_cnt = surface.chars().count();
+            if char_cnt <= 2 && !is_dev_app {
+                continue;
+            }
+            let matched_key = if raw_clean.contains(compact_py) {
+                Some(compact_py.to_string())
+            } else if compact_py.contains("ve") {
+                let ue_alt = compact_py.replace("ve", "ue");
+                raw_clean.contains(&ue_alt).then_some(ue_alt)
+            } else {
+                None
+            };
+            if let Some(key) = matched_key
+                && !out.iter().any(|(_, s, _)| s == surface)
+            {
+                out.push((key, surface.to_string(), cjk_boost));
+                if out.len() >= max_hits {
+                    break;
+                }
+            }
+        }
+
+        out
+    }
+
     /// Recovers high-confidence 1-edit English spelling corrections (`teh` -> `the`, `reivew` ->
     /// `review`, `definately` -> `definitely`, `kubernets` -> `Kubernetes`, `tommorow` ->
     /// `tomorrow`) over zero-copy `mmap` and overlay lexicons using a stack-only probe buffer.
@@ -857,7 +952,11 @@ impl Lexicon {
     /// Returns the strongest contextual bigram transition bonus across overlay and `mmap` layers.
     #[must_use]
     pub fn bigram_bonus(&self, prev: &str, next: &str) -> f32 {
+        if prev.is_empty() || next.is_empty() {
+            return 0.0;
+        }
         if !self.bigram_boosts.is_empty()
+            && (prev.is_ascii() || next.is_ascii())
             && let Some(&b) = self.bigram_boosts.get(&(prev, next) as &dyn PairKeyRef)
         {
             return b;
@@ -874,6 +973,9 @@ impl Lexicon {
     /// Returns the strongest contextual trigram transition bonus across overlay and `mmap` layers.
     #[must_use]
     pub fn trigram_bonus(&self, prev2: &str, prev1: &str, next: &str) -> f32 {
+        if prev2.is_empty() || prev1.is_empty() || next.is_empty() {
+            return 0.0;
+        }
         if !self.trigram_boosts.is_empty()
             && let Some(&b) = self
                 .trigram_boosts

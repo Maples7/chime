@@ -52,14 +52,18 @@ impl<'a> BeamCancelToken<'a> {
 /// Route A neural beam search so it cannot be pruned by early-syllable beam width.
 #[derive(Debug, Clone)]
 pub struct DynamicEntity {
-    /// Compact lowercase Pinyin reading without spaces (e.g. `"chenxiaolan"`, `"qiaopang"`).
+    /// Compact lowercase Pinyin reading or ASCII key without spaces (e.g. `"chenxiaolan"`,
+    /// `"bidiredittagger"`, `"pr"`).
     pub pinyin: String,
-    /// Target surface text (e.g. `"陈晓岚"`, `"乔胖"`).
+    /// Target surface text with preserved casing (e.g. `"陈晓岚"`, `"BidirEditTagger"`, `"PR"`).
     pub surface: String,
     /// Pre-tokenized 36K student vocabulary IDs used to advance the Transformer KV-Cache.
     pub token_ids: Vec<u32>,
-    /// Log-probability prior boost applied to the span edge (`+1.8..+4.2 nats`).
+    /// Log-probability prior boost applied to the span edge (`+1.0..+9.5 nats`).
     pub bonus: f32,
+    /// True when `surface` is ASCII / Latin / alphanumeric (applies Pangu spacing & preserves
+    /// exact casing without CJK fallback overrides).
+    pub is_ascii: bool,
 }
 
 /// Decoded candidate returned by Route A neural beam search.
@@ -292,6 +296,27 @@ fn logaddexp(a: f32, b: f32) -> f32 {
     }
     let m = a.max(b);
     m + ((a - m).exp() + (b - m).exp()).ln()
+}
+
+/// Appends a dynamic entity's verbatim surface (preserving CamelCase / acronyms like
+/// `BidirEditTagger`, `Clade`, `PR`) with clean Pangu spacing at CJK/ASCII and ASCII/ASCII edges.
+fn append_dynamic_entity_surface(prefix: &str, surface: &str, pangu_spacing: bool) -> String {
+    if prefix.is_empty() {
+        return surface.to_string();
+    }
+    let mut out = String::with_capacity(prefix.len() + surface.len() + 1);
+    out.push_str(prefix);
+    if pangu_spacing && let (Some(p), Some(n)) = (prefix.chars().last(), surface.chars().next()) {
+        let p_cjk = ('\u{4E00}'..='\u{9FA5}').contains(&p);
+        let n_cjk = ('\u{4E00}'..='\u{9FA5}').contains(&n);
+        let p_alnum = p.is_ascii_alphanumeric();
+        let n_alnum = n.is_ascii_alphanumeric();
+        if (p_cjk && n_alnum) || (p_alnum && n_cjk) || (p_alnum && n_alnum) {
+            out.push(' ');
+        }
+    }
+    out.push_str(surface);
+    out
 }
 
 /// Appends `tok_str` onto `prefix` with clean Pangu spacing between CJK and ASCII tokens.
@@ -1328,24 +1353,25 @@ fn decode_constrained_beam_single(
         }
     }
 
-    // Match dynamically injected personal/session entities (`陈晓岚`, `乔胖`, internal project
-    // codenames) directly onto byte spans `(start..end)` of `lower_input` (ignoring `'`), giving
-    // them guaranteed multi-token span edges inside Route A beam search!
+    // Match dynamically injected personal, live-screen, and domain entities (`陈晓岚`,
+    // `BidirEditTagger`, `Clade`, `Copilot`, `锁粒度`) directly onto byte spans `(start..end)` of
+    // `lower_input` (ignoring `'`), giving them guaranteed multi-token span edges inside Route A.
     let mut dyn_by_start: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     if !dynamic_entities.is_empty() && scheme == ShuangpinScheme::Full {
         let mut matched_spans = 0usize;
         for (ent_idx, ent) in dynamic_entities.iter().enumerate() {
-            if ent.pinyin.len() < 4 || ent.token_ids.is_empty() || ent.surface.is_empty() {
+            let min_len = if ent.is_ascii { 2 } else { 4 };
+            if ent.pinyin.len() < min_len || ent.token_ids.is_empty() || ent.surface.is_empty() {
                 continue;
             }
             let p_bytes = ent.pinyin.as_bytes();
+            let lb = lower_input.as_bytes();
             for start in 0..n {
-                if raw_bytes[start] == b'\'' || lower_input.as_bytes()[start] != p_bytes[0] {
+                if raw_bytes[start] == b'\'' || lb[start] != p_bytes[0] {
                     continue;
                 }
                 let mut bi = start;
                 let mut pi = 0usize;
-                let lb = lower_input.as_bytes();
                 while bi < n && pi < p_bytes.len() {
                     if lb[bi] == b'\'' {
                         bi += 1;
@@ -1358,14 +1384,28 @@ fn decode_constrained_beam_single(
                     pi += 1;
                 }
                 if pi == p_bytes.len() {
+                    // Guard short ASCII entities (`len <= 3`, e.g. `PR`, `CLI`, `Log`) so they
+                    // never carve the interior of an adjacent English word or Pinyin syllable
+                    // (`pr` inside `program`, `log` inside `dialog`).
+                    if ent.is_ascii && ent.pinyin.len() <= 3 {
+                        let left_clean = start == 0
+                            || raw_bytes[start - 1] == b'\''
+                            || chime_phonetics::can_segment_exact(&lower_input[..start]);
+                        let right_clean = bi == n
+                            || raw_bytes[bi] == b'\''
+                            || chime_phonetics::can_segment_exact(&lower_input[bi..]);
+                        if !left_clean || !right_clean {
+                            continue;
+                        }
+                    }
                     dyn_by_start[start].push((bi, ent_idx));
                     matched_spans += 1;
-                    if matched_spans >= 24 {
+                    if matched_spans >= 32 {
                         break;
                     }
                 }
             }
-            if matched_spans >= 24 {
+            if matched_spans >= 32 {
                 break;
             }
         }
@@ -1611,7 +1651,7 @@ fn decode_constrained_beam_single(
                 channel_cost: ent.bonus,
                 best_path_total: tot,
                 is_exact: true,
-                last_was_english: false,
+                last_was_english: ent.is_ascii,
                 spike1: SurprisalSpike::default(),
                 src_pos: 0,
             });
@@ -1967,14 +2007,7 @@ fn decode_constrained_beam_single(
                 let new_lm_lp = parent.lm_lp + step_lp;
                 let new_chan = parent.channel_cost + ent.bonus;
                 let new_tot = new_lm_lp + new_chan;
-                let text = append_token_surface(
-                    &parent.text,
-                    &ent.surface,
-                    false,
-                    pangu_spacing,
-                    &lower_input[pos..end],
-                    pinyin_index,
-                );
+                let text = append_dynamic_entity_surface(&parent.text, &ent.surface, pangu_spacing);
                 buckets[end].push(BeamHyp {
                     text,
                     parent_kv: Some(next_kv),
@@ -1983,7 +2016,7 @@ fn decode_constrained_beam_single(
                     channel_cost: new_chan,
                     best_path_total: new_tot,
                     is_exact: parent.is_exact,
-                    last_was_english: false,
+                    last_was_english: ent.is_ascii,
                     spike1: parent.spike1,
                     src_pos: pos,
                 });

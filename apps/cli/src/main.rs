@@ -1806,6 +1806,15 @@ fn run_large_bench(
                     }
                 }
             }
+            let is_dev_app = chime_lexicon::UserStore::is_developer_app(app);
+            let domain_hints = base_lex.matching_route_a_domain_hints(keys, is_dev_app, 10);
+            let combined_dyn_entities = if domain_hints.is_empty() {
+                prepared_dyn_entities.clone()
+            } else {
+                let mut merged = prepared_dyn_entities.clone();
+                merged.extend(slm.prepare_dynamic_entities(&domain_hints));
+                merged
+            };
             let ncands = slm.decode_constrained_with_proposals_and_entities(
                 left_ctx,
                 app,
@@ -1816,7 +1825,7 @@ fn run_large_bench(
                 mode,
                 beam_width,
                 &extra_items,
-                &prepared_dyn_entities,
+                &combined_dyn_entities,
             );
             if incremental && scheme == ShuangpinScheme::Full {
                 let kus = u64::try_from(final_t0.elapsed().as_micros()).unwrap_or(u64::MAX);

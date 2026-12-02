@@ -201,6 +201,20 @@ fn emit_english_and_classics(data_dir: &Path, out: &mut String) -> Result<(), Bo
             parse_bool(rec, "tech"),
         )?;
     }
+    out.push_str("];\n\n");
+
+    let tech = parse_sectioned_yaml_records(&data_dir.join("domain_tech.yaml"))?;
+    out.push_str("pub const DOMAIN_TECH_WORDS: &[(&str, &str, &str, bool)] = &[\n");
+    for rec in tech.get("domain_tech_words").into_iter().flatten() {
+        let surface = req(rec, "surface", "domain_tech.yaml")?;
+        let py_spaced = req(rec, "pinyin", "domain_tech.yaml")?;
+        let compact: String = py_spaced.chars().filter(|c| !c.is_whitespace()).collect();
+        let beam_hint = parse_bool(rec, "beam_hint");
+        writeln!(
+            out,
+            "    ({surface:?}, {py_spaced:?}, {compact:?}, {beam_hint}),"
+        )?;
+    }
     out.push_str("];\n");
     Ok(())
 }
@@ -214,6 +228,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "english_casing.yaml",
         "classical_couplets.yaml",
         "unit_test_seed.yaml",
+        "domain_tech.yaml",
     ] {
         println!("cargo:rerun-if-changed={}", data_dir.join(name).display());
     }

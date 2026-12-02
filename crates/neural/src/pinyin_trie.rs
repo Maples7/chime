@@ -580,10 +580,11 @@ impl TokenPinyinIndex {
             scheme == ShuangpinScheme::Full && can_segment_strict_orthography(&lower);
 
         // Pre-mark byte spans covered by exact curated non-Pinyin tech/English words (`len >= 5`,
-        // e.g. `obsidian`, `tokio`, `vscode`, `cloudflare`, `swiftui`, `kubernetes`) so motor-typo
-        // CJK recovery never invents bogus phonetic Chinese (`ob -> bo` -> `博士点`, `to -> ti` ->
-        // `提括`) directly over an exact non-Pinyin English word, without blocking short accidental
-        // repeat typos inside Pinyin (`shuruffa` accidentally overlapping 4-letter `ruff`).
+        // plus 4-letter curated non-Pinyin terms without adjacent duplicate letters such as
+        // `qwen`, `rust`, `grpc`, `http`, `json`, `toml`, `yaml`, `cuda`, `llvm`, `wasm`) so
+        // motor-typo & mixed-jianpin CJK recovery never invents bogus Chinese (`q'wen -> 请问`,
+        // `ob -> bo -> 博士点`) directly over an exact non-Pinyin tech word, without blocking
+        // repeat typos inside Pinyin (`shuruffa` overlapping `ruff`).
         let mut in_non_pinyin_en = vec![false; n];
         if scheme == ShuangpinScheme::Full {
             for s in 0..n {
@@ -591,12 +592,16 @@ impl TokenPinyinIndex {
                     continue;
                 }
                 let max_e = (s + 16).min(n);
-                for e in (s + 5)..=max_e {
+                for e in (s + 4)..=max_e {
                     if !bytes[e - 1].is_ascii_alphanumeric() {
                         break;
                     }
                     let sl = &lower[s..e];
-                    if (self.en_multi.contains_key(sl) || self.en_canonical_case.contains_key(sl))
+                    let len = e - s;
+                    let has_dup_adj = sl.as_bytes().windows(2).any(|w| w[0] == w[1]);
+                    if (len >= 5 || !has_dup_adj)
+                        && (self.en_multi.contains_key(sl)
+                            || self.en_canonical_case.contains_key(sl))
                         && !can_segment_exact(sl)
                     {
                         for flag in &mut in_non_pinyin_en[s..e] {
@@ -856,7 +861,11 @@ impl TokenPinyinIndex {
                         // (`博士点`, `提括`) never beats an exact curated non-Pinyin tech word.
                         #[allow(clippy::cast_precision_loss)]
                         let en_multi_prior = if can_segment_exact(slice) {
-                            1.15
+                            if slice.len() >= 5 && mtids.len() >= 3 {
+                                1.15 + 0.55 * (mtids.len().saturating_sub(2) as f32)
+                            } else {
+                                1.15
+                            }
                         } else {
                             1.15 + 1.10 * (mtids.len().saturating_sub(1) as f32)
                         };
@@ -871,7 +880,13 @@ impl TokenPinyinIndex {
                     } else if let Some(tids) = self.en_exact.get(slice) {
                         let is_embedded_lower =
                             !(start == 0 && end == n) && &raw_input[start..end] == slice;
-                        let en_pen = if is_known_tech {
+                        let on_syl_boundary = start == 0
+                            || !bytes[start - 1].is_ascii_alphabetic()
+                            || can_segment_exact(&lower[..start]);
+                        let is_short_tech = on_syl_boundary
+                            && is_unambiguous_short_tech_english(slice)
+                            && !can_segment_exact(slice);
+                        let en_pen = if is_known_tech || is_short_tech {
                             0.35
                         } else if slice.len() <= 2 && lookup_syllable(slice).is_some() {
                             -2.80
@@ -1189,6 +1204,59 @@ impl TokenPinyinIndex {
         }
         None
     }
+}
+
+/// High-frequency short English / technical terms that are NOT valid Mandarin Pinyin syllables
+/// and should decode cleanly on syllable boundaries without requiring Shift toggling (`看看 log`,
+/// `修个 bug`, `查下 sql`, `提个 pr`, `写个 cli`, `导出 pdf`, `装个 app`).
+fn is_unambiguous_short_tech_english(slice: &str) -> bool {
+    matches!(
+        slice,
+        "pr" | "cli"
+            | "log"
+            | "sql"
+            | "fix"
+            | "bug"
+            | "app"
+            | "dev"
+            | "mac"
+            | "ios"
+            | "git"
+            | "api"
+            | "sdk"
+            | "ssh"
+            | "cpu"
+            | "gpu"
+            | "ram"
+            | "ssd"
+            | "usb"
+            | "dns"
+            | "tls"
+            | "tcp"
+            | "udp"
+            | "rpc"
+            | "orm"
+            | "jwt"
+            | "css"
+            | "dom"
+            | "pdf"
+            | "url"
+            | "npm"
+            | "bun"
+            | "vim"
+            | "zsh"
+            | "mlx"
+            | "rag"
+            | "llm"
+            | "aws"
+            | "gcp"
+            | "k8s"
+            | "cdn"
+            | "waf"
+            | "vpc"
+            | "iam"
+            | "kms"
+    )
 }
 
 #[cfg(test)]

@@ -870,9 +870,13 @@ struct ChimeSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.green)
                         } else {
-                            Text("个人声学 / 方言 LoRA：未挂载（放入 adapters/*.safetensors 即自动热加载）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text(
+                                voiceModels.localVoiceSampleCount > 0
+                                    ? "个人声学 / 方言 LoRA：未挂载（本机已沉淀 \(voiceModels.localVoiceSampleCount) 条录音样本；跨模态 1 次纠错已即时生效）"
+                                    : "个人声学 / 方言 LoRA：未挂载（跨模态 1 次纠错已即时生效；支持热插拔 adapters/*.safetensors）"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         }
                         Spacer()
                         if voiceModels.personalAdapterInstalled {
@@ -885,6 +889,10 @@ struct ChimeSettingsView: View {
                             }
                             .controlSize(.small)
                         }
+                        Button("导入适配卡…") {
+                            voiceModels.importExternalAdapter()
+                        }
+                        .controlSize(.small)
                         Button("适配卡目录") {
                             voiceModels.openAdaptersFolder()
                         }

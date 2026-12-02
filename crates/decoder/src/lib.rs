@@ -560,6 +560,8 @@ impl LatticeDecoder {
                 let edge_is_transparent = is_transparent_particle(&edge.surface);
                 let edge_is_affix = is_grammatical_affix(&edge.surface);
                 beams[edge.end].reserve(current_ids.len());
+                let mut bg_cache: SmallVec<[(&str, f32); 16]> = SmallVec::new();
+                let mut tg_cache: SmallVec<[(&str, &str, f32); 16]> = SmallVec::new();
 
                 for &st_id in &current_ids {
                     let st = nodes[st_id as usize];
@@ -605,16 +607,47 @@ impl LatticeDecoder {
                         combine_beam_kind(st.kind, edge.kind)
                     };
                     let last_is_transparent = is_transparent_particle(last_word);
-                    let direct_bg = lexicon.bigram_bonus(last_word, &edge.surface)
-                        + user_store.bigram_boost(last_word, &edge.surface);
+                    let direct_bg = if let Some(&(_, cached)) =
+                        bg_cache.iter().find(|&&(w, _)| w == last_word)
+                    {
+                        cached
+                    } else {
+                        let v = lexicon.bigram_bonus(last_word, &edge.surface)
+                            + user_store.bigram_boost(last_word, &edge.surface);
+                        if bg_cache.len() < 16 {
+                            bg_cache.push((last_word, v));
+                        }
+                        v
+                    };
                     let skip_bg = if last_is_transparent {
-                        (lexicon.bigram_bonus(prev_content_word, &edge.surface)
-                            + user_store.bigram_boost(prev_content_word, &edge.surface))
-                            * 0.9
+                        let v = if let Some(&(_, cached)) =
+                            bg_cache.iter().find(|&&(w, _)| w == prev_content_word)
+                        {
+                            cached
+                        } else {
+                            let val = lexicon.bigram_bonus(prev_content_word, &edge.surface)
+                                + user_store.bigram_boost(prev_content_word, &edge.surface);
+                            if bg_cache.len() < 16 {
+                                bg_cache.push((prev_content_word, val));
+                            }
+                            val
+                        };
+                        v * 0.9
                     } else {
                         0.0
                     };
-                    let tg = lexicon.trigram_bonus(prev_content_word, last_word, &edge.surface);
+                    let tg = if let Some(&(_, _, cached)) = tg_cache
+                        .iter()
+                        .find(|&&(p2, p1, _)| p2 == prev_content_word && p1 == last_word)
+                    {
+                        cached
+                    } else {
+                        let v = lexicon.trigram_bonus(prev_content_word, last_word, &edge.surface);
+                        if tg_cache.len() < 16 {
+                            tg_cache.push((prev_content_word, last_word, v));
+                        }
+                        v
+                    };
                     let next_prev_content_node = if edge_is_transparent {
                         if last_is_transparent {
                             st.prev_content_node
@@ -2015,19 +2048,19 @@ impl LatticeDecoder {
 
             while let Some((cur_end, last_syl_start, seq, acc_cost, acc_kind)) = stack.pop() {
                 let raw_slice = &lower[start..cur_end];
-                let entries: Vec<WordEntry> = lexicon.lookup_exact(&seq);
-                // High-density Chinese syllables (`ji`, `zhi`, `shi`, `yi`, `du`, `ban`, `ping`)
-                // have 15-25 everyday single characters; keep 22 exact single-char candidates at
-                // internal positions so characters ranked #9-#22 (`堵`, `朵`, `浇`, `瓶`, `搬`,
-                // `寄`, `帧`, `熵`) are never dropped before beam search!
                 let take_limit = if start == 0 && seq.len() == 1 {
                     34
                 } else if seq.len() == 1 {
-                    if acc_kind == MatchKind::Exact { 26 } else { 4 }
+                    if acc_kind == MatchKind::Exact {
+                        if n >= 16 { 16 } else { 26 }
+                    } else {
+                        4
+                    }
                 } else {
                     8
                 };
-                for entry in entries.into_iter().take(take_limit) {
+                let entries: Vec<WordEntry> = lexicon.lookup_exact_with_limit(&seq, take_limit);
+                for entry in entries {
                     let is_single_char = entry.surface.chars().count() == 1;
                     // Anti-Cold-Word & Single-Syllable Exact Dominance:
                     // 1) Never inject cold fuzzy single characters (`耕`, `梗`, `绠`, `郠`) when

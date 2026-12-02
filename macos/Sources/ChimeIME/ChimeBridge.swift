@@ -945,10 +945,29 @@ public final class ChimeEngineBridge {
         setHadMarkedPreedit(for: controllerKey, value: false)
     }
 
+    /// Ingests sanitized, RAM-only live screen/window/clipboard text into the shared cross-modal
+    /// entity bus feeding both Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
+    @discardableResult
+    public func ingestLiveContextText(_ text: String) -> Int {
+        guard let handle, !text.isEmpty else { return 0 }
+        return text.withCString { cStr in
+            Int(chime_ingest_live_context_text(handle, cStr))
+        }
+    }
+
+    /// Samples frontmost window title & newly updated non-concealed clipboard text into the shared
+    /// live entity bus (strictly bypassed in secure password fields).
+    public func refreshLiveContext(secureInput: Bool = false, force: Bool = false) {
+        LiveContextExtractor.shared.sampleAndIngest(secureInput: secureInput, force: force) { [weak self] text in
+            self?.ingestLiveContextText(text)
+        }
+    }
+
     /// Read-only personal entity + focused document surrounding context + recent rolling context
     /// bias prompt for offline `Qwen3-ASR-0.6B`.
     public func voiceBiasPrompt(controllerKey: ObjectIdentifier, surroundingText: String = "") -> String {
         guard let handle else { return "" }
+        refreshLiveContext(secureInput: false, force: true)
         let sid = slots[controllerKey]?.sessionId ?? 0
         let ptr: UnsafeMutablePointer<CChar>? = surroundingText.withCString { ctxC in
             chime_voice_bias_prompt(handle, sid, ctxC)
@@ -1121,6 +1140,7 @@ public final class ChimeEngineBridge {
         leftContext.withCString { cStr in
             chime_sync_context(handle, slot.sessionId, cStr)
         }
+        refreshLiveContext(secureInput: false, force: false)
     }
 
     public func registerClient(controllerKey: ObjectIdentifier, client: AnyObject) {
