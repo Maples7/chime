@@ -450,11 +450,38 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     probe_drafts = {d for _, _, d, _, _ in HELDOUT_V6_PROBES}
+    # Auto-bootstrap datasets from HF Hub on fresh Colab sessions
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    candidate_jsonls = [
+        args.work_dir / rel
+        for rel in ("wave7_deliver_data/train_deliver.jsonl", "wave14_combined_deliver.jsonl")
+        if (args.work_dir / rel).is_file()
+    ]
+    if not candidate_jsonls:
+        import tarfile
+        from huggingface_hub import hf_hub_download
+
+        tar_p = pathlib.Path(
+            hf_hub_download(HF_REPO, "voice/datasets/chime_text_datasets_v13.tar.gz", local_dir=str(args.work_dir / "hf_cache"))
+        )
+        extract_dir = args.work_dir / "hf_v13_extracted"
+        if not extract_dir.is_dir():
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(tar_p, "r:gz") as tf:
+                tf.extractall(extract_dir)
+        for p in sorted(extract_dir.rglob("*.jsonl")):
+            if "eval" not in p.name.lower() and p.stat().st_size > 1024:
+                candidate_jsonls.append(p)
+        w12 = pathlib.Path(
+            hf_hub_download(HF_REPO, "voice/datasets/wave12_graduation_deliver.jsonl", local_dir=str(args.work_dir / "hf_cache"))
+        )
+        candidate_jsonls.append(w12)
+        print(f"[HF Data Bootstrap] Found {len(candidate_jsonls)} jsonl files: {[p.name for p in candidate_jsonls]}", flush=True)
+
     aligned_pool: List[dict] = []
     skipped_unaligned = 0
     rw_unlocked = 0
-    for rel in ("wave7_deliver_data/train_deliver.jsonl", "wave14_combined_deliver.jsonl"):
-        dp = args.work_dir / rel
+    for dp in candidate_jsonls:
         if not dp.is_file():
             continue
         for ln in dp.read_text(encoding="utf-8").splitlines():

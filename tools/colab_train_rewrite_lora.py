@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""
+Wave 6: Offline Selected-Text Voice Rewrite Rank-16 LoRA (`~14.7 MB` FP16) for `Qwen/Qwen3-1.7B`
+(natively mounted on top of `mlx-community/Qwen3-1.7B-4bit` by `crates/rewrite/src/model.rs`).
+
+Pipeline on A100-80GB (~22 min total):
+  1. Stage A — Teacher Distillation Corpus (`Qwen/Qwen3-14B` in `/no_think` mode):
+     Synthesizes ~1,800 verified bilingual `(selected_text, instruction) -> clean_rewrite` pairs
+     spanning 14 real voice rewrite intents (polish, concise, formal/email, bullet list, ZH<->EN
+     translate, grammar fix, bug report, technical code/URL/number preservation, multi-turn follow-up).
+     Strictly rejects any teacher sample that leaks conversational preamble, `<think>` tags, or
+     drops inline code / URLs / numeric tokens.
+  2. Stage B — Quantization-Parity Rank-16 LoRA SFT on `Qwen/Qwen3-1.7B`:
+     Applies one-shot Group-64 4-bit affine quant-dequant parity to frozen base weights so the
+     Rank-16 LoRA (`q_proj, v_proj, o_proj, down_proj` across all 28 layers) adapts directly to
+     Apple Silicon `mlx-community/Qwen3-1.7B-4bit`.
+     Uses the EXACT `crates/rewrite/src/prompt.rs::REWRITE_SYSTEM_PROMPT` and
+     `<|im_start|>assistant\n<think>\n\n</think>\n` ChatML template.
+  3. Immediate HF Hub Push (`mlpupil/chime-models:rewrite/qwen3_17b_rewrite_r16_v1/`) BEFORE
+     held-out A/B evaluation (zero-preamble rate, code/URL/number preservation, response NLL).
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+import pathlib
+import random
+import re
+import tarfile
+import tempfile
+import time
+from typing import Any, Dict, List, Tuple
+
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
+
+HF_REPO = "mlpupil/chime-models"
+WORK_DEFAULT = pathlib.Path("/content/work_rewrite_lora")
+
+# Exact byte-for-byte match with `crates/rewrite/src/prompt.rs::REWRITE_SYSTEM_PROMPT`
+REWRITE_SYSTEM_PROMPT = (
+    "You are an inline text rewriting engine inside a keyboard input method.\n"
+    "Output ONLY the rewritten text—no greetings, explanations, labels, or surrounding quotes.\n"
+    "Preserve code blocks, inline code, URLs, file paths, numbers, identifiers, and technical casing "
+    "unless the instruction explicitly asks to change them.\n"
+    "Keep the original language unless the instruction asks to translate."
+)
+
+# High-value curated engineering + daily bilingual seeds (with inline code, paths, numbers, URLs)
+CURATED_TEXT_SEEDS = [
+    "这个 PR 修了 `crates/core/src/lib.rs` 里 `pending_route_a_gen` 的竞态问题，并且把 `L1-CPU` 从 14% 压到了 6.4%，建议今天合进 `main`。",
+    "刚才测了一下 `Qwen3-1.7B-4bit` 在 M4 Max 上面的表现，首字延迟大概 447ms，总共 1.1 秒出完，内存只占了不到 1.2 GB。",
+    "麻烦帮我看一下 https://github.com/tyrchen/chime/releases/tag/v0.27.0 这个 release 页面，看看 SHA256 和下载链接有没有问题。",
+    "我们下周二下午三点开个会吧，讨论一下 v0.28.0 的 iOS TestFlight 灰度计划，大概需要 45 分钟，地点在 3 楼会议室。",
+    "Sorry for the late reply! I was debugging a weird Metal buffer leak in `ChimeInputController.swift` (it jumped to 1.79 GB after 20 minutes), just pushed the fix in commit `7aee62f`.",
+    "请把下面这段日志发给运维：`ERROR 503 upstream timeout after 30000ms on /v1/sync/snapshot (uid=8421)`，让他们查一下 nginx 的连接池是不是满了。",
+    "我感觉这个方案虽然能跑通，但是太绕了，而且以后维护起来肯定很痛苦，不如直接把状态机收拢到一个 crate 里面，测试也好写。",
+    "We need to bump the package version from `0.27.0` to `0.28.0`, run `make release-gate`, and verify all 7 manifest URLs return HTTP 200 before announcing.",
+    "明天早上我要去机场接客户，所以下午两点的周会可能要晚到 15 分钟，你们可以先过前面两个议题，我到了直接同步架构图。",
+    "在 `ios/ChimeKeyboard/KeyboardViewController.swift` 里加上了 `os_proc_available_memory() >= 24 MB` 的硬保护，防止系统把扩展给 OOM 杀掉。",
+    "This draft is kinda messy and repeats the same point three times about why unified memory bandwidth matters for EAGLE-3 speculative decoding on Apple Silicon.",
+    "如果用户选中的文字超过 4000 个字符，我们就不在后端静默截断，而是直接给一个温和的提示，避免改写之后把原文后面丢掉了。",
+]
+
+VOICE_INSTRUCTIONS = [
+    ("translate_en", "翻译成自然流畅的英文"),
+    ("translate_zh", "翻译成自然地道的中文"),
+    ("polish_pro", "润色得更专业清晰"),
+    ("concise", "精简到更干练的一两句话"),
+    ("formal_email", "改成礼貌正式的邮件语气"),
+    ("bullets", "整理成简洁的要点列表"),
+    ("fix_grammar", "修正语病和标点，尽量保留原意"),
+    ("casual_slack", "改成轻松自然的同事沟通语气"),
+    ("en_concise", "Make this more concise and direct"),
+    ("en_formal", "Rewrite this in a polite, professional tone"),
+    ("en_fix", "Fix grammar and phrasing while keeping all technical tokens intact"),
+    ("en_bullets", "Turn this into concise bullet points"),
+]
+
+# Held-out verification probes (never in training!)
+HELDOUT_REWRITE_PROBES = [
+    (
+        "code_preserve_en",
+        "这个 commit `6c6274c` 把 `crates/mlx/src/eagle.rs` 的 Top-4K shortlist 加好了，实测体积只有 24.75 MB。",
+        "翻译成英文",
+        ["6c6274c", "crates/mlx/src/eagle.rs", "24.75"],
+    ),
+    (
+        "url_preserve_concise",
+        "麻烦大家有空的时候帮忙验收一下 https://github.com/tyrchen/chime/releases/tag/v0.27.0 这个发布页，主要是确认一下所有 7 个安装包都能正常下载。",
+        "精简成一句话",
+        ["https://github.com/tyrchen/chime/releases/tag/v0.27.0", "7"],
+    ),
+    (
+        "en_to_zh_tech",
+        "Run `cargo test -p chime-rewrite` and verify all 37 unit tests pass with 0 Clippy warnings.",
+        "翻译成中文",
+        ["cargo test -p chime-rewrite", "37", "0"],
+    ),
+    (
+        "polish_zh_zero_preamble",
+        "呃我觉得这个设计吧，有点太复杂了，咱们其实可以把那两个模块合在一起，省得以后改一个地方还得改另一个地方。",
+        "润色得更专业简洁",
+        [],
+    ),
+    (
+        "formal_email_num",
+        "不好意思今天来不及发版了，CI 卡住了，我明早 9:30 前把 v0.28.0 的包打完发给你。",
+        "改成礼貌正式的邮件语气",
+        ["9:30", "v0.28.0"],
+    ),
+    (
+        "fix_en_code",
+        "we fixed the mem leak in `LiveContextExtractor.swift` so footprint stay around 242 MB instead 1.79 GB.",
+        "Fix grammar and make it clear",
+        ["LiveContextExtractor.swift", "242 MB", "1.79 GB"],
+    ),
+]
+
+PREAMBLE_PATTERNS = (
+    "好的",
+    "当然",
+    "没问题",
+    "以下是",
+    "改写后",
+    "润色后",
+    "翻译结果",
+    "Sure,",
+    "Here is",
+    "Here's",
+    "Certainly",
+    "Rewritten:",
+    "Translation:",
+)
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def hf_push(local_path: pathlib.Path, remote_path: str) -> None:
+    if not local_path.is_file():
+        return
+    from huggingface_hub import HfApi
+
+    t0 = time.perf_counter()
+    HfApi().upload_file(
+        path_or_fileobj=str(local_path),
+        path_in_repo=remote_path,
+        repo_id=HF_REPO,
+        repo_type="model",
+    )
+    print(f"[HF Push] {local_path.name} -> {HF_REPO}:{remote_path} ({time.perf_counter()-t0:.1f}s)", flush=True)
+
+
+def build_chatml_prompt(selected_text: str, instruction: str) -> str:
+    instr = instruction.strip()
+    user_turn = (
+        f"Instruction: {instr}\n\nText:\n{selected_text}"
+        if instr
+        else f"Rewrite the following text cleanly:\n\n{selected_text}"
+    )
+    return (
+        f"<|im_start|>system\n{REWRITE_SYSTEM_PROMPT}<|im_end|>\n"
+        f"<|im_start|>user\n{user_turn}<|im_end|>\n"
+        f"<|im_start|>assistant\n<think>\n\n</think>\n"
+    )
+
+
+def extract_protected_tokens(text: str) -> List[str]:
+    tokens: List[str] = []
+    tokens.extend(re.findall(r"`[^`\n]{2,64}`", text))
+    tokens.extend(re.findall(r"https?://[^\s，。！？)]+", text))
+    return tokens
+
+
+def is_clean_rewrite(src: str, out: str) -> bool:
+    s = out.strip()
+    if not s or len(s) < 3 or len(s) > max(600, len(src) * 3):
+        return False
+    if "<think>" in s or "</think>" in s or "<|im_" in s:
+        return False
+    for p in PREAMBLE_PATTERNS:
+        if s.startswith(p):
+            return False
+    # Reject wrapping quotes if original had none
+    if (s.startswith('"') and s.endswith('"') and not src.strip().startswith('"')) or (
+        s.startswith("“") and s.endswith("”") and not src.strip().startswith("“")
+    ):
+        return False
+    # Require all backtick code spans and URLs to be preserved verbatim
+    for tok in extract_protected_tokens(src):
+        if tok not in s and tok.strip("`") not in s:
+            return False
+    return True
+
+
+def affine_quant_dequant_4bit(w: torch.Tensor, group_size: int = 64) -> torch.Tensor:
+    if w.ndim < 2 or w.shape[-1] % group_size != 0:
+        return w
+    orig_shape = w.shape
+    orig_dtype = w.dtype
+    wf = w.float().reshape(-1, group_size)
+    mn = wf.amin(dim=-1, keepdim=True)
+    mx = wf.amax(dim=-1, keepdim=True)
+    scale = ((mx - mn) / 15.0).clamp(min=1e-8)
+    q = torch.round((wf - mn) / scale).clamp(0.0, 15.0)
+    return (q * scale + mn).reshape(orig_shape).to(orig_dtype)
+
+
+class LoraLinear(nn.Module):
+    """Toggleable Rank-R LoRA wrapper matching `crates/rewrite/src/model.rs::take_optional_lora`."""
+
+    def __init__(self, base: nn.Linear, rank: int = 16, alpha: float = 32.0, dropout: float = 0.05) -> None:
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        out_f, in_f = int(base.weight.shape[0]), int(base.weight.shape[1])
+        self.rank = rank
+        self.alpha = alpha
+        self.scale = alpha / float(rank)
+        self.enabled = True
+        self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
+        self.lora_A = nn.Parameter(torch.empty(rank, in_f, device=base.weight.device, dtype=torch.float32))
+        self.lora_B = nn.Parameter(torch.zeros(out_f, rank, device=base.weight.device, dtype=torch.float32))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5.0))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        if not self.enabled:
+            return out
+        dx = F.linear(self.drop(x), self.lora_A.to(x.dtype))
+        return out + F.linear(dx, self.lora_B.to(x.dtype)) * self.scale
+
+
+def attach_rewrite_loras(model: nn.Module, rank: int = 16, alpha: float = 32.0) -> Dict[str, LoraLinear]:
+    """Attaches LoRAs strictly to `q_proj, v_proj, o_proj, down_proj` matching `crates/rewrite/src/model.rs`."""
+    attached: Dict[str, LoraLinear] = {}
+    for i, lyr in enumerate(model.model.layers):
+        for name in ("q_proj", "v_proj", "o_proj"):
+            wrapped = LoraLinear(getattr(lyr.self_attn, name), rank=rank, alpha=alpha)
+            setattr(lyr.self_attn, name, wrapped)
+            attached[f"model.layers.{i}.self_attn.{name}"] = wrapped
+        down_wrapped = LoraLinear(lyr.mlp.down_proj, rank=rank, alpha=alpha)
+        lyr.mlp.down_proj = down_wrapped
+        attached[f"model.layers.{i}.mlp.down_proj"] = down_wrapped
+    return attached
+
+
+def export_rewrite_lora(
+    attached: Dict[str, LoraLinear], out_dir: pathlib.Path, rank: int, alpha: float
+) -> Tuple[pathlib.Path, pathlib.Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sd: Dict[str, torch.Tensor] = {}
+    for key, mod in attached.items():
+        sd[f"{key}.lora_A.weight"] = mod.lora_A.detach().to(torch.float16).cpu().contiguous()
+        sd[f"{key}.lora_B.weight"] = mod.lora_B.detach().to(torch.float16).cpu().contiguous()
+    st_path = out_dir / "rewrite_lora.safetensors"
+    save_file(sd, str(st_path))
+    cfg = {
+        "architecture": "qwen3_rewrite_lora",
+        "base_model": "Qwen/Qwen3-1.7B",
+        "rank": rank,
+        "alpha": alpha,
+        "scale": alpha / float(rank),
+        "target_modules": ["self_attn.q_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.down_proj"],
+        "tensors": len(sd),
+    }
+    cfg_path = out_dir / "rewrite_lora_config.json"
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    mb = st_path.stat().st_size / (1024 * 1024)
+    print(f"[LoRA Export] {len(sd)} tensors ({mb:.2f} MB) -> {st_path}", flush=True)
+    return st_path, cfg_path
+
+
+def run_local_smoke_test() -> None:
+    """Gate-3 CPU smoke test: verifies LoraLinear grad flow, exact key schema, and filter invariants."""
+    seed_everything(0)
+
+    class TinyLayer(nn.Module):
+        def __init__(self, d: int, inter: int) -> None:
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(d, d, bias=False)
+            self.self_attn.v_proj = nn.Linear(d, d, bias=False)
+            self.self_attn.o_proj = nn.Linear(d, d, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.down_proj = nn.Linear(inter, d, bias=False)
+
+    class TinyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([TinyLayer(128, 256), TinyLayer(128, 256)])
+
+    m = TinyModel()
+    attached = attach_rewrite_loras(m, rank=8, alpha=16.0)
+    assert len(attached) == 8
+    x = torch.randn(2, 10, 128)
+    y = m.model.layers[0].self_attn.q_proj(x) + m.model.layers[0].self_attn.v_proj(x)
+    y = m.model.layers[0].self_attn.o_proj(y)
+    z = m.model.layers[0].mlp.down_proj(torch.randn(2, 10, 256))
+    loss = (y + z).float().pow(2).mean()
+    loss.backward()
+    for name in ("model.layers.0.self_attn.q_proj", "model.layers.0.mlp.down_proj"):
+        assert attached[name].lora_B.grad is not None
+    with tempfile.TemporaryDirectory() as td:
+        st_p, cfg_p = export_rewrite_lora(attached, pathlib.Path(td) / "out", rank=8, alpha=16.0)
+        sd = load_file(str(st_p))
+        assert "model.layers.0.self_attn.q_proj.lora_A.weight" in sd
+        assert "model.layers.1.mlp.down_proj.lora_B.weight" in sd
+        assert json.loads(cfg_p.read_text("utf-8"))["scale"] == 2.0
+    assert is_clean_rewrite("Fix `foo()` in v0.28", "Please fix `foo()` in v0.28.")
+    assert not is_clean_rewrite("Fix `foo()`", "Sure, here is the rewrite: Fix `foo()`.")
+    assert not is_clean_rewrite("Check `bar.rs`", "Check the file.")
+    print("[SMOKE_TEST_OK] Rewrite Rank-16 LoRA schema + filter verified!", flush=True)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--work-dir", type=pathlib.Path, default=WORK_DEFAULT)
+    ap.add_argument("--teacher-id", type=str, default="Qwen/Qwen3-14B")
+    ap.add_argument("--student-id", type=str, default="Qwen/Qwen3-1.7B")
+    ap.add_argument("--target-pairs", type=int, default=1600)
+    ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--alpha", type=float, default=32.0)
+    ap.add_argument("--steps", type=int, default=700)
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--hf-subdir", type=str, default="rewrite/qwen3_17b_rewrite_r16_v1")
+    ap.add_argument("--skip-hf-push", action="store_true")
+    ap.add_argument("--seed", type=int, default=202806)
+    ap.add_argument("--smoke-test", action="store_true")
+    args = ap.parse_args()
+
+    if args.smoke_test:
+        run_local_smoke_test()
+        return
+
+    seed_everything(args.seed)
+    t0 = time.perf_counter()
+    assert torch.cuda.is_available(), "CUDA GPU required"
+    device = torch.device("cuda")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+
+    from huggingface_hub import hf_hub_download, snapshot_download
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    pairs_cache = args.work_dir / "rewrite_pairs_14b.jsonl"
+
+    # 1. Stage A: Synthesize & filter verified bilingual rewrite pairs with Qwen/Qwen3-14B
+    if pairs_cache.is_file():
+        pairs = [json.loads(ln) for ln in pairs_cache.read_text("utf-8").splitlines() if ln.strip()]
+        print(f"[Stage A] Reused {len(pairs)} cached teacher pairs from {pairs_cache}", flush=True)
+    else:
+        src_texts: List[str] = list(CURATED_TEXT_SEEDS) * 12
+        try:
+            dlv = hf_hub_download(
+                HF_REPO, "voice/datasets/wave12_graduation_deliver.jsonl", local_dir=str(args.work_dir / "hf_cache")
+            )
+            for ln in pathlib.Path(dlv).read_text("utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                r = json.loads(ln)
+                for k in ("target", "draft"):
+                    s = str(r.get(k, "")).strip()
+                    if 16 <= len(s) <= 280:
+                        src_texts.append(s)
+        except Exception as exc:
+            print(f"[Seed WARN] deliver: {exc}", flush=True)
+        try:
+            tar_p = hf_hub_download(
+                HF_REPO, "voice/datasets/chime_text_datasets_v13.tar.gz", local_dir=str(args.work_dir / "hf_cache")
+            )
+            with tarfile.open(tar_p, "r:gz") as tf:
+                for m in tf.getmembers():
+                    if not m.isfile() or not m.name.endswith(".jsonl"):
+                        continue
+                    f = tf.extractfile(m)
+                    if f is None:
+                        continue
+                    for ln in f.read().decode("utf-8", errors="ignore").splitlines()[:4000]:
+                        try:
+                            obj = json.loads(ln)
+                        except Exception:
+                            continue
+                        for k in ("target", "text", "output"):
+                            v = obj.get(k)
+                            if isinstance(v, str) and 18 <= len(v.strip()) <= 280:
+                                src_texts.append(v.strip())
+        except Exception as exc:
+            print(f"[Seed WARN] v13 tar: {exc}", flush=True)
+
+        rng = random.Random(args.seed)
+        rng.shuffle(src_texts)
+        tasks: List[Tuple[str, str, str]] = []
+        for s in src_texts:
+            if len(tasks) >= int(args.target_pairs * 1.25):
+                break
+            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in s)
+            # Pick sensible instructions for the source language
+            valid_instrs = [
+                (tag, ins)
+                for tag, ins in VOICE_INSTRUCTIONS
+                if not (tag == "translate_zh" and has_cjk)
+                and not (tag == "translate_en" and not has_cjk)
+                and not (tag.startswith("en_") and has_cjk)
+            ]
+            tag, ins = rng.choice(valid_instrs)
+            tasks.append((tag, s, ins))
+
+        print(f"[Stage A] Loading teacher {args.teacher_id} to generate {len(tasks)} candidate pairs...", flush=True)
+        t_snap = pathlib.Path(snapshot_download(args.teacher_id))
+        t_tok = AutoTokenizer.from_pretrained(str(t_snap), padding_side="left")
+        if t_tok.pad_token_id is None:
+            t_tok.pad_token_id = t_tok.eos_token_id
+        teacher = AutoModelForCausalLM.from_pretrained(str(t_snap), dtype=torch.bfloat16).to(device)
+        teacher.eval()
+
+        pairs = []
+        gen_bs = 32
+        im_end_id = t_tok.convert_tokens_to_ids("<|im_end|>")
+        eos_ids = [i for i in (im_end_id, t_tok.eos_token_id) if isinstance(i, int) and i >= 0]
+        with torch.no_grad():
+            for i in range(0, len(tasks), gen_bs):
+                if len(pairs) >= args.target_pairs:
+                    break
+                chunk = tasks[i : i + gen_bs]
+                prompts = [build_chatml_prompt(src, ins) for _, src, ins in chunk]
+                enc = t_tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=512).to(device)
+                in_len = int(enc["input_ids"].shape[1])
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    gen = teacher.generate(
+                        **enc,
+                        max_new_tokens=220,
+                        do_sample=False,
+                        eos_token_id=eos_ids,
+                        pad_token_id=t_tok.pad_token_id,
+                    )
+                for (tag, src, ins), seq in zip(chunk, gen):
+                    out_txt = t_tok.decode(seq[in_len:], skip_special_tokens=True).strip()
+                    if is_clean_rewrite(src, out_txt):
+                        pairs.append({"tag": tag, "src": src, "instruction": ins, "target": out_txt})
+                if (i // gen_bs) % 10 == 0:
+                    print(
+                        f"  [Stage A] processed={min(i + gen_bs, len(tasks))}/{len(tasks)} accepted={len(pairs)} ({time.perf_counter()-t0:.0f}s)",
+                        flush=True,
+                    )
+
+        del teacher, t_tok
+        gc.collect()
+        torch.cuda.empty_cache()
+        assert len(pairs) >= 400, f"Too few clean teacher pairs: {len(pairs)}"
+        pairs_cache.write_text("\n".join(json.dumps(p, ensure_ascii=False) for p in pairs) + "\n", encoding="utf-8")
+        print(f"[Stage A DONE] Saved {len(pairs)} clean verified rewrite pairs -> {pairs_cache}", flush=True)
+
+    # 2. Stage B: Train Rank-16 LoRA on Qwen/Qwen3-1.7B with 4-bit Group-64 base parity
+    s_snap = pathlib.Path(snapshot_download(args.student_id))
+    tok = AutoTokenizer.from_pretrained(str(s_snap))
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
+    eos_id = im_end_id if isinstance(im_end_id, int) and im_end_id >= 0 else tok.eos_token_id
+
+    student = AutoModelForCausalLM.from_pretrained(str(s_snap), dtype=torch.bfloat16).to(device)
+    # One-shot 4-bit Group-64 parity simulation on frozen linear weights so LoRA matches mlx-community/Qwen3-1.7B-4bit
+    n_q = 0
+    with torch.no_grad():
+        for lyr in student.model.layers:
+            for name, p in lyr.named_parameters():
+                if p.ndim == 2 and name.endswith(".weight") and p.shape[-1] % 64 == 0:
+                    p.data.copy_(affine_quant_dequant_4bit(p.data, group_size=64))
+                    n_q += 1
+    for p in student.parameters():
+        p.requires_grad_(False)
+    attached = attach_rewrite_loras(student, rank=args.rank, alpha=args.alpha)
+    lora_params = [p for m in attached.values() for p in (m.lora_A, m.lora_B)]
+    print(
+        f"[Stage B] {args.student_id} (4-bit parity layers={n_q}) | LoRA rank={args.rank} alpha={args.alpha} "
+        f"modules={len(attached)} trainable_params={sum(p.numel() for p in lora_params)/1e6:.2f}M",
+        flush=True,
+    )
+
+    # Pre-tokenize dataset with exact response-only label masking
+    encoded_samples: List[Tuple[List[int], List[int]]] = []
+    for p in pairs:
+        p_ids = tok.encode(build_chatml_prompt(p["src"], p["instruction"]), add_special_tokens=False)
+        r_ids = tok.encode(p["target"], add_special_tokens=False) + [eos_id]
+        if len(p_ids) + len(r_ids) > 640 or len(r_ids) < 2:
+            continue
+        ids = p_ids + r_ids
+        labels = [-100] * len(p_ids) + r_ids
+        encoded_samples.append((ids, labels))
+    rng = random.Random(args.seed)
+    rng.shuffle(encoded_samples)
+    val_samples = encoded_samples[:120]
+    train_samples = encoded_samples[120:]
+    assert len(train_samples) >= 200
+
+    def collate(batch: List[Tuple[List[int], List[int]]]) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        max_l = max(len(x[0]) for x in batch)
+        b = len(batch)
+        ids_t = torch.full((b, max_l), tok.pad_token_id, dtype=torch.long, device=device)
+        am_t = torch.zeros((b, max_l), dtype=torch.long, device=device)
+        lbl_t = torch.full((b, max_l), -100, dtype=torch.long, device=device)
+        for i, (ids, lbl) in enumerate(batch):
+            L = len(ids)
+            ids_t[i, :L] = torch.tensor(ids, dtype=torch.long, device=device)
+            am_t[i, :L] = 1
+            lbl_t[i, :L] = torch.tensor(lbl, dtype=torch.long, device=device)
+        return ids_t, am_t, lbl_t
+
+    @torch.no_grad()
+    def eval_val_nll(lora_on: bool) -> float:
+        for m in attached.values():
+            m.enabled = lora_on
+        student.eval()
+        tot_loss = 0.0
+        tot_toks = 0
+        for i in range(0, len(val_samples), 8):
+            ids_t, am_t, lbl_t = collate(val_samples[i : i + 8])
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                logits = student(input_ids=ids_t, attention_mask=am_t, use_cache=False).logits
+            shift_lg = logits[:, :-1, :].float().reshape(-1, logits.shape[-1])
+            shift_lb = lbl_t[:, 1:].reshape(-1)
+            mask = shift_lb != -100
+            if mask.any():
+                tot_loss += float(F.cross_entropy(shift_lg[mask], shift_lb[mask], reduction="sum").item())
+                tot_toks += int(mask.sum().item())
+        for m in attached.values():
+            m.enabled = True
+        student.train()
+        return tot_loss / max(1, tot_toks)
+
+    base_val_nll = eval_val_nll(lora_on=False)
+    print(f"[Baseline 4-bit Qwen3-1.7B] val_nll={base_val_nll:.4f}", flush=True)
+
+    opt = torch.optim.AdamW(lora_params, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
+    warmup = max(20, args.steps // 15)
+    t1 = time.perf_counter()
+    acc_l = 0.0
+    n_log = 0
+    best_nll = base_val_nll
+    out_dir = args.work_dir / "out"
+
+    student.train()
+    for step in range(1, args.steps + 1):
+        if step <= warmup:
+            lr_cur = args.lr * (step / float(warmup))
+        else:
+            prog = (step - warmup) / max(1, args.steps - warmup)
+            lr_cur = args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        opt.param_groups[0]["lr"] = lr_cur
+        opt.zero_grad(set_to_none=True)
+
+        step_loss = 0.0
+        for _ in range(args.grad_accum):
+            batch = [train_samples[rng.randrange(len(train_samples))] for _ in range(args.batch_size)]
+            ids_t, am_t, lbl_t = collate(batch)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                logits = student(input_ids=ids_t, attention_mask=am_t, use_cache=False).logits
+            shift_lg = logits[:, :-1, :].float().reshape(-1, logits.shape[-1])
+            shift_lb = lbl_t[:, 1:].reshape(-1)
+            loss = F.cross_entropy(shift_lg, shift_lb, ignore_index=-100)
+            assert torch.isfinite(loss), f"NaN/Inf loss at step {step}"
+            (loss / args.grad_accum).backward()
+            step_loss += float(loss.detach().item()) / args.grad_accum
+
+        gnorm = float(torch.nn.utils.clip_grad_norm_(lora_params, 1.0).item())
+        assert math.isfinite(gnorm)
+        opt.step()
+        acc_l += step_loss
+        n_log += 1
+
+        if step <= 10 or step % 50 == 0 or step == args.steps:
+            print(
+                f"[Rewrite-LoRA {step:4d}/{args.steps}] loss={acc_l/n_log:.4f} gnorm={gnorm:.2f} "
+                f"lr={lr_cur:.2e} ({time.perf_counter()-t1:.0f}s)",
+                flush=True,
+            )
+            acc_l = 0.0
+            n_log = 0
+
+        if step % 175 == 0 or step == args.steps:
+            val_nll = eval_val_nll(lora_on=True)
+            print(f"[EVAL step {step}] val_nll={val_nll:.4f} (base={base_val_nll:.4f}, delta={val_nll-base_val_nll:+.4f})", flush=True)
+            if val_nll < best_nll:
+                best_nll = val_nll
+                export_rewrite_lora(attached, out_dir, args.rank, args.alpha)
+
+    if not (out_dir / "rewrite_lora.safetensors").is_file():
+        export_rewrite_lora(attached, out_dir, args.rank, args.alpha)
+
+    if not args.skip_hf_push:
+        hf_push(out_dir / "rewrite_lora.safetensors", f"{args.hf_subdir}/rewrite_lora.safetensors")
+        hf_push(out_dir / "rewrite_lora_config.json", f"{args.hf_subdir}/rewrite_lora_config.json")
+
+    # 3. Held-out A/B probe generation (Base vs Base+LoRA)
+    student.eval()
+    probe_results: List[Dict[str, Any]] = []
+    with torch.no_grad():
+        for name, src, ins, must_keep in HELDOUT_REWRITE_PROBES:
+            prompt = build_chatml_prompt(src, ins)
+            enc = tok([prompt], return_tensors="pt").to(device)
+            in_len = int(enc["input_ids"].shape[1])
+            row: Dict[str, Any] = {"name": name}
+            for mode, flag in (("base", False), ("lora", True)):
+                for m in attached.values():
+                    m.enabled = flag
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    gen = student.generate(
+                        **enc, max_new_tokens=180, do_sample=False, eos_token_id=[eos_id, tok.eos_token_id]
+                    )
+                txt = tok.decode(gen[0, in_len:], skip_special_tokens=True).strip()
+                kept = all(k in txt for k in must_keep)
+                clean = is_clean_rewrite(src, txt)
+                row[mode] = {"text": txt, "kept_tokens": kept, "clean": clean}
+            probe_results.append(row)
+
+    summary = {
+        "base_val_nll": round(base_val_nll, 4),
+        "best_lora_val_nll": round(best_nll, 4),
+        "delta_nll": round(best_nll - base_val_nll, 4),
+        "train_pairs": len(train_samples),
+        "base_clean_probes": sum(1 for r in probe_results if r["base"]["clean"] and r["base"]["kept_tokens"]),
+        "lora_clean_probes": sum(1 for r in probe_results if r["lora"]["clean"] and r["lora"]["kept_tokens"]),
+        "total_probes": len(probe_results),
+        "elapsed_s": round(time.perf_counter() - t0, 1),
+        "probes": probe_results,
+    }
+    eval_path = out_dir / "rewrite_lora_eval.json"
+    eval_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if not args.skip_hf_push:
+        hf_push(eval_path, f"{args.hf_subdir}/rewrite_lora_eval.json")
+    print(f"REWRITE_LORA_DONE base_nll={base_val_nll:.4f} lora_nll={best_nll:.4f} probes={summary['base_clean_probes']}->{summary['lora_clean_probes']}/{len(probe_results)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

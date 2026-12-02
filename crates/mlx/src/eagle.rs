@@ -13,10 +13,14 @@
 use std::{collections::HashMap, fs, path::Path};
 
 use mlx_rs::{
-    Array,
+    Array, Dtype,
     fast::{ScaledDotProductAttentionMask, rms_norm, rope, scaled_dot_product_attention},
     nn::silu,
-    ops::{concatenate, indexing::TryIndexOp},
+    ops::{
+        concatenate,
+        indexing::{TryIndexOp, argmax_axis},
+    },
+    transforms::eval,
 };
 use serde::Deserialize;
 
@@ -51,6 +55,15 @@ pub struct EagleConfig {
     /// Optional MLX affine quantization config (`group_size`, `bits`).
     #[serde(default)]
     pub quantization: Option<QuantConfig>,
+    /// Optional separate quantization config for `eagle.shortlist_head` (defaults to
+    /// `quantization`).
+    #[serde(default)]
+    pub shortlist_quantization: Option<QuantConfig>,
+    /// Optional shortlist vocabulary token IDs (`K`, e.g., `4096`) mapping rows of
+    /// `eagle.shortlist_head` back to backbone vocabulary token IDs (Paper H10 bandwidth-safe
+    /// speculative drafting).
+    #[serde(default)]
+    pub shortlist_ids: Option<Vec<i32>>,
 }
 
 const fn default_num_layers() -> usize {
@@ -72,6 +85,8 @@ impl Default for EagleConfig {
             rms_norm_eps: None,
             rope_theta: None,
             quantization: None,
+            shortlist_quantization: None,
+            shortlist_ids: None,
         }
     }
 }
@@ -179,6 +194,7 @@ pub struct EagleDraftHead {
     fc: Linear,
     layers: Vec<EagleBlock>,
     out_norm: Array,
+    shortlist_head: Option<(Linear, Vec<i32>)>,
     n_heads: i32,
     n_kv: i32,
     head_dim: i32,
@@ -236,11 +252,25 @@ impl EagleDraftHead {
 
         let out_norm = take_tensor(&mut raw, "eagle.out_norm.weight")?;
 
-        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 10 + 1);
+        let shortlist_head = if let Some(ids) = ecfg.shortlist_ids
+            && !ids.is_empty()
+            && raw.contains_key("eagle.shortlist_head.weight")
+        {
+            let sq = ecfg.shortlist_quantization.or(qcfg);
+            let head = Linear::load(&mut raw, "eagle.shortlist_head", sq)?;
+            Some((head, ids))
+        } else {
+            None
+        };
+
+        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 10 + 4);
         for layer in &layers {
             layer.collect_eval_arrays(&mut to_eval);
         }
         to_eval.push(&out_norm);
+        if let Some((head, _)) = &shortlist_head {
+            head.collect_arrays(&mut to_eval);
+        }
         eval_batch(&to_eval)?;
 
         let n_heads = mlx_dim(
@@ -260,6 +290,7 @@ impl EagleDraftHead {
             fc,
             layers,
             out_norm,
+            shortlist_head,
             n_heads,
             n_kv,
             head_dim,
@@ -273,6 +304,42 @@ impl EagleDraftHead {
     #[must_use]
     pub fn num_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    /// Returns whether this draft head includes a dedicated Top-K shortlist output head.
+    #[must_use]
+    pub const fn has_shortlist_head(&self) -> bool {
+        self.shortlist_head.is_some()
+    }
+
+    /// Projects `h_hat` (`[1, 1, D]`) through the optional bandwidth-safe Top-K `shortlist_head`,
+    /// returning the mapped backbone token ID directly (`Ok(Some(tid))`), or `Ok(None)` when this
+    /// draft head delegates projection to the backbone's tied `lm_head`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MlxError`] if the MLX projection, argmax, or shortlist index lookup fails.
+    pub fn project_shortlist_argmax(&self, h_hat: &Array) -> Result<Option<i32>, MlxError> {
+        let Some((head, ids)) = self.shortlist_head.as_ref() else {
+            return Ok(None);
+        };
+        let logits = head.forward(h_hat)?;
+        let idx_arr = argmax_axis(&logits, -1, false)
+            .and_then(|a| a.reshape(&[]))
+            .and_then(|a| a.as_dtype(Dtype::Int32))
+            .map_err(map_mlx_err)?;
+        eval([&idx_arr]).map_err(map_mlx_err)?;
+        let idx_i32 = idx_arr.item_cast::<i32>();
+        let idx = usize::try_from(idx_i32).map_err(|_| {
+            MlxError::Mlx(format!("negative eagle shortlist argmax index: {idx_i32}"))
+        })?;
+        let tid = *ids.get(idx).ok_or_else(|| {
+            MlxError::Mlx(format!(
+                "eagle shortlist argmax {idx} out of bounds (len={})",
+                ids.len()
+            ))
+        })?;
+        Ok(Some(tid))
     }
 
     /// Creates a fresh [`EagleKvState`] matching this draft head's layer count.
@@ -389,5 +456,48 @@ impl EagleDraftHead {
         let out = rms_norm(&x, Some(&self.out_norm), self.eps).map_err(map_mlx_err)?;
         out.try_index((.., (step_len - 1)..step_len, ..))
             .map_err(map_mlx_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eagle_config_deserializes_legacy_and_shortlist() -> Result<(), serde_json::Error> {
+        let legacy: EagleConfig = serde_json::from_str(r#"{"num_layers": 2, "inter_size": 1536}"#)?;
+        assert_eq!(legacy.num_layers, 2);
+        assert!(legacy.shortlist_ids.is_none());
+        assert!(legacy.shortlist_quantization.is_none());
+
+        let short: EagleConfig = serde_json::from_str(
+            r#"{
+                "num_layers": 1,
+                "inter_size": 1536,
+                "quantization": {"group_size": 64, "bits": 4},
+                "shortlist_quantization": {"group_size": 64, "bits": 4},
+                "shortlist_ids": [151645, 42, 128, 999]
+            }"#,
+        )?;
+        assert_eq!(short.num_layers, 1);
+        assert_eq!(
+            short.quantization,
+            Some(QuantConfig {
+                group_size: 64,
+                bits: 4
+            })
+        );
+        assert_eq!(
+            short.shortlist_quantization,
+            Some(QuantConfig {
+                group_size: 64,
+                bits: 4
+            })
+        );
+        assert_eq!(
+            short.shortlist_ids.as_deref(),
+            Some(&[151_645, 42, 128, 999][..])
+        );
+        Ok(())
     }
 }

@@ -15,8 +15,8 @@ use std::{
 };
 
 use chime_mlx::{
-    ByteLevelBpe, ChunkedKvCache, Embedding, Linear, QuantConfig, configure_metallib, eval_batch,
-    mlx_dim, take_tensor,
+    ByteLevelBpe, ChunkedKvCache, Embedding, Linear, LoraOverlay, QuantConfig, configure_metallib,
+    eval_batch, mlx_dim, take_tensor, transpose_2d,
 };
 use mlx_rs::{
     Array, Dtype as MlxDtype,
@@ -482,6 +482,176 @@ struct Qwen3Layer {
     post_attn_norm: Array,
     gate_up_proj: Linear,
     down_proj: Linear,
+    q_lora: Vec<LoraOverlay>,
+    v_lora: Vec<LoraOverlay>,
+    o_lora: Vec<LoraOverlay>,
+    down_lora: Vec<LoraOverlay>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RewriteLoraConfig {
+    #[serde(default)]
+    rank: Option<f32>,
+    #[serde(default)]
+    alpha: Option<f32>,
+    #[serde(default)]
+    scale: Option<f32>,
+}
+
+struct RawLoraBundle {
+    tensors: HashMap<String, Array>,
+    scale: f32,
+}
+
+fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>, RewriteError> {
+    let st_path = model_dir.join("rewrite_lora.safetensors");
+    if !st_path.is_file() {
+        return Ok(None);
+    }
+    let scale = {
+        let cfg_path = model_dir.join("rewrite_lora_config.json");
+        if cfg_path.is_file() {
+            let bytes = fs::read(&cfg_path).map_err(|e| {
+                RewriteError::InvalidPack(format!("failed to read {}: {e}", cfg_path.display()))
+            })?;
+            let cfg: RewriteLoraConfig = serde_json::from_slice(&bytes)?;
+            cfg.scale.unwrap_or_else(|| match (cfg.alpha, cfg.rank) {
+                (Some(a), Some(r)) if r > 0.0 => a / r,
+                _ => 1.0,
+            })
+        } else {
+            1.0
+        }
+    };
+    let tensors = Array::load_safetensors(&st_path)
+        .map_err(|e| RewriteError::Mlx(format!("failed to load {}: {e}", st_path.display())))?;
+    Ok(Some(RawLoraBundle { tensors, scale }))
+}
+
+fn take_optional_lora(
+    lora_raw: &mut Option<RawLoraBundle>,
+    prefix: &str,
+) -> Result<Vec<LoraOverlay>, RewriteError> {
+    let Some(bundle) = lora_raw.as_mut() else {
+        return Ok(Vec::new());
+    };
+    let Some(a) = bundle
+        .tensors
+        .remove(&format!("{prefix}.lora_A.weight"))
+        .or_else(|| bundle.tensors.remove(&format!("{prefix}.lora_A")))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(b) = bundle
+        .tensors
+        .remove(&format!("{prefix}.lora_B.weight"))
+        .or_else(|| bundle.tensors.remove(&format!("{prefix}.lora_B")))
+    else {
+        return Ok(Vec::new());
+    };
+    let a_t = transpose_2d(&a.as_dtype(MlxDtype::Float16).map_err(mlx_err)?)?;
+    let b_t = transpose_2d(&b.as_dtype(MlxDtype::Float16).map_err(mlx_err)?)?;
+    let b_t_scaled = if (bundle.scale - 1.0).abs() < 1e-6 {
+        b_t
+    } else {
+        let sc = Array::from_f32(bundle.scale)
+            .as_dtype(MlxDtype::Float16)
+            .map_err(mlx_err)?;
+        b_t.multiply(&sc).map_err(mlx_err)?
+    };
+    Ok(vec![LoraOverlay { a_t, b_t_scaled }])
+}
+
+fn apply_bias_opt(x: Array, bias: Option<&Array>) -> Result<Array, RewriteError> {
+    match bias {
+        Some(b) => x.add(b).map_err(mlx_err),
+        None => Ok(x),
+    }
+}
+
+impl Qwen3Layer {
+    fn load(
+        raw: &mut HashMap<String, Array>,
+        lora_raw: &mut Option<RawLoraBundle>,
+        idx: usize,
+        qcfg: Option<QuantConfig>,
+    ) -> Result<Self, RewriteError> {
+        let p = format!("model.layers.{idx}");
+        let input_norm = take_tensor(raw, &format!("{p}.input_layernorm.weight"))?;
+        let q_proj = Linear::load(raw, &format!("{p}.self_attn.q_proj"), qcfg)?;
+        let q_bias = raw.remove(&format!("{p}.self_attn.q_proj.bias"));
+        let q_norm = raw.remove(&format!("{p}.self_attn.q_norm.weight"));
+        let k_proj = Linear::load(raw, &format!("{p}.self_attn.k_proj"), qcfg)?;
+        let k_bias = raw.remove(&format!("{p}.self_attn.k_proj.bias"));
+        let k_norm = raw.remove(&format!("{p}.self_attn.k_norm.weight"));
+        let v_proj = Linear::load(raw, &format!("{p}.self_attn.v_proj"), qcfg)?;
+        let v_bias = raw.remove(&format!("{p}.self_attn.v_proj.bias"));
+        let qkv_proj = Linear::concat_outputs_lazy(&[&q_proj, &k_proj, &v_proj])?;
+        let o_proj = Linear::load(raw, &format!("{p}.self_attn.o_proj"), qcfg)?;
+        let post_attn_norm = take_tensor(raw, &format!("{p}.post_attention_layernorm.weight"))?;
+        let gate_proj = Linear::load(raw, &format!("{p}.mlp.gate_proj"), qcfg)?;
+        let up_proj = Linear::load(raw, &format!("{p}.mlp.up_proj"), qcfg)?;
+        let gate_up_proj = Linear::concat_outputs_lazy(&[&gate_proj, &up_proj])?;
+        let down_proj = Linear::load(raw, &format!("{p}.mlp.down_proj"), qcfg)?;
+        let q_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.q_proj"))?;
+        let v_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.v_proj"))?;
+        let o_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.o_proj"))?;
+        let down_lora = take_optional_lora(lora_raw, &format!("{p}.mlp.down_proj"))?;
+        Ok(Self {
+            input_norm,
+            qkv_proj,
+            q_bias,
+            q_norm,
+            k_bias,
+            k_norm,
+            v_bias,
+            o_proj,
+            post_attn_norm,
+            gate_up_proj,
+            down_proj,
+            q_lora,
+            v_lora,
+            o_lora,
+            down_lora,
+        })
+    }
+
+    fn forward_mlp(
+        &self,
+        after_attn: &Array,
+        inter_dim: i32,
+        eps: f32,
+    ) -> Result<Array, RewriteError> {
+        let post = rms_norm(after_attn, Some(&self.post_attn_norm), eps).map_err(mlx_err)?;
+        let gu = self.gate_up_proj.forward(&post)?;
+        let gate_raw = gu.try_index((.., .., ..inter_dim)).map_err(mlx_err)?;
+        let up = gu
+            .try_index((.., .., inter_dim..(inter_dim * 2)))
+            .map_err(mlx_err)?;
+        let gated = silu(&gate_raw)
+            .map_err(mlx_err)?
+            .multiply(&up)
+            .map_err(mlx_err)?;
+        let down = self
+            .down_proj
+            .forward_with_bias_and_loras(&gated, None, &self.down_lora)?;
+        after_attn.add(&down).map_err(mlx_err)
+    }
+
+    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        self.qkv_proj.collect_arrays(out);
+        self.gate_up_proj.collect_arrays(out);
+        for lora in self
+            .q_lora
+            .iter()
+            .chain(self.v_lora.iter())
+            .chain(self.o_lora.iter())
+            .chain(self.down_lora.iter())
+        {
+            out.push(&lora.a_t);
+            out.push(&lora.b_t_scaled);
+        }
+    }
 }
 
 /// Pure-Rust Apple Silicon Metal Qwen3 Instruct model for local streaming text rewriting.
@@ -526,6 +696,7 @@ impl Qwen3RewriteModel {
 
         let tokenizer = RewriteTokenizer::load_dir(model_dir, &config)?;
         let mut raw = load_safetensors_dir(model_dir)?;
+        let mut lora_raw = load_optional_rewrite_lora(model_dir)?;
 
         let qcfg = config.effective_quant().map(|qc| QuantConfig {
             group_size: qc.group_size,
@@ -546,45 +717,13 @@ impl Qwen3RewriteModel {
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for idx in 0..config.num_hidden_layers {
-            let p = format!("model.layers.{idx}");
-            let input_norm = take_tensor(&mut raw, &format!("{p}.input_layernorm.weight"))?;
-            let q_proj = Linear::load(&mut raw, &format!("{p}.self_attn.q_proj"), qcfg)?;
-            let q_bias = raw.remove(&format!("{p}.self_attn.q_proj.bias"));
-            let q_norm = raw.remove(&format!("{p}.self_attn.q_norm.weight"));
-            let k_proj = Linear::load(&mut raw, &format!("{p}.self_attn.k_proj"), qcfg)?;
-            let k_bias = raw.remove(&format!("{p}.self_attn.k_proj.bias"));
-            let k_norm = raw.remove(&format!("{p}.self_attn.k_norm.weight"));
-            let v_proj = Linear::load(&mut raw, &format!("{p}.self_attn.v_proj"), qcfg)?;
-            let v_bias = raw.remove(&format!("{p}.self_attn.v_proj.bias"));
-            let qkv_proj = Linear::concat_outputs_lazy(&[&q_proj, &k_proj, &v_proj])?;
-            let o_proj = Linear::load(&mut raw, &format!("{p}.self_attn.o_proj"), qcfg)?;
-            let post_attn_norm =
-                take_tensor(&mut raw, &format!("{p}.post_attention_layernorm.weight"))?;
-            let gate_proj = Linear::load(&mut raw, &format!("{p}.mlp.gate_proj"), qcfg)?;
-            let up_proj = Linear::load(&mut raw, &format!("{p}.mlp.up_proj"), qcfg)?;
-            let gate_up_proj = Linear::concat_outputs_lazy(&[&gate_proj, &up_proj])?;
-            let down_proj = Linear::load(&mut raw, &format!("{p}.mlp.down_proj"), qcfg)?;
-
-            layers.push(Qwen3Layer {
-                input_norm,
-                qkv_proj,
-                q_bias,
-                q_norm,
-                k_bias,
-                k_norm,
-                v_bias,
-                o_proj,
-                post_attn_norm,
-                gate_up_proj,
-                down_proj,
-            });
+            layers.push(Qwen3Layer::load(&mut raw, &mut lora_raw, idx, qcfg)?);
         }
 
-        // Single batched Metal eval across all fused projections.
-        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 6 + 1);
+        // Single batched Metal eval across all fused projections and optional LoRA overlays.
+        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 1);
         for layer in &layers {
-            layer.qkv_proj.collect_arrays(&mut to_eval);
-            layer.gate_up_proj.collect_arrays(&mut to_eval);
+            layer.collect_eval_arrays(&mut to_eval);
         }
         to_eval.push(&final_norm);
         eval_batch(&to_eval)?;
@@ -769,18 +908,26 @@ impl Qwen3RewriteModel {
             let k_end = q_end + kv_out_dim;
             let v_end = k_end + kv_out_dim;
 
-            let mut q_lin = qkv.try_index((.., .., ..q_end)).map_err(mlx_err)?;
-            if let Some(b) = &layer.q_bias {
-                q_lin = q_lin.add(b).map_err(mlx_err)?;
-            }
-            let mut k_lin = qkv.try_index((.., .., q_end..k_end)).map_err(mlx_err)?;
-            if let Some(b) = &layer.k_bias {
-                k_lin = k_lin.add(b).map_err(mlx_err)?;
-            }
-            let mut v_lin = qkv.try_index((.., .., k_end..v_end)).map_err(mlx_err)?;
-            if let Some(b) = &layer.v_bias {
-                v_lin = v_lin.add(b).map_err(mlx_err)?;
-            }
+            let q_lin = apply_bias_opt(
+                Linear::apply_loras(
+                    qkv.try_index((.., .., ..q_end)).map_err(mlx_err)?,
+                    &normed,
+                    &layer.q_lora,
+                )?,
+                layer.q_bias.as_ref(),
+            )?;
+            let k_lin = apply_bias_opt(
+                qkv.try_index((.., .., q_end..k_end)).map_err(mlx_err)?,
+                layer.k_bias.as_ref(),
+            )?;
+            let v_lin = apply_bias_opt(
+                Linear::apply_loras(
+                    qkv.try_index((.., .., k_end..v_end)).map_err(mlx_err)?,
+                    &normed,
+                    &layer.v_lora,
+                )?,
+                layer.v_bias.as_ref(),
+            )?;
 
             let mut q_reshaped = q_lin
                 .reshape(&[1, step_len, n_heads, head_dim])
@@ -819,21 +966,12 @@ impl Qwen3RewriteModel {
                 .map_err(mlx_err)?
                 .reshape(&[1, step_len, q_out_dim])
                 .map_err(mlx_err)?;
-            let attn_proj = layer.o_proj.forward(&attn_flat)?;
+            let attn_proj =
+                layer
+                    .o_proj
+                    .forward_with_bias_and_loras(&attn_flat, None, &layer.o_lora)?;
             let after_attn = hidden.add(&attn_proj).map_err(mlx_err)?;
-
-            let post = rms_norm(&after_attn, Some(&layer.post_attn_norm), eps).map_err(mlx_err)?;
-            let gu = layer.gate_up_proj.forward(&post)?;
-            let gate_raw = gu.try_index((.., .., ..inter_dim)).map_err(mlx_err)?;
-            let up = gu
-                .try_index((.., .., inter_dim..(inter_dim * 2)))
-                .map_err(mlx_err)?;
-            let gated = silu(&gate_raw)
-                .map_err(mlx_err)?
-                .multiply(&up)
-                .map_err(mlx_err)?;
-            let down = layer.down_proj.forward(&gated)?;
-            hidden = after_attn.add(&down).map_err(mlx_err)?;
+            hidden = layer.forward_mlp(&after_attn, inter_dim, eps)?;
         }
 
         let last_h = hidden

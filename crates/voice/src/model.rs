@@ -1858,6 +1858,7 @@ fn load_optional_eagle_draft(
     cfg: &VoiceModelConfig,
 ) -> Result<Option<EagleDraftHead>, VoiceError> {
     let candidates = [
+        dir.join("eagle_draft_q4.safetensors"),
         dir.join("eagle_draft_fp16.safetensors"),
         dir.join("eagle_draft.safetensors"),
     ];
@@ -2303,10 +2304,14 @@ impl SpeculativeDrafter for EagleVoiceDrafter<'_> {
 
         let mut draft = Vec::with_capacity(k_target);
         for step in 0..k_target {
-            let tok_arr = self.engine.project_argmax_scalar(&h_hat)?;
-            eval([&tok_arr])
-                .map_err(|e| VoiceError::Mlx(format!("eagle draft argmax eval failed: {e}")))?;
-            let tid = tok_arr.item_cast::<i32>();
+            let tid = if let Some(short_tid) = self.eagle.project_shortlist_argmax(&h_hat)? {
+                short_tid
+            } else {
+                let tok_arr = self.engine.project_argmax_scalar(&h_hat)?;
+                eval([&tok_arr])
+                    .map_err(|e| VoiceError::Mlx(format!("eagle draft argmax eval failed: {e}")))?;
+                tok_arr.item_cast::<i32>()
+            };
             draft.push(tid);
             if self.engine.cfg.eos_token_ids.contains(&tid) || step + 1 == k_target {
                 break;

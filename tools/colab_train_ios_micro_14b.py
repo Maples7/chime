@@ -599,6 +599,17 @@ def main() -> None:
     ap.add_argument("--snlm-lambda", type=float, default=0.50)
     ap.add_argument("--qat-start-frac", type=float, default=0.55)
     ap.add_argument("--eval-every", type=int, default=500)
+    ap.add_argument(
+        "--warm-start",
+        type=pathlib.Path,
+        default=None,
+        help="Optional existing model.safetensors to warm-start from (Wave 2 QAT4 refinement)",
+    )
+    ap.add_argument(
+        "--bilingual-focus",
+        action="store_true",
+        help="Mix HF chime_text_datasets_v13 + wave12 spoken/engineering bilingual lines into training blocks",
+    )
     ap.add_argument("--seed", type=int, default=2028)
     args = ap.parse_args()
 
@@ -659,6 +670,74 @@ def main() -> None:
 
     val_blocks = packed[:512]
     train_blocks = packed[512:]
+    if args.bilingual_focus:
+        focus_path = args.work_dir / f"blocks_bilingual_focus_seq{args.seq_len}.pt"
+        if focus_path.is_file():
+            focus_blocks = torch.load(focus_path, weights_only=True)
+            print(f"[pack] reused bilingual focus blocks {focus_path}: {tuple(focus_blocks.shape)}", flush=True)
+        else:
+            import tarfile
+
+            focus_passages: List[str] = []
+            try:
+                dlv = hf_hub_download(
+                    HF_REPO,
+                    "voice/datasets/wave12_graduation_deliver.jsonl",
+                    local_dir=str(args.work_dir / "hf_cache"),
+                )
+                for line in pathlib.Path(dlv).read_text("utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    for key in ("target", "draft", "prev"):
+                        txt = str(row.get(key, "")).strip()
+                        if len(txt) >= 8:
+                            focus_passages.append(txt)
+            except Exception as exc:
+                print(f"[focus WARN] wave12_graduation_deliver: {exc}", flush=True)
+            try:
+                tar_p = hf_hub_download(
+                    HF_REPO,
+                    "voice/datasets/chime_text_datasets_v13.tar.gz",
+                    local_dir=str(args.work_dir / "hf_cache"),
+                )
+                with tarfile.open(tar_p, "r:gz") as tf:
+                    for member in tf.getmembers():
+                        if not member.isfile() or not member.name.endswith((".jsonl", ".txt")):
+                            continue
+                        f = tf.extractfile(member)
+                        if f is None:
+                            continue
+                        raw_lines = f.read().decode("utf-8", errors="ignore").splitlines()
+                        for ln in raw_lines[:30_000]:
+                            ln = ln.strip()
+                            if not ln:
+                                continue
+                            if member.name.endswith(".jsonl"):
+                                try:
+                                    obj = json.loads(ln)
+                                except Exception:
+                                    continue
+                                for k in ("target", "text", "output", "clean", "zh", "sentence"):
+                                    v = obj.get(k)
+                                    if isinstance(v, str) and len(v.strip()) >= 8:
+                                        focus_passages.append(v.strip())
+                            elif len(ln) >= 8:
+                                focus_passages.append(ln)
+            except Exception as exc:
+                print(f"[focus WARN] chime_text_datasets_v13: {exc}", flush=True)
+            if focus_passages:
+                random.Random(args.seed).shuffle(focus_passages)
+                focus_blocks = pack_blocks(focus_passages, tok, seq_len=args.seq_len)
+                torch.save(focus_blocks, focus_path)
+                print(f"[pack] built bilingual focus blocks: {tuple(focus_blocks.shape)}", flush=True)
+            else:
+                focus_blocks = torch.empty((0, args.seq_len), dtype=train_blocks.dtype)
+        if int(focus_blocks.shape[0]) > 0:
+            # Mix ~40% bilingual spoken/engineering + ~60% general zero-contamination blocks
+            rep = max(1, int(train_blocks.shape[0] * 0.65) // max(1, int(focus_blocks.shape[0])))
+            train_blocks = torch.cat([train_blocks, focus_blocks.repeat(min(rep, 8), 1)], dim=0)
+            print(f"[pack] merged bilingual-focus train_blocks: {tuple(train_blocks.shape)}", flush=True)
     n_train = int(train_blocks.shape[0])
     assert n_train >= 1_000, f"train_blocks too small: {n_train}"
 
@@ -700,8 +779,13 @@ def main() -> None:
     )
     cfg.validate()
     student = ChimeIOS4LForCausalLM(cfg).to(device)
+    if args.warm_start is not None:
+        assert args.warm_start.is_file(), f"warm-start checkpoint not found: {args.warm_start}"
+        load_clean_state_dict(student, load_file(str(args.warm_start)))
+        print(f"[warm-start] loaded clean weights from {args.warm_start}", flush=True)
     attach_qat_wrappers(student, bits=4, group_size=64)
-    set_qat_enabled(student, False)  # Phase 1: clean BF16 distillation; Phase 2: 4-bit QAT
+    qat_start_step = int(args.steps * args.qat_start_frac)
+    set_qat_enabled(student, qat_start_step <= 0)  # Phase 1: BF16 KD; Phase 2 (or warm-start): QAT4
 
     snlm_c = nn.Parameter(torch.tensor(11.5, device=device, dtype=torch.float32))
     optimizer = torch.optim.AdamW(
@@ -757,7 +841,6 @@ def main() -> None:
             p_tot,
         )
 
-    qat_start_step = int(args.steps * args.qat_start_frac)
     print(
         f"=== [Chime-iOS-4L-Q4 Online 14B KD] GPU={torch.cuda.get_device_name(0)} "
         f"params={sum(p.numel() for p in student.parameters()):,} steps={args.steps} "
@@ -767,11 +850,35 @@ def main() -> None:
 
     best_val_nll = float("inf")
     best_metrics: Dict[str, object] = {}
+    if args.warm_start is not None:
+        base_nll, base_hom, base_zm, base_zs, base_p_ok, base_p_tot = eval_student()
+        print(
+            f"[BASELINE warm-start] val_nll={base_nll:.4f} val_hom={base_hom:.2f}% "
+            f"probes={base_p_ok}/{base_p_tot} logZ={base_zm:.4f}±{base_zs:.4f}",
+            flush=True,
+        )
+        best_val_nll = base_nll
+        cfg.snlm_log_z = round(base_zm, 4)
+        save_file(extract_clean_state_dict(student), str(args.out_dir / "model.safetensors"))
+        (args.out_dir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+        (args.out_dir / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
+        best_metrics = {
+            "step": 0,
+            "phase": "QAT4" if qat_start_step <= 0 else "BF16",
+            "val_nll": round(base_nll, 4),
+            "val_hom_pct": round(base_hom, 2),
+            "probes_passed": base_p_ok,
+            "probes_total": base_p_tot,
+            "log_z_mean": round(base_zm, 4),
+            "log_z_std": round(base_zs, 4),
+            "gpu": torch.cuda.get_device_name(0),
+            "elapsed_secs": 0.0,
+        }
     rng = torch.Generator(device="cpu").manual_seed(args.seed)
 
     student.train()
     for step in range(1, args.steps + 1):
-        if step == qat_start_step:
+        if step == qat_start_step and qat_start_step > 0:
             set_qat_enabled(student, True)
             print(f"[step {step}] enabled 4-bit group-64 STE QAT phase!", flush=True)
 
