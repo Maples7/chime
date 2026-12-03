@@ -31,5 +31,9 @@
   "rewrite_lora_version": "0.28.0-beta.1",
   "rewrite_lora_url": "https://github.com/tyrchen/chime/releases/download/v0.28.0-beta.1/chime-rewrite-lora-qwen3-1.7b-r16.zip",
   "rewrite_lora_sha256": "3755c14964641ab10a09faa5b48bd60f2e1f926aed6c4a4d047444482c1c41dd",
-  "rewrite_lora_bytes": 15998476
+  "rewrite_lora_bytes": 15998476,
+  "voice_pro_lora_version": "0.28.0-beta.1",
+  "voice_pro_lora_url": "https://github.com/tyrchen/chime/releases/download/v0.28.0-beta.1/chime-voice-pro-acoustic-enc-r24.zip",
+  "voice_pro_lora_sha256": "9d95bd934db8c9ef08858db1b39b178cd787867ace23328d2bd2a60e6f392926",
+  "voice_pro_lora_bytes": 2907602
 }
