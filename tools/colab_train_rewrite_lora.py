@@ -269,6 +269,26 @@ def attach_rewrite_loras(model: nn.Module, rank: int = 16, alpha: float = 32.0) 
     return attached
 
 
+def load_warm_start_lora(attached: Dict[str, LoraLinear], st_path: pathlib.Path, device: torch.device) -> int:
+    ws_sd = load_file(str(st_path))
+    ws_n = 0
+    with torch.no_grad():
+        for key, mod in attached.items():
+            ka = f"{key}.lora_A.weight"
+            kb = f"{key}.lora_B.weight"
+            if ka in ws_sd and kb in ws_sd:
+                ta = ws_sd[ka].to(device=device, dtype=torch.float32)
+                tb = ws_sd[kb].to(device=device, dtype=torch.float32)
+                assert ta.shape == mod.lora_A.shape and tb.shape == mod.lora_B.shape, (
+                    f"Shape mismatch on {key}: {ta.shape} vs {mod.lora_A.shape}, {tb.shape} vs {mod.lora_B.shape}"
+                )
+                mod.lora_A.copy_(ta)
+                mod.lora_B.copy_(tb)
+                ws_n += 1
+    assert ws_n == len(attached), f"Warm-start LoRA mismatch: {ws_n}/{len(attached)}"
+    return ws_n
+
+
 def export_rewrite_lora(
     attached: Dict[str, LoraLinear], out_dir: pathlib.Path, rank: int, alpha: float
 ) -> Tuple[pathlib.Path, pathlib.Path]:
@@ -507,19 +527,7 @@ def main() -> None:
         ws_p = pathlib.Path(
             hf_hub_download(HF_REPO, args.warm_start_hf_lora, local_dir=str(args.work_dir / "hf_cache"))
         )
-        ws_sd = load_file(str(ws_p))
-        ws_n = 0
-        with torch.no_grad():
-            for key, mod in attached.items():
-                ka, kb = f"{key}.lora_a", f"{key}.lora_b"
-                if ka in ws_sd and kb in ws_sd:
-                    # MLX LoRA convention stores lora_a [in, r], lora_b [r, out] -> transpose back to PyTorch [r, in], [out, r]
-                    ta = ws_sd[ka].to(device=device, dtype=torch.float32)
-                    tb = ws_sd[kb].to(device=device, dtype=torch.float32)
-                    mod.lora_A.copy_(ta.t() if ta.shape != mod.lora_A.shape else ta)
-                    mod.lora_B.copy_(tb.t() if tb.shape != mod.lora_B.shape else tb)
-                    ws_n += 1
-        assert ws_n == len(attached), f"Warm-start LoRA mismatch: {ws_n}/{len(attached)}"
+        ws_n = load_warm_start_lora(attached, ws_p, device)
         print(f"[Warm-Start LoRA] loaded {ws_n}/{len(attached)} modules from {args.warm_start_hf_lora}", flush=True)
 
     if args.voice_repair_jsonl is not None:
@@ -529,6 +537,10 @@ def main() -> None:
                 hf_hub_download(HF_REPO, "voice/datasets/v31_self_repair_14b.jsonl", local_dir=str(args.work_dir / "hf_cache"))
             )
         repair_rows = [json.loads(ln) for ln in rp.read_text("utf-8").splitlines() if ln.strip()]
+        # Upsample Wave 6 selected-text rewrite anchors (~20% of mix) so selected-text rewrite never drifts.
+        if len(pairs) > 0 and len(repair_rows) > len(pairs) * 3:
+            mult = min(4, max(1, len(repair_rows) // (len(pairs) * 3)))
+            pairs = pairs * mult
         n_rep = 0
         for r in repair_rows:
             d = str(r.get("draft", "")).strip()
