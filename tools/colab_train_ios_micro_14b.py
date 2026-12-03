@@ -618,6 +618,19 @@ def main() -> None:
         action="store_true",
         help="Mix HF chime_text_datasets_v13 + wave12 spoken/engineering bilingual lines into training blocks",
     )
+    ap.add_argument(
+        "--extra-jsonl",
+        type=pathlib.Path,
+        default=None,
+        help="Optional clean JSONL (e.g. t1_dev_combined.jsonl) to gently mix into train_blocks (Wave 8d)",
+    )
+    ap.add_argument(
+        "--extra-blocklist",
+        type=pathlib.Path,
+        default=None,
+        help="Holdout blocklist JSON used to strictly filter --extra-jsonl",
+    )
+    ap.add_argument("--extra-mix-frac", type=float, default=0.10, help="Target fraction of --extra-jsonl blocks (default 0.10)")
     ap.add_argument("--seed", type=int, default=2028)
     args = ap.parse_args()
 
@@ -746,6 +759,38 @@ def main() -> None:
             rep = max(1, int(train_blocks.shape[0] * 0.65) // max(1, int(focus_blocks.shape[0])))
             train_blocks = torch.cat([train_blocks, focus_blocks.repeat(min(rep, 8), 1)], dim=0)
             print(f"[pack] merged bilingual-focus train_blocks: {tuple(train_blocks.shape)}", flush=True)
+    if args.extra_jsonl is not None and args.extra_jsonl.is_file():
+        blocked_t: set[str] = set()
+        if args.extra_blocklist is not None and args.extra_blocklist.is_file():
+            bl = json.loads(args.extra_blocklist.read_text("utf-8"))
+            for t in bl.get("expected_texts", bl.get("texts", [])):
+                blocked_t.add(str(t).strip())
+            assert len(blocked_t) > 0, f"Empty blocklist {args.extra_blocklist}"
+        extra_passages: List[str] = []
+        for ln in args.extra_jsonl.read_text("utf-8").splitlines():
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            exp = row.get("expected")
+            if isinstance(exp, list) and exp:
+                txt = str(exp[0]).strip()
+            else:
+                txt = str(row.get("target") or row.get("text") or "").strip()
+            if len(txt) < 4 or (len(txt) >= 4 and txt in blocked_t):
+                continue
+            extra_passages.append(txt)
+        if extra_passages:
+            random.Random(args.seed + 7).shuffle(extra_passages)
+            ex_blocks = pack_blocks(extra_passages, tok, seq_len=args.seq_len)
+            if int(ex_blocks.shape[0]) > 0:
+                target_extra = int(train_blocks.shape[0] * args.extra_mix_frac / max(0.05, 1.0 - args.extra_mix_frac))
+                rep_ex = max(1, min(32, target_extra // int(ex_blocks.shape[0])))
+                train_blocks = torch.cat([train_blocks, ex_blocks.repeat(rep_ex, 1)], dim=0)
+                print(
+                    f"[pack] merged clean extra_jsonl ({len(extra_passages)} passages, {int(ex_blocks.shape[0])}x{rep_ex} blocks, "
+                    f"blocked={len(blocked_t)}) -> train_blocks={tuple(train_blocks.shape)}",
+                    flush=True,
+                )
     n_train = int(train_blocks.shape[0])
     assert n_train >= 1_000, f"train_blocks too small: {n_train}"
 
