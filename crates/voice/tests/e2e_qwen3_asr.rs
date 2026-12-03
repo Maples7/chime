@@ -468,6 +468,10 @@ fn gate5_edit_tagger_blood_test() {
             EditTagDecision::Append(s) => format!("[APPEND] {s}"),
             EditTagDecision::AbortNoop => "[NOOP]".to_string(),
             EditTagDecision::RewritePrev => "[REWRITE_PREV]".to_string(),
+            EditTagDecision::SemanticRepair {
+                fast_fallback,
+                score_milli,
+            } => format!("[SEMANTIC_REPAIR p={score_milli}m] {fast_fallback}"),
         };
         println!("[EDIT_TAG {name:15}] {ms:5.1}ms | {label}");
 
@@ -637,4 +641,171 @@ fn gate5_vad_and_lora_live_wav_bench() {
             tail_wavs.len(),
         );
     }
+}
+
+/// DES-372 Apple Silicon Metal Gate-5 end-to-end evaluation on the frozen 100-case multilingual
+/// spoken self-repair benchmark (`benchmarks/voice_self_repair_eval_100.jsonl`).
+#[test]
+#[ignore = "requires local edit_tagger v8 and Qwen3-1.7B-4bit rewrite weights"]
+#[allow(
+    clippy::similar_names,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
+)]
+fn des372_dual_channel_self_repair_gate5() {
+    use chime_voice::{BidirEditTagger, EditTagDecision};
+
+    #[derive(serde::Deserialize)]
+    struct EvalRow {
+        id: String,
+        lang: String,
+        need_repair: bool,
+        draft: String,
+        expected: String,
+        must_contain: Vec<String>,
+        must_not_contain: Vec<String>,
+    }
+
+    let tagger_dir = std::env::var("CHIME_VOICE_EDIT_TAGGER_DIR").unwrap_or_else(|_| {
+        format!(
+            "{}/Library/Application Support/Chime/voice-models/edit_tagger",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let rewrite_dir = std::env::var("CHIME_REWRITE_MODEL_DIR").unwrap_or_else(|_| {
+        format!(
+            "{}/Library/Application Support/Chime/rewrite-models/qwen3-1.7b-instruct-4bit-g64",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let eval_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/voice_self_repair_eval_100.jsonl");
+    let rows: Vec<EvalRow> = std::fs::read_to_string(&eval_path)
+        .expect("read voice_self_repair_eval_100.jsonl")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse eval row"))
+        .collect();
+
+    let tagger = BidirEditTagger::load_from_dir(Path::new(&tagger_dir)).expect("load edit_tagger");
+    let rewriter =
+        chime_rewrite::Qwen3RewriteModel::load(Path::new(&rewrite_dir)).expect("load rewrite 1.7B");
+
+    let mut router_tp = 0usize;
+    let mut router_fn = 0usize;
+    let mut router_fp = 0usize;
+    let mut router_tn = 0usize;
+    let mut e2e_pos_ok = 0usize;
+    let mut e2e_pos_tot = 0usize;
+    let mut e2e_neg_ok = 0usize;
+    let mut e2e_neg_tot = 0usize;
+    let mut fast_ms = Vec::new();
+    let mut slow_ms = Vec::new();
+
+    for row in &rows {
+        let t0 = Instant::now();
+        let decision = tagger
+            .edit_draft(&row.draft, &[], false)
+            .expect("edit_draft");
+        let f_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        fast_ms.push(f_ms);
+
+        let (routed, final_out) = match decision {
+            EditTagDecision::SemanticRepair {
+                fast_fallback,
+                score_milli,
+            } => {
+                let t1 = Instant::now();
+                let mut sampling = chime_rewrite::SamplingConfig::greedy();
+                sampling.max_tokens = Some(160);
+                let out = rewriter
+                    .generate_stream(
+                        &row.draft,
+                        chime_rewrite::VOICE_SELF_REPAIR_INSTRUCTION,
+                        &[],
+                        &sampling,
+                        |_| true,
+                    )
+                    .map_or(fast_fallback, |r| {
+                        chime_rewrite::strip_conversational_wrapper(&row.draft, &r.final_text)
+                    });
+                slow_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                let _ = score_milli;
+                (true, out)
+            }
+            EditTagDecision::Append(s) => (false, s),
+            EditTagDecision::AbortNoop => (false, String::new()),
+            EditTagDecision::RewritePrev => (false, row.draft.clone()),
+        };
+
+        if row.need_repair {
+            e2e_pos_tot += 1;
+            if routed {
+                router_tp += 1;
+            } else {
+                router_fn += 1;
+            }
+        } else {
+            e2e_neg_tot += 1;
+            if routed {
+                router_fp += 1;
+            } else {
+                router_tn += 1;
+            }
+        }
+
+        let lower = final_out.to_lowercase();
+        let ok_c = row
+            .must_contain
+            .iter()
+            .all(|k| lower.contains(&k.to_lowercase()));
+        let ok_nc = row
+            .must_not_contain
+            .iter()
+            .all(|k| !lower.contains(&k.to_lowercase()));
+        let ok = ok_c && ok_nc && !final_out.trim().is_empty();
+        if row.need_repair {
+            if ok {
+                e2e_pos_ok += 1;
+            } else {
+                println!(
+                    "[MISS POS {:7} {} routed={}] draft={:?} -> out={:?} (exp={:?})",
+                    row.id, row.lang, routed, row.draft, final_out, row.expected
+                );
+            }
+        } else if ok {
+            e2e_neg_ok += 1;
+        } else {
+            println!(
+                "[MISS NEG {:7} {} routed={}] draft={:?} -> out={:?}",
+                row.id, row.lang, routed, row.draft, final_out
+            );
+        }
+    }
+
+    fast_ms.sort_by(f64::total_cmp);
+    slow_ms.sort_by(f64::total_cmp);
+    let fast_p50 = fast_ms.get(fast_ms.len() / 2).copied().unwrap_or(0.0);
+    let slow_p50 = slow_ms.get(slow_ms.len() / 2).copied().unwrap_or(0.0);
+    println!(
+        "\n=== DES-372 Apple Silicon Metal Gate-5 (100 blind cases) ===\nRouter: recall={}/{} \
+         ({:.1}%), FPR={}/{} ({:.1}%)\nEnd-to-End: pos={}/{} ({:.1}%), neg={}/{} ({:.1}%), \
+         total={}/100\nLatency: fast_p50={:.1}ms, slow_p50={:.1}ms (triggered={})",
+        router_tp,
+        router_tp + router_fn,
+        100.0 * router_tp as f64 / (router_tp + router_fn).max(1) as f64,
+        router_fp,
+        router_fp + router_tn,
+        100.0 * router_fp as f64 / (router_fp + router_tn).max(1) as f64,
+        e2e_pos_ok,
+        e2e_pos_tot,
+        100.0 * e2e_pos_ok as f64 / e2e_pos_tot.max(1) as f64,
+        e2e_neg_ok,
+        e2e_neg_tot,
+        100.0 * e2e_neg_ok as f64 / e2e_neg_tot.max(1) as f64,
+        e2e_pos_ok + e2e_neg_ok,
+        fast_p50,
+        slow_p50,
+        slow_ms.len(),
+    );
 }

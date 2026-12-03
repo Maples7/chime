@@ -6,6 +6,7 @@
 //! - Consecutive dictations within the warm window reuse resident weights with ~0 ms load time.
 
 use std::{
+    cell::RefCell,
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -22,7 +23,10 @@ use chime_lexicon::CompiledDict;
 use crate::{
     VoiceError, VoiceOutputStyle,
     deliver_hygiene::{clean_deliver_residual_artifacts, strip_rolling_chunk_mid_phrase_period},
-    edit_tagger::{BidirEditTagger, EditTagDecision, normalize_script_punctuation_and_spacing},
+    edit_tagger::{
+        BidirEditTagger, EditTagDecision, normalize_script_punctuation_and_spacing,
+        strip_cjk_inter_char_spaces,
+    },
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
     model::{PreviewCancel, Qwen3AsrEngine, StreamCache},
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex},
@@ -1338,12 +1342,78 @@ fn repair_doubled_letter_english_typos(
 }
 
 fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) -> String {
-    let pack_fixed = utt.pack_rag.apply_exact_phonetic_repairs(raw);
+    let no_cjk_spaces = strip_cjk_inter_char_spaces(raw);
+    let pack_fixed = utt.pack_rag.apply_exact_phonetic_repairs(&no_cjk_spaces);
     let spell_fixed = match utt.en_dict.as_deref() {
         Some(dict) => repair_doubled_letter_english_typos(&pack_fixed, dict, rag_hits),
         None => pack_fixed,
     };
     normalize_script_punctuation_and_spacing(&spell_fixed)
+}
+
+#[derive(Default)]
+struct LazySemanticRepairModel {
+    attempted_load: bool,
+    model: Option<chime_rewrite::Qwen3RewriteModel>,
+}
+
+fn discover_rewrite_model_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(env_dir) = std::env::var("CHIME_REWRITE_MODEL_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(env_dir));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let base = PathBuf::from(home).join("Library/Application Support/Chime/rewrite-models");
+        candidates.push(base.join("qwen3-1.7b-instruct-4bit-g64"));
+        candidates.push(base.join("qwen3-1.7b-4bit"));
+    }
+    candidates
+        .into_iter()
+        .find(|d| d.join("config.json").is_file() && d.join("tokenizer.json").is_file())
+}
+
+fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<String> {
+    thread_local! {
+        static ENGINE: RefCell<LazySemanticRepairModel> = RefCell::new(LazySemanticRepairModel::default());
+    }
+    ENGINE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if !guard.attempted_load {
+            guard.attempted_load = true;
+            if let Some(dir) = discover_rewrite_model_dir() {
+                guard.model = chime_rewrite::Qwen3RewriteModel::load(&dir).ok();
+            }
+        }
+        let model = guard.model.as_ref()?;
+        let instruction = if rag_hits.is_empty() {
+            chime_rewrite::VOICE_SELF_REPAIR_INSTRUCTION.to_string()
+        } else {
+            format!(
+                "{}\nPreferred domain spellings if relevant: {}",
+                chime_rewrite::VOICE_SELF_REPAIR_INSTRUCTION,
+                rag_hits.join(", ")
+            )
+        };
+        let mut sampling = chime_rewrite::SamplingConfig::greedy();
+        sampling.max_tokens = Some(220);
+        let res = model
+            .generate_stream(draft, &instruction, &[], &sampling, |_| true)
+            .ok()?;
+        let cleaned = chime_rewrite::strip_conversational_wrapper(draft, &res.final_text);
+        let trimmed = cleaned.trim();
+        let draft_chars = draft.trim().chars().count();
+        let out_chars = trimmed.chars().count();
+        if trimmed.is_empty()
+            || draft_chars == 0
+            || out_chars * 5 < draft_chars
+            || out_chars * 100 > draft_chars * 140 + 16
+        {
+            return None;
+        }
+        Some(trimmed.to_string())
+    })
 }
 
 fn try_edit_tagger_pass2(
@@ -1420,6 +1490,38 @@ fn try_edit_tagger_pass2(
             })
         }
         EditTagDecision::RewritePrev => None,
+        EditTagDecision::SemanticRepair {
+            fast_fallback,
+            score_milli,
+        } => {
+            if let Some(repaired) = run_semantic_repair_slow_channel(draft, rag_hits) {
+                let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let final_text = finalize_pass2_text(utt, rag_hits, &repaired);
+                return Some(DeliverPass2Outcome {
+                    text: final_text,
+                    replace_prev: false,
+                    noop: false,
+                    rag_hits: rag_hits.to_vec(),
+                    pass2_raw: format!("[SEMANTIC_REPAIR p={score_milli}m]{repaired}"),
+                    pass2_ms: total_ms,
+                    noop_guarded: false,
+                    guard_reason: "semantic_repair_slow_path",
+                    post_guard_text: repaired,
+                });
+            }
+            let final_text = finalize_pass2_text(utt, rag_hits, &fast_fallback);
+            Some(DeliverPass2Outcome {
+                text: final_text,
+                replace_prev: false,
+                noop: false,
+                rag_hits: rag_hits.to_vec(),
+                pass2_raw: format!("[EDIT_TAG][REPAIR_FALLBACK p={score_milli}m]{fast_fallback}"),
+                pass2_ms,
+                noop_guarded: false,
+                guard_reason: "semantic_repair_fallback_fast",
+                post_guard_text: fast_fallback,
+            })
+        }
     }
 }
 

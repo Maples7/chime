@@ -27,8 +27,8 @@ pub use model::{
     RewriteTokenizer, SamplingConfig,
 };
 pub use prompt::{
-    FollowUpTurn, REWRITE_SYSTEM_PROMPT, build_qwen3_chatml_prompt, compute_max_tokens,
-    has_repetition_loop, strip_conversational_wrapper,
+    FollowUpTurn, REWRITE_SYSTEM_PROMPT, VOICE_SELF_REPAIR_INSTRUCTION, build_qwen3_chatml_prompt,
+    compute_max_tokens, has_repetition_loop, strip_conversational_wrapper,
 };
 pub use worker::{
     DEFAULT_IDLE_EXIT_SECS, InboundRewriteCommand, OutboundRewriteEvent, run_worker_main,

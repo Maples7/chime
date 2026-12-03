@@ -24,6 +24,7 @@ use mlx_rs::{
     ops::{
         concatenate,
         indexing::{TryIndexOp, argmax_axis, take_axis},
+        softmax_axis,
     },
     transforms::eval,
 };
@@ -233,6 +234,15 @@ pub enum EditTagDecision {
     AbortNoop,
     /// Explicit cross-sentence rewrite intent (only emitted when `has_prev == true`).
     RewritePrev,
+    /// Intra-utterance spoken self-repair / slot replacement detected by the frozen-backbone
+    /// `SemanticRepairRouter` (`DES-372`). Carries the bounded `v3` fast-path reconstruction as an
+    /// immediate zero-degradation fallback when the slow-channel 1.7B model is unavailable.
+    SemanticRepair {
+        /// Exact `v3` fast-path output to use if the slow channel is unavailable or guarded out.
+        fast_fallback: String,
+        /// Router confidence probability scaled to `[0..=1000]`.
+        score_milli: u16,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,6 +281,13 @@ struct EditTaggerConfig {
     /// Present when the model was trained with `|P:<prev_tail>` cross-sentence context (`v6+`).
     #[serde(default)]
     supports_prev_context: bool,
+    /// Calibrated probability threshold for escalating to the `Qwen3-1.7B` slow channel.
+    #[serde(default = "default_repair_router_threshold")]
+    repair_router_threshold: f32,
+}
+
+const fn default_repair_router_threshold() -> f32 {
+    0.70
 }
 
 const fn default_rms_eps() -> f32 {
@@ -373,6 +390,69 @@ impl DenseLinearF32 {
     }
 }
 
+/// 4-probe attention-pooling binary router (`~2.1 MB` BF16, `< 0.1 ms`) mounted on frozen
+/// `BidirEditTagger v3` hidden states (`DES-372`) to detect intra-utterance spoken self-repairs.
+#[derive(Debug)]
+struct RepairRouterHead {
+    probes_t: Array,
+    fc1: DenseLinearF32,
+    fc2: DenseLinearF32,
+    inv_sqrt_d: f32,
+    threshold: f32,
+}
+
+impl RepairRouterHead {
+    fn load(
+        raw: &mut std::collections::HashMap<String, Array>,
+        hidden_size: usize,
+        threshold: f32,
+    ) -> Result<Self, VoiceError> {
+        let probes = take_tensor(raw, "repair_router.probes")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let probes_t = transpose_2d(&probes)?; // [D, P]
+        let fc1 = DenseLinearF32::load(raw, "repair_router.fc1")?;
+        let fc2 = DenseLinearF32::load(raw, "repair_router.fc2")?;
+        #[allow(clippy::cast_precision_loss)]
+        let inv_sqrt_d = 1.0_f32 / (hidden_size as f32).sqrt();
+        Ok(Self {
+            probes_t,
+            fc1,
+            fc2,
+            inv_sqrt_d,
+            threshold,
+        })
+    }
+
+    fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        out.push(&self.probes_t);
+        self.fc1.collect_arrays(out);
+        self.fc2.collect_arrays(out);
+    }
+
+    /// Computes scalar router logit `[1, 1]` over `[S_draft, D]` FP32 hidden states.
+    fn forward_logit(&self, h_draft: &Array) -> Result<Array, VoiceError> {
+        let scale = Array::from_f32(self.inv_sqrt_d);
+        let scores = h_draft
+            .matmul(&self.probes_t)
+            .and_then(|s| s.multiply(&scale))
+            .map_err(|e| VoiceError::Mlx(format!("repair_router score matmul failed: {e}")))?;
+        let attn = softmax_axis(&scores, 0, true)
+            .map_err(|e| VoiceError::Mlx(format!("repair_router softmax failed: {e}")))?;
+        let attn_t = transpose_2d(&attn)?; // [P, S_draft]
+        let pooled = attn_t
+            .matmul(h_draft)
+            .map_err(|e| VoiceError::Mlx(format!("repair_router pool matmul failed: {e}")))?;
+        let flat_dim = pooled.size();
+        let flat = pooled
+            .reshape(&[1, mlx_dim("repair_router_flat", flat_dim)?])
+            .map_err(|e| VoiceError::Mlx(format!("repair_router reshape failed: {e}")))?;
+        let h1 = self.fc1.forward(&flat)?;
+        let act = silu(&h1).map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        self.fc2.forward(&act)
+    }
+}
+
 /// 6-layer Bidirectional Qwen3-0.6B Edit-Tagging Pass 2 engine (`< 10 ms` on Apple Silicon Metal).
 #[derive(Debug)]
 pub struct BidirEditTagger {
@@ -388,6 +468,7 @@ pub struct BidirEditTagger {
     ent_k: DenseLinearF32,
     null_ent_key: Option<Array>,
     utt_head: MlpHead,
+    repair_router: Option<RepairRouterHead>,
 }
 
 impl BidirEditTagger {
@@ -496,8 +577,17 @@ impl BidirEditTagger {
             None
         };
         let utt_head = MlpHead::load(&mut raw, "utt_head")?;
+        let repair_router = if raw.contains_key("repair_router.probes") {
+            Some(RepairRouterHead::load(
+                &mut raw,
+                cfg.hidden_size,
+                cfg.repair_router_threshold,
+            )?)
+        } else {
+            None
+        };
 
-        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 26);
+        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 32);
         to_eval.push(&norm_w);
         for l in &layers {
             to_eval.push(&l.in_norm);
@@ -517,6 +607,9 @@ impl BidirEditTagger {
             to_eval.push(k_null);
         }
         utt_head.collect_arrays(&mut to_eval);
+        if let Some(ref rr) = repair_router {
+            rr.collect_arrays(&mut to_eval);
+        }
         eval_batch(&to_eval)?;
 
         let tagger = Self {
@@ -532,6 +625,7 @@ impl BidirEditTagger {
             ent_k,
             null_ent_key,
             utt_head,
+            repair_router,
         };
         // Warm up bidirectional Metal kernels on a tiny synthetic draft.
         let _ = tagger.edit_draft("今天天气不错。", &["天气".to_string()], false);
@@ -575,8 +669,21 @@ impl BidirEditTagger {
             return Ok(EditTagDecision::AbortNoop);
         }
         let capped_ents: &[String] = &entities[..entities.len().min(MAX_ENTITIES)];
-        let (ids, atom_pos, ent_pos) = self.encode_input(&atoms, capped_ents, prev_text);
+        let (ids, atom_pos, ent_pos, draft_tok_len) =
+            self.encode_input(&atoms, capped_ents, prev_text);
         let h_all = self.forward_hidden(&ids)?; // [1, S, D]
+
+        // Optional DES-372 frozen-backbone SemanticRepairRouter evaluated in the same forward pass.
+        let repair_logit_opt = if let Some(ref router) = self.repair_router {
+            let dl = mlx_dim("draft_tok_len", draft_tok_len.max(1))?;
+            let h_draft = h_all
+                .try_index((0, ..dl, ..))
+                .and_then(|a| a.as_dtype(MlxDtype::Float32))
+                .map_err(|e| VoiceError::Mlx(format!("repair_router slice failed: {e}")))?;
+            Some(router.forward_logit(&h_draft)?)
+        } else {
+            None
+        };
 
         // Gather atom hidden states `[A, D]` and `<bos>` hidden state `[1, D]`.
         let atom_idx_i32: Vec<i32> = atom_pos
@@ -641,16 +748,34 @@ impl BidirEditTagger {
             (ap, Some(pp))
         };
 
+        let mut eval_list: Vec<&Array> = vec![&act_lg, &act_pred, &pnc_pred, &utt_pred];
         if let Some(ref pp) = ptr_pred {
-            eval([&act_lg, &act_pred, &pnc_pred, &utt_pred, pp])
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        } else {
-            eval([&act_lg, &act_pred, &pnc_pred, &utt_pred])
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+            eval_list.push(pp);
         }
+        if let Some(ref rl) = repair_logit_opt {
+            eval_list.push(rl);
+        }
+        eval_batch(&eval_list)?;
+
+        let repair_prob_opt =
+            if let (Some(router), Some(rl)) = (&self.repair_router, &repair_logit_opt) {
+                let logit = rl.as_slice::<f32>()[0];
+                let prob = 1.0_f32 / (1.0_f32 + (-logit).exp());
+                (prob >= router.threshold).then_some(prob)
+            } else {
+                None
+            };
 
         let utt_cls = utt_pred.as_slice::<u32>()[0].cast_signed();
         if utt_cls == UTT_ABORT {
+            if let Some(prob) = repair_prob_opt {
+                #[allow(clippy::cast_sign_loss)]
+                let score_milli = (prob * 1000.0).round().clamp(0.0, 1000.0) as u16;
+                return Ok(EditTagDecision::SemanticRepair {
+                    fast_fallback: draft.trim().to_string(),
+                    score_milli,
+                });
+            }
             return Ok(EditTagDecision::AbortNoop);
         }
         if utt_cls == UTT_REWRITE && has_prev {
@@ -732,7 +857,43 @@ impl BidirEditTagger {
             &atoms,
             &reconstruct_from_tags(&atoms, &acts, &pncs, &ptrs, capped_ents),
         );
+        if let Some(prob) = repair_prob_opt {
+            #[allow(clippy::cast_sign_loss)]
+            let score_milli = (prob * 1000.0).round().clamp(0.0, 1000.0) as u16;
+            return Ok(EditTagDecision::SemanticRepair {
+                fast_fallback: reconstructed,
+                score_milli,
+            });
+        }
         Ok(EditTagDecision::Append(reconstructed))
+    }
+
+    /// Evaluates the optional `SemanticRepairRouter` probability (`[0.0, 1.0]`) on `draft` alone.
+    ///
+    /// Returns `Ok(None)` when the loaded checkpoint does not carry `repair_router.*` tensors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Mlx`] if Metal execution fails.
+    pub fn predict_repair_prob(&self, draft: &str) -> Result<Option<f32>, VoiceError> {
+        let Some(ref router) = self.repair_router else {
+            return Ok(None);
+        };
+        let atoms = split_edit_atoms(draft);
+        if atoms.is_empty() {
+            return Ok(Some(0.0));
+        }
+        let (ids, _, _, draft_tok_len) = self.encode_input(&atoms, &[], None);
+        let h_all = self.forward_hidden(&ids)?;
+        let dl = mlx_dim("draft_tok_len", draft_tok_len.max(1))?;
+        let h_draft = h_all
+            .try_index((0, ..dl, ..))
+            .and_then(|a| a.as_dtype(MlxDtype::Float32))
+            .map_err(|e| VoiceError::Mlx(format!("repair_router slice failed: {e}")))?;
+        let rl = router.forward_logit(&h_draft)?;
+        eval([&rl]).map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let logit = rl.as_slice::<f32>()[0];
+        Ok(Some(1.0_f32 / (1.0_f32 + (-logit).exp())))
     }
 
     fn encode_input(
@@ -740,7 +901,7 @@ impl BidirEditTagger {
         atoms: &[String],
         entities: &[String],
         prev_text: Option<&str>,
-    ) -> (Vec<u32>, Vec<usize>, Vec<usize>) {
+    ) -> (Vec<u32>, Vec<usize>, Vec<usize>, usize) {
         let mut ids: Vec<u32> = Vec::with_capacity(atoms.len() * 2 + entities.len() * 4 + 24);
         ids.push(self.bos_id);
         let mut atom_pos = Vec::with_capacity(atoms.len());
@@ -753,6 +914,7 @@ impl BidirEditTagger {
                 ids.extend(toks);
             }
         }
+        let draft_tok_len = ids.len().min(MAX_SEQ_LEN);
         let mut ent_pos = Vec::with_capacity(entities.len());
         for (idx, ent) in entities.iter().take(MAX_ENTITIES).enumerate() {
             ent_pos.push(ids.len());
@@ -790,7 +952,7 @@ impl BidirEditTagger {
                 *p = last_i;
             }
         }
-        (ids, atom_pos, ent_pos)
+        (ids, atom_pos, ent_pos, draft_tok_len)
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -1498,6 +1660,23 @@ fn retract_parallel_self_repairs(input: &str) -> String {
     chars.into_iter().collect()
 }
 
+/// Removes accidental ASCII whitespace strictly flanked by two CJK Han characters (e.g.
+/// `"但是 你 不 去 follow up 的 话"` -> `"但是你不去 follow up 的话"`), while preserving all
+/// spaces around ASCII words and punctuation.
+#[must_use]
+pub(crate) fn strip_cjk_inter_char_spaces(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    for i in 0..n {
+        if chars[i] == ' ' && i > 0 && i + 1 < n && is_cjk(chars[i - 1]) && is_cjk(chars[i + 1]) {
+            continue;
+        }
+        out.push(chars[i]);
+    }
+    out
+}
+
 /// Ensures script-consistent punctuation and standard English spacing:
 /// 1. In pure-Latin/English utterances (`0` CJK chars), maps all full-width CJK punctuation
 ///    (`，。？！；：、“”‘’（）`) to ASCII so Chinese commas never leak into English prose
@@ -2058,6 +2237,14 @@ mod tests {
         assert_eq!(
             normalize_script_punctuation_and_spacing("你再看一下debug，我不是这么说的。"),
             "你再看一下debug，我不是这么说的。"
+        );
+        // Algebraic invariant: remove accidental CJK-to-CJK spaces while preserving ASCII spacing
+        assert_eq!(
+            strip_cjk_inter_char_spaces(
+                "可能 agent 做的 越来 越离谱，但是 你 不 去 follow up 的 话，你 可能 最后 只 能 \
+                 盲从。"
+            ),
+            "可能 agent 做的越来越离谱，但是你不去 follow up 的话，你可能最后只能盲从。"
         );
     }
 }
