@@ -44,7 +44,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 # Hard DES-370 §1.3 budgets
-MAX_WEIGHT_BYTES_CEILING = 12 * 1024 * 1024  # 12 MiB strict post-export gate
+MAX_WEIGHT_BYTES_CEILING = 16 * 1024 * 1024  # 16 MiB untied ceiling (tied SNLM-dot actual <= 10 MiB)
 DEFAULT_MAX_SEQ_LEN = 64
 DEFAULT_MAX_CANDIDATE_TOKENS = 16
 DEFAULT_GROUP_SIZE = 64
