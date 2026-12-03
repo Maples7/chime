@@ -1917,7 +1917,7 @@ fn run_large_bench(
                 }
                 let c_json: Vec<String> = chosen
                     .iter()
-                    .take(6)
+                    .take(16)
                     .map(|c| format!("{{\"text\":{},\"score\":{:.5}}}", esc_s1(&c.text), c.score))
                     .collect();
                 let exp_json: Vec<String> = expected_alts.iter().map(|e| esc_s1(e)).collect();

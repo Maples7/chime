@@ -20,12 +20,15 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
     /// Darwin notification posted by `MicroModelStore` when the micro model is installed or deleted.
     public static let modelChangedNotificationName = "group.app.tyrchen.chime.microModelChanged"
 
-    /// Hard DES-370 §1.3 execution limits (single-dispatch `[6, 48]` stateless ANE SNLM-dot).
-    public static let maxCandidates: Int = 6
+    /// Hard DES-370 §1.3 / RES-150 Wave 11 execution limits:
+    /// fixed `[6, 48]` stateless ANE SNLM-dot chunks (`0.8 ms` each), scoring up to Top-12
+    /// Stage-1 candidates (`~1.58 ms` total, unlocking `+4.76%` Stage-1 recall ceiling).
+    public static let aneBatchSize: Int = 6
+    public static let maxCandidates: Int = 12
     public static let maxSequenceLength: Int = 48
     public static let maxLeftContextTokens: Int = 16
     public static let maxScoredTokensPerCandidate: Int = maxSequenceLength - maxLeftContextTokens - 1
-    public static let stage1ScoreWeight: Float = 1.5
+    public static let stage1ScoreWeight: Float = 2.5
     public static let minimumAvailableMemoryBytes: UInt64 = 24 * 1024 * 1024
     public static let compiledModelFilename = "ChimeIOS4L.mlmodelc"
     public static let vocabFilename = "vocab.json"
@@ -218,78 +221,87 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
         }
         let prefixLen = prefixTokens.count
 
-        // Pack all <= 6 candidates into ONE `[6, 48]` Int32 batch for single-dispatch ANE scoring!
+        // Reuse ONE `[6, 48]` Int32 buffer across `1..2` ANE chunks (`<= 12` candidates, `<= 1.6 ms`).
         guard let inputIDs = try? MLMultiArray(
-            shape: [NSNumber(value: Self.maxCandidates), NSNumber(value: Self.maxSequenceLength)],
+            shape: [NSNumber(value: Self.aneBatchSize), NSNumber(value: Self.maxSequenceLength)],
             dataType: .int32
         ) else {
             return nil
         }
         let idPtr = inputIDs.dataPointer.assumingMemoryBound(to: Int32.self)
-        let totalCells = Self.maxCandidates * Self.maxSequenceLength
-        for i in 0..<totalCells {
-            idPtr[i] = 0
-        }
-
-        var candSpans: [(start: Int, end: Int)] = []
-        candSpans.reserveCapacity(topKCount)
+        let totalCells = Self.aneBatchSize * Self.maxSequenceLength
         let maxCandLen = Self.maxSequenceLength - prefixLen
-
-        for (row, text) in topCandidates.enumerated() {
-            let rowBase = row * Self.maxSequenceLength
-            for i in 0..<prefixLen {
-                idPtr[rowBase + i] = prefixTokens[i]
-            }
-            let cIDs = loadedVocab.encode(text)
-            let useLen = min(cIDs.count, maxCandLen)
-            for j in 0..<useLen {
-                idPtr[rowBase + prefixLen + j] = cIDs[j]
-            }
-            // Output index `t` scores token at `input_ids[t + 1]`.
-            candSpans.append((start: prefixLen - 1, end: prefixLen + useLen - 1))
-        }
-
-        guard isRequestCurrent(generation: generation, expectedEpoch: expectedEpoch),
-              Self.hasSufficientMemory()
-        else {
-            if !Self.hasSufficientMemory() {
-                unloadLockedOnWorkerQueue()
-            }
-            return nil
-        }
-
-        // Single `~0.9 ms` ANE dispatch returning `[6, 47] fp16` (`564 bytes`) SNLM log-probs!
-        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
-            "input_ids": MLFeatureValue(multiArray: inputIDs),
-        ]),
-            let output = try? loadedModel.prediction(from: provider),
-            let tokenLogProbs = output.featureValue(for: "token_logprobs")?.multiArrayValue
-        else {
-            return nil
-        }
-
         let outCols = Self.maxSequenceLength - 1
+
         var scored: [(index: Int, score: Float)] = []
         scored.reserveCapacity(topKCount)
 
-        for idx in 0..<topKCount {
-            let span = candSpans[idx]
-            guard span.end > span.start else {
-                scored.append((idx, -1e9))
-                continue
+        var chunkStart = 0
+        while chunkStart < topKCount {
+            guard isRequestCurrent(generation: generation, expectedEpoch: expectedEpoch),
+                  Self.hasSufficientMemory()
+            else {
+                if !Self.hasSufficientMemory() {
+                    unloadLockedOnWorkerQueue()
+                }
+                return nil
             }
-            let aneSum = Self.sumRowSpan(
-                array: tokenLogProbs,
-                row: idx,
-                cols: outCols,
-                startCol: span.start,
-                endCol: span.end
-            )
-            // Combine ANE SNLM log-prob with Stage-1 lattice/channel score when provided.
-            let stage1Prior: Float = idx < stage1Scores.count
-                ? (Self.stage1ScoreWeight * stage1Scores[idx])
-                : (-0.05 * Float(idx))
-            scored.append((idx, aneSum + stage1Prior))
+
+            let chunkEnd = min(chunkStart + Self.aneBatchSize, topKCount)
+            for i in 0..<totalCells {
+                idPtr[i] = loadedVocab.bosTokenID
+            }
+
+            var candSpans: [(start: Int, end: Int)] = []
+            candSpans.reserveCapacity(chunkEnd - chunkStart)
+
+            for idx in chunkStart..<chunkEnd {
+                let row = idx - chunkStart
+                let rowBase = row * Self.maxSequenceLength
+                for i in 0..<prefixLen {
+                    idPtr[rowBase + i] = prefixTokens[i]
+                }
+                let cIDs = loadedVocab.encode(topCandidates[idx])
+                let useLen = min(cIDs.count, maxCandLen)
+                for j in 0..<useLen {
+                    idPtr[rowBase + prefixLen + j] = cIDs[j]
+                }
+                // Output index `t` scores token at `input_ids[t + 1]`.
+                candSpans.append((start: prefixLen - 1, end: prefixLen + useLen - 1))
+            }
+
+            // Single `~0.8 ms` ANE dispatch returning `[6, 47] fp16` (`564 bytes`) SNLM log-probs!
+            guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
+                "input_ids": MLFeatureValue(multiArray: inputIDs),
+            ]),
+                let output = try? loadedModel.prediction(from: provider),
+                let tokenLogProbs = output.featureValue(for: "token_logprobs")?.multiArrayValue
+            else {
+                return nil
+            }
+
+            for idx in chunkStart..<chunkEnd {
+                let row = idx - chunkStart
+                let span = candSpans[row]
+                guard span.end > span.start else {
+                    scored.append((idx, -1e9))
+                    continue
+                }
+                let aneSum = Self.sumRowSpan(
+                    array: tokenLogProbs,
+                    row: row,
+                    cols: outCols,
+                    startCol: span.start,
+                    endCol: span.end
+                )
+                // Combine ANE SNLM log-prob with Stage-1 lattice/channel score when provided.
+                let stage1Prior: Float = idx < stage1Scores.count
+                    ? (Self.stage1ScoreWeight * stage1Scores[idx])
+                    : (-0.05 * Float(idx))
+                scored.append((idx, aneSum + stage1Prior))
+            }
+
+            chunkStart = chunkEnd
         }
 
         let sortedTop = scored.sorted { lhs, rhs in
