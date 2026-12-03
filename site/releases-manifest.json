@@ -27,5 +27,9 @@
   "micro_model_version": "0.28.0-beta.1",
   "micro_pack_url": "https://github.com/tyrchen/chime/releases/download/v0.28.0-beta.1/chime-ios-micro-snlm-4l-q4.zip",
   "micro_pack_sha256": "01096e2158ef91c975356aa2dde5990b75e3d256677d680e2d6dafbc529ac6dc",
-  "micro_pack_bytes": 6055877
+  "micro_pack_bytes": 6055877,
+  "rewrite_lora_version": "0.28.0-beta.1",
+  "rewrite_lora_url": "https://github.com/tyrchen/chime/releases/download/v0.28.0-beta.1/chime-rewrite-lora-qwen3-1.7b-r16.zip",
+  "rewrite_lora_sha256": "3755c14964641ab10a09faa5b48bd60f2e1f926aed6c4a4d047444482c1c41dd",
+  "rewrite_lora_bytes": 15998476
 }

@@ -478,7 +478,14 @@ def push_to_hf_hub(out_dir: pathlib.Path, hf_subdir: str) -> None:
     from huggingface_hub import HfApi
 
     api = HfApi()
-    for fname in ("config.json", "vocab.json", "model.safetensors", "training_summary.json"):
+    for fname in (
+        "config.json",
+        "vocab.json",
+        "model.safetensors",
+        "training_summary.json",
+        "model_final.safetensors",
+        "final_summary.json",
+    ):
         fpath = out_dir / fname
         if fpath.is_file():
             remote = f"{hf_subdir.rstrip('/')}/{fname}"
@@ -590,6 +597,7 @@ def main() -> None:
     ap.add_argument("--corpus-chars", type=int, default=80_000_000)
     ap.add_argument("--seq-len", type=int, default=64)
     ap.add_argument("--steps", type=int, default=6_000)
+    ap.add_argument("--num-layers", type=int, default=4, help="Student transformer layer count (4 or 6)")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lr", type=float, default=6e-4)
@@ -769,7 +777,7 @@ def main() -> None:
     # 4. Initialize Chime-iOS-4L student (12.59M tied params) with QAT wrappers
     cfg = ChimeIOS4LConfig(
         hidden_size=384,
-        num_hidden_layers=4,
+        num_hidden_layers=args.num_layers,
         num_attention_heads=6,
         num_key_value_heads=2,
         head_dim=64,
@@ -787,7 +795,20 @@ def main() -> None:
     qat_start_step = int(args.steps * args.qat_start_frac)
     set_qat_enabled(student, qat_start_step <= 0)  # Phase 1: BF16 KD; Phase 2 (or warm-start): QAT4
 
-    snlm_c = nn.Parameter(torch.tensor(11.5, device=device, dtype=torch.float32))
+    init_log_z = 11.5
+    if args.warm_start is not None:
+        for meta_name, key in (("config.json", "snlm_log_z"), ("training_summary.json", "log_z_mean")):
+            mp = args.warm_start.parent / meta_name
+            if mp.is_file():
+                try:
+                    val = json.loads(mp.read_text("utf-8")).get(key)
+                    if val is not None:
+                        init_log_z = float(val)
+                        break
+                except Exception:
+                    pass
+    snlm_c = nn.Parameter(torch.tensor(init_log_z, device=device, dtype=torch.float32))
+    print(f"[snlm] initialized snlm_c={init_log_z:.4f}", flush=True)
     optimizer = torch.optim.AdamW(
         [
             {"params": [p for n, p in student.named_parameters() if p.ndim >= 2], "lr": args.lr, "weight_decay": 0.01},
@@ -973,6 +994,33 @@ def main() -> None:
                     json.dumps(best_metrics, indent=2, ensure_ascii=False), encoding="utf-8"
                 )
                 print(f"  -> saved best checkpoint ({phase}) val_nll={val_nll:.4f}", flush=True)
+
+    # Also save final checkpoint (especially valuable for warm-start domain refinement where
+    # spoken/bilingual probes & val_hom jump even if general-prose val_nll shifts by ~0.001)
+    fin_nll, fin_hom, fin_zm, fin_zs, fin_p_ok, fin_p_tot = eval_student()
+    cfg_fin = ChimeIOS4LConfig(**cfg.to_dict())
+    cfg_fin.snlm_log_z = round(fin_zm, 4)
+    save_file(extract_clean_state_dict(student), str(args.out_dir / "model_final.safetensors"))
+    (args.out_dir / "final_summary.json").write_text(
+        json.dumps(
+            {
+                "step": args.steps,
+                "val_nll": round(fin_nll, 4),
+                "val_hom_pct": round(fin_hom, 2),
+                "probes_passed": fin_p_ok,
+                "probes_total": fin_p_tot,
+                "log_z_mean": round(fin_zm, 4),
+                "log_z_std": round(fin_zs, 4),
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    print(
+        f"[FINAL] val_nll={fin_nll:.4f} val_hom={fin_hom:.2f}% probes={fin_p_ok}/{fin_p_tot} logZ={fin_zm:.4f}±{fin_zs:.4f}",
+        flush=True,
+    )
 
     # Strict reload round-trip verification before uploading
     verify_model = ChimeIOS4LForCausalLM(cfg).cpu()

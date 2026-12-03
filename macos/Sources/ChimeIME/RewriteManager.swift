@@ -271,6 +271,7 @@ public final class RewriteManager: ObservableObject {
     private var downloadTask: Task<Void, Never>?
 
     public init(rootDirectory: URL? = nil) {
+        let isDefaultRoot = rootDirectory == nil
         if let rootDirectory {
             self.rootDirectory = rootDirectory
         } else {
@@ -278,6 +279,11 @@ public final class RewriteManager: ObservableObject {
                 .appendingPathComponent("Library/Application Support/Chime/rewrite-models", isDirectory: true)
         }
         refreshInstalledState()
+        if isDefaultRoot && isPackInstalled(RewriteModelPackSpec.qwen3_1_7b.id) {
+            Task { @MainActor [weak self] in
+                await self?.syncRewriteLoraOverlayIfNeeded()
+            }
+        }
     }
 
     // MARK: - Memory Policy & Intent Routing
@@ -382,6 +388,13 @@ public final class RewriteManager: ObservableObject {
                         self.downloadFraction = frac
                     }
                 }
+                if spec.id == RewriteModelPackSpec.qwen3_1_7b.id {
+                    await MainActor.run {
+                        self.downloadProgressMessage = "正在同步 15 MB 改写专用 LoRA 增强包…"
+                        self.downloadFraction = nil
+                    }
+                    await self.syncRewriteLoraOverlayIfNeeded(force: true)
+                }
             } catch {
                 if !Task.isCancelled {
                     self.downloadErrorMessage = error.localizedDescription
@@ -391,6 +404,107 @@ public final class RewriteManager: ObservableObject {
             self.downloadProgressMessage = nil
             self.downloadFraction = nil
             self.downloadTask = nil
+        }
+    }
+
+    private struct RewriteLoraManifest: Decodable {
+        let rewrite_lora_version: String?
+        let rewrite_lora_url: String?
+        let rewrite_lora_sha256: String?
+        let rewrite_lora_bytes: UInt64?
+    }
+
+    /// Automatically fetches and SHA-256-verifies the distilled Rank-16 Rewrite LoRA overlay
+    /// (`rewrite_lora.safetensors` + `rewrite_lora_config.json`, `~15 MB`) into an installed
+    /// `qwen3-1.7b-instruct-4bit-g64` pack directory (`Wave 6`, Gate-5 winner).
+    public func syncRewriteLoraOverlayIfNeeded(force: Bool = false) async {
+        let packDir = packDirectory(for: RewriteModelPackSpec.qwen3_1_7b.id)
+        guard Self.isValidRewriteModelDirectory(packDir) else { return }
+
+        let manifestURL = URL(string: "https://tyrchen.github.io/chime/releases-manifest.json")!
+        var req = URLRequest(url: manifestURL)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 15
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let manifest = try? JSONDecoder().decode(RewriteLoraManifest.self, from: data),
+              let version = manifest.rewrite_lora_version, !version.isEmpty,
+              let urlStr = manifest.rewrite_lora_url, let url = URL(string: urlStr),
+              let expectedSha = manifest.rewrite_lora_sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !expectedSha.isEmpty
+        else {
+            return
+        }
+
+        let loraFile = packDir.appendingPathComponent("rewrite_lora.safetensors")
+        let markerFile = packDir.appendingPathComponent(".rewrite_lora_version")
+        let installedVersion = (try? String(contentsOf: markerFile, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !force, FileManager.default.fileExists(atPath: loraFile.path), installedVersion == version {
+            return
+        }
+
+        let rootDir = rootDirectory
+        let installed: Bool = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let tmpZip = rootDir.appendingPathComponent(".lora-\(UUID().uuidString).zip")
+            let staging = rootDir.appendingPathComponent(".lora-extract-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                try? fm.removeItem(at: tmpZip)
+                try? fm.removeItem(at: staging)
+            }
+            do {
+                let dlResp = try await ChimeProgressDownloader.download(
+                    from: url,
+                    to: tmpZip,
+                    fallbackTotalBytes: manifest.rewrite_lora_bytes ?? 16_000_000,
+                    timeoutSeconds: 300
+                ) { _, _ in }
+                guard let dlHttp = dlResp as? HTTPURLResponse, (200..<300).contains(dlHttp.statusCode) else {
+                    return false
+                }
+                let actualSha = try Self.sha256Hex(of: tmpZip)
+                guard actualSha == expectedSha else {
+                    rewriteLog.error("rewrite LoRA SHA-256 mismatch: expected \(expectedSha, privacy: .public), got \(actualSha, privacy: .public)")
+                    return false
+                }
+                try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                let ditto = Process()
+                ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                ditto.arguments = ["-x", "-k", tmpZip.path, staging.path]
+                try ditto.run()
+                ditto.waitUntilExit()
+                guard ditto.terminationStatus == 0 else { return false }
+
+                let srcWeights = staging.appendingPathComponent("rewrite_lora.safetensors")
+                let srcConfig = staging.appendingPathComponent("rewrite_lora_config.json")
+                guard fm.fileExists(atPath: srcWeights.path), fm.fileExists(atPath: srcConfig.path) else {
+                    return false
+                }
+
+                for name in ["rewrite_lora.safetensors", "rewrite_lora_config.json"] {
+                    let src = staging.appendingPathComponent(name)
+                    let dst = packDir.appendingPathComponent(name)
+                    let tmpDst = packDir.appendingPathComponent(".\(name).tmp-\(UUID().uuidString)")
+                    try fm.copyItem(at: src, to: tmpDst)
+                    _ = try fm.replaceItemAt(dst, withItemAt: tmpDst)
+                }
+                try Data(version.utf8).write(to: markerFile, options: .atomic)
+                rewriteLog.info("installed distilled Rewrite LoRA v\(version, privacy: .public)")
+                return true
+            } catch {
+                rewriteLog.error("rewrite LoRA sync failed: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
+        }.value
+
+        if installed {
+            // Restart warm worker lazily on next rewrite so the new LoRA overlay takes effect.
+            if case .idle = state {
+                shutdownWorker()
+            }
+            refreshInstalledState()
         }
     }
 

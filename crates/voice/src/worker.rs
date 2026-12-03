@@ -1354,7 +1354,10 @@ fn try_edit_tagger_pass2(
     allow_rewrite: bool,
 ) -> Option<DeliverPass2Outcome> {
     let t_tag = Instant::now();
-    let decision = tagger.edit_draft(draft, rag_hits, allow_rewrite).ok()?;
+    let prev_opt = (!utt.prev_commit.trim().is_empty()).then_some(utt.prev_commit.as_str());
+    let decision = tagger
+        .edit_draft_with_prev(draft, rag_hits, prev_opt, allow_rewrite)
+        .ok()?;
     let pass2_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
     match decision {
         EditTagDecision::Append(edited) => {

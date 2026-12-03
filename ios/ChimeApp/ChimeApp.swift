@@ -9,6 +9,7 @@ struct ChimeIOSApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var settings = ChimeSharedSettings.load()
     @State private var modelStore = VoiceModelStore()
+    @StateObject private var microModelStore = MicroModelStore()
     @State private var showDictationSheet = false
     @State private var autoStartDictation = false
     @State private var keepaliveModeBanner = false
@@ -33,7 +34,11 @@ struct ChimeIOSApp: App {
                     Label("开始使用", systemImage: "keyboard")
                 }
 
-                SettingsView(settings: $settings, syncGeneration: syncGeneration)
+                SettingsView(
+                    settings: $settings,
+                    microModelStore: microModelStore,
+                    syncGeneration: syncGeneration
+                )
                     .tabItem {
                         Label("键盘设置", systemImage: "slider.horizontal.3")
                     }
@@ -75,6 +80,7 @@ struct ChimeIOSApp: App {
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     CloudSyncManager.shared.syncIfEnabled()
+                    Task { await microModelStore.autoCheckAndInstallIfNeeded() }
                 } else if newPhase == .background {
                     CloudSyncManager.shared.scheduleBackgroundRefresh()
                     BackgroundVoiceDaemon.shared.resumeKeepaliveIfNeeded()
@@ -82,6 +88,7 @@ struct ChimeIOSApp: App {
             }
             .task {
                 CloudSyncManager.shared.syncIfEnabled()
+                await microModelStore.autoCheckAndInstallIfNeeded()
             }
         }
     }

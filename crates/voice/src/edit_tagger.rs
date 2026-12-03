@@ -21,7 +21,10 @@ use mlx_rs::{
     Array, Dtype as MlxDtype,
     fast::{rms_norm, rope, scaled_dot_product_attention},
     nn::silu,
-    ops::indexing::{TryIndexOp, argmax_axis, take_axis},
+    ops::{
+        concatenate,
+        indexing::{TryIndexOp, argmax_axis, take_axis},
+    },
     transforms::eval,
 };
 use serde::Deserialize;
@@ -219,6 +222,7 @@ const UTT_REWRITE: i32 = 2;
 
 const MAX_SEQ_LEN: usize = 384;
 const MAX_ENTITIES: usize = 16;
+const MAX_PREV_CHARS: usize = 96;
 
 /// Decision produced by [`BidirEditTagger::edit_draft`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +265,12 @@ struct EditTaggerConfig {
     /// Present when `punct_head.2.bias` already had `-ln(w)` baked during export (`v2+`).
     #[serde(default)]
     bayes_punct_prior_weights: Option<Vec<f32>>,
+    /// Present when entity pointer includes a learnable `NULL` slot 0 (`v6+`).
+    #[serde(default)]
+    has_null_ent_slot: bool,
+    /// Present when the model was trained with `|P:<prev_tail>` cross-sentence context (`v6+`).
+    #[serde(default)]
+    supports_prev_context: bool,
 }
 
 const fn default_rms_eps() -> f32 {
@@ -376,6 +386,7 @@ pub struct BidirEditTagger {
     punct_head: MlpHead,
     ent_q: DenseLinearF32,
     ent_k: DenseLinearF32,
+    null_ent_key: Option<Array>,
     utt_head: MlpHead,
 }
 
@@ -472,9 +483,21 @@ impl BidirEditTagger {
         }
         let ent_q = DenseLinearF32::load(&mut raw, "ent_q")?;
         let ent_k = DenseLinearF32::load(&mut raw, "ent_k")?;
+        let null_ent_key = if raw.contains_key("null_ent_key") {
+            let k = take_tensor(&mut raw, "null_ent_key")?
+                .as_dtype(MlxDtype::Float32)
+                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+            let dim = k.shape().last().copied().unwrap_or(256);
+            Some(
+                k.reshape(&[1, dim])
+                    .map_err(|e| VoiceError::Mlx(format!("null_ent_key reshape failed: {e}")))?,
+            )
+        } else {
+            None
+        };
         let utt_head = MlpHead::load(&mut raw, "utt_head")?;
 
-        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 24);
+        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 26);
         to_eval.push(&norm_w);
         for l in &layers {
             to_eval.push(&l.in_norm);
@@ -490,6 +513,9 @@ impl BidirEditTagger {
         punct_head.collect_arrays(&mut to_eval);
         ent_q.collect_arrays(&mut to_eval);
         ent_k.collect_arrays(&mut to_eval);
+        if let Some(ref k_null) = null_ent_key {
+            to_eval.push(k_null);
+        }
         utt_head.collect_arrays(&mut to_eval);
         eval_batch(&to_eval)?;
 
@@ -504,6 +530,7 @@ impl BidirEditTagger {
             punct_head,
             ent_q,
             ent_k,
+            null_ent_key,
             utt_head,
         };
         // Warm up bidirectional Metal kernels on a tiny synthetic draft.
@@ -516,15 +543,31 @@ impl BidirEditTagger {
     /// # Errors
     ///
     /// Returns [`VoiceError::Mlx`] if Metal execution fails.
+    pub fn edit_draft(
+        &self,
+        draft: &str,
+        entities: &[String],
+        has_prev: bool,
+    ) -> Result<EditTagDecision, VoiceError> {
+        self.edit_draft_with_prev(draft, entities, None, has_prev)
+    }
+
+    /// Runs ONE unmasked bidirectional Metal forward pass to tag `draft` against `entities` and
+    /// optional previous committed utterance context (`|P:<prev_tail>` for `v6+` checkpoints).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Mlx`] if Metal execution fails.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         clippy::too_many_lines
     )]
-    pub fn edit_draft(
+    pub fn edit_draft_with_prev(
         &self,
         draft: &str,
         entities: &[String],
+        prev_text: Option<&str>,
         has_prev: bool,
     ) -> Result<EditTagDecision, VoiceError> {
         let atoms = split_edit_atoms(draft);
@@ -532,7 +575,7 @@ impl BidirEditTagger {
             return Ok(EditTagDecision::AbortNoop);
         }
         let capped_ents: &[String] = &entities[..entities.len().min(MAX_ENTITIES)];
-        let (ids, atom_pos, ent_pos) = self.encode_input(&atoms, capped_ents);
+        let (ids, atom_pos, ent_pos) = self.encode_input(&atoms, capped_ents, prev_text);
         let h_all = self.forward_hidden(&ids)?; // [1, S, D]
 
         // Gather atom hidden states `[A, D]` and `<bos>` hidden state `[1, D]`.
@@ -581,9 +624,15 @@ impl BidirEditTagger {
                 .map_err(|e| VoiceError::Mlx(e.to_string()))?;
             let q_e = self.ent_q.forward(&h_atoms)?; // [A, 256]
             let k_e = self.ent_k.forward(&h_ents)?; // [E, 256]
-            let k_e_t = transpose_2d(&k_e)?; // [256, E]
+            let k_all = if let Some(ref k_null) = self.null_ent_key {
+                concatenate(&[k_null, &k_e], 0)
+                    .map_err(|e| VoiceError::Mlx(format!("null_ent_key concat failed: {e}")))?
+            } else {
+                k_e
+            };
+            let k_all_t = transpose_2d(&k_all)?; // [256, E] or [256, 1+E]
             let ptr_lg = q_e
-                .matmul(&k_e_t)
+                .matmul(&k_all_t)
                 .map_err(|e| VoiceError::Mlx(format!("entity pointer matmul failed: {e}")))?;
             let ap = argmax_axis(&act_lg, -1, false)
                 .map_err(|e| VoiceError::Mlx(format!("act argmax failed: {e}")))?;
@@ -662,13 +711,21 @@ impl BidirEditTagger {
                 acts[i] = ACT_KEEP;
             }
         }
+        let has_null_slot = self.null_ent_key.is_some() || self.cfg.has_null_ent_slot;
         let ptrs: Vec<i32> = match ptr_pred {
             Some(pp) => pp
                 .as_slice::<u32>()
                 .iter()
-                .map(|&v| v.cast_signed())
+                .map(|&v| {
+                    let raw = v.cast_signed();
+                    if has_null_slot {
+                        if raw <= 0 { -1 } else { raw - 1 }
+                    } else {
+                        raw
+                    }
+                })
                 .collect(),
-            None => vec![0; acts.len()],
+            None => vec![-1; acts.len()],
         };
         let reconstructed = apply_structural_post_invariants(
             draft,
@@ -682,8 +739,9 @@ impl BidirEditTagger {
         &self,
         atoms: &[String],
         entities: &[String],
+        prev_text: Option<&str>,
     ) -> (Vec<u32>, Vec<usize>, Vec<usize>) {
-        let mut ids: Vec<u32> = Vec::with_capacity(atoms.len() * 2 + entities.len() * 4 + 8);
+        let mut ids: Vec<u32> = Vec::with_capacity(atoms.len() * 2 + entities.len() * 4 + 24);
         ids.push(self.bos_id);
         let mut atom_pos = Vec::with_capacity(atoms.len());
         for a in atoms {
@@ -700,6 +758,23 @@ impl BidirEditTagger {
             ent_pos.push(ids.len());
             ids.extend(self.bpe.encode_u32(&format!("|{}:", idx + 1)));
             ids.extend(self.bpe.encode_u32(ent));
+        }
+        if self.cfg.supports_prev_context
+            && let Some(prev) = prev_text
+        {
+            let trimmed = prev.trim();
+            if !trimmed.is_empty() {
+                let tail: String = trimmed
+                    .chars()
+                    .rev()
+                    .take(MAX_PREV_CHARS)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                ids.extend(self.bpe.encode_u32("|P:"));
+                ids.extend(self.bpe.encode_u32(&tail));
+            }
         }
         if ids.len() > MAX_SEQ_LEN {
             ids.truncate(MAX_SEQ_LEN);
