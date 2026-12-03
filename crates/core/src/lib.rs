@@ -1346,13 +1346,17 @@ impl ChimeEngine {
 
         let guided_decoder =
             LatticeDecoder::new().with_reranker(Box::new(ArcRerankerAdapter(Arc::clone(reranker))));
-        let mut cands =
-            guided_decoder.decode(&raw_clone, &self.lexicon, &self.user_store, &ctx);
+        let mut cands = guided_decoder.decode(&raw_clone, &self.lexicon, &self.user_store, &ctx);
         if cands.is_empty() {
             return None;
         }
 
-        Self::polish_top_candidate_de_particles(&effective_left, &app_clone, reranker.as_ref(), &mut cands);
+        Self::polish_top_candidate_de_particles(
+            &effective_left,
+            &app_clone,
+            reranker.as_ref(),
+            &mut cands,
+        );
 
         self.sessions[idx].all_candidates = cands;
         self.inject_live_entity_stage1_matches(idx, &raw_clone);

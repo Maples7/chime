@@ -541,9 +541,7 @@ impl CallbackNeuralReranker {
         };
         let c_cands: Vec<CString> = candidates
             .iter()
-            .map(|c| {
-                CString::new(c.text.replace('\0', "")).unwrap_or_else(|_| CString::default())
-            })
+            .map(|c| CString::new(c.text.replace('\0', "")).unwrap_or_else(|_| CString::default()))
             .collect();
         let ptrs: Vec<*const c_char> = c_cands.iter().map(|s| s.as_ptr()).collect();
         let mut out = vec![0.0_f32; candidates.len()];
@@ -1128,7 +1126,9 @@ mod tests {
             // SAFETY: Valid engine and session id.
             let ptr = unsafe { chime_process_key(engine, sid, *ch, 0, false, false, false) };
             assert!(!ptr.is_null());
-            let json = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            let json = unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned();
             unsafe { chime_string_free(ptr) };
             let resp: EngineResponse = serde_json::from_str(&json)?;
             last_gen = resp.generation_id;
@@ -1163,10 +1163,16 @@ mod tests {
         };
         assert!(!fresh.is_null());
         assert!(call_count >= 1);
-        let json = unsafe { CStr::from_ptr(fresh) }.to_string_lossy().into_owned();
+        let json = unsafe { CStr::from_ptr(fresh) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { chime_string_free(fresh) };
         let resp: EngineResponse = serde_json::from_str(&json)?;
-        assert!(resp.candidates.first().is_some_and(|c| c.text.contains('得')));
+        assert!(
+            resp.candidates
+                .first()
+                .is_some_and(|c| c.text.contains('得'))
+        );
 
         // SAFETY: Clean up test engine.
         unsafe { chime_engine_free(engine) };
