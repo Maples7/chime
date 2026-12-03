@@ -936,4 +936,118 @@ fn des372_dual_channel_self_repair_gate5() {
             x_rep_ms.get(x_rep_ms.len() / 2).copied().unwrap_or(0.0),
         );
     }
+
+    // Frozen 30-case ASR ITN + Long Multi-Sentence Preservation Gate-5
+    // (`benchmarks/voice_itn_and_multisent_eval_30.jsonl`).
+    let itn_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/voice_itn_and_multisent_eval_30.jsonl");
+    if rewriter.supports_self_repair_gate() && itn_path.is_file() {
+        #[derive(serde::Deserialize)]
+        struct ItnRow {
+            id: String,
+            cat: String,
+            need_edit: bool,
+            draft: String,
+            must_contain: Vec<String>,
+            must_not_contain: Vec<String>,
+        }
+        let raw_i = std::fs::read_to_string(&itn_path).expect("read itn/multisent eval");
+        let irows: Vec<ItnRow> = raw_i
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse itn row"))
+            .collect();
+        let (mut i_pos_ok, mut i_pos_tot, mut i_neg_ok, mut i_neg_tot) = (0, 0, 0, 0);
+        let mut i_keep_ms = Vec::new();
+        let mut i_edit_ms = Vec::new();
+        for ir in &irows {
+            let t1 = Instant::now();
+            let (dec, _, _) = rewriter
+                .run_voice_self_repair_gate(&ir.draft, None, &[])
+                .expect("itn gate");
+            let dt = t1.elapsed().as_secs_f64() * 1000.0;
+            if ir.need_edit {
+                i_pos_tot += 1;
+                if let chime_rewrite::VoiceRepairDecision::Edit(rep) = dec {
+                    i_edit_ms.push(dt);
+                    let ok = ir.must_contain.iter().all(|k| rep.contains(k.as_str()))
+                        && ir
+                            .must_not_contain
+                            .iter()
+                            .all(|k| !rep.contains(k.as_str()));
+                    if ok {
+                        i_pos_ok += 1;
+                    } else {
+                        println!(
+                            "[MISS ITN/MS POS {} {}] draft={:?} -> rep={:?}",
+                            ir.id, ir.cat, ir.draft, rep
+                        );
+                    }
+                } else {
+                    i_keep_ms.push(dt);
+                    println!(
+                        "[MISS ITN/MS POS {} {}] draft={:?} -> {:?}",
+                        ir.id, ir.cat, ir.draft, dec
+                    );
+                }
+            } else {
+                i_neg_tot += 1;
+                if matches!(dec, chime_rewrite::VoiceRepairDecision::Keep) {
+                    i_keep_ms.push(dt);
+                    i_neg_ok += 1;
+                } else {
+                    i_edit_ms.push(dt);
+                    println!(
+                        "[MISS ITN/MS NEG {} {}] draft={:?} -> {:?}",
+                        ir.id, ir.cat, ir.draft, dec
+                    );
+                }
+            }
+        }
+        i_keep_ms.sort_by(f64::total_cmp);
+        i_edit_ms.sort_by(f64::total_cmp);
+        println!(
+            "=== DES-372 ITN + Multi-Sentence Gate-5 (30 blind cases) ===\nEditPos: {}/{} \
+             ({:.1}%), KeepNeg: {}/{} ({:.1}%), total={}/30 | keep_p50={:.1}ms, edit_p50={:.1}ms",
+            i_pos_ok,
+            i_pos_tot,
+            100.0 * f64::from(i_pos_ok) / f64::from(i_pos_tot.max(1)),
+            i_neg_ok,
+            i_neg_tot,
+            100.0 * f64::from(i_neg_ok) / f64::from(i_neg_tot.max(1)),
+            i_pos_ok + i_neg_ok,
+            i_keep_ms.get(i_keep_ms.len() / 2).copied().unwrap_or(0.0),
+            i_edit_ms.get(i_edit_ms.len() / 2).copied().unwrap_or(0.0),
+        );
+
+        // Real held-out flight-recorder production probes (#658, #660, #644, #647).
+        let prod_probes: [(&str, &str); 4] = [
+            (
+                "#658",
+                "喂，你好，现在的这个结果怎么样？我感觉速度好像还是挺快的，呃，\
+                 接下来我们安排一个会议在明天下午三点到四点，呃，不对，呃，明天下午五点到六点。",
+            ),
+            (
+                "#660",
+                "so let's do a meeting for 4 p m tomorrow for code review, oh no, a 5 p m.",
+            ),
+            (
+                "#644",
+                "let's do a meeting at 3 p.m. tomorrow afternoon, no, at 4 p.m.",
+            ),
+            ("#647", "呃，然后H1呃A一百，然后不断的去查，直到拿到GPU。"),
+        ];
+        println!("=== Real Flight-Recorder Production Probes (held out from training) ===");
+        for (pid, draft) in prod_probes {
+            let t1 = Instant::now();
+            let (dec, _, _) = rewriter
+                .run_voice_self_repair_gate(draft, None, &[])
+                .expect("prod probe");
+            println!(
+                "  [{pid}] ({:.1}ms) -> {:?}",
+                t1.elapsed().as_secs_f64() * 1000.0,
+                dec
+            );
+        }
+    }
 }

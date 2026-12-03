@@ -4491,7 +4491,12 @@ mod tests {
             make_cand("地", 8.0),
             make_cand("德", 7.0),
         ];
-        ChimeEngine::polish_top_candidate_de_particles("说", "com.tencent.xin", &PreferDeVerbReranker, &mut cands);
+        ChimeEngine::polish_top_candidate_de_particles(
+            "说",
+            "com.tencent.xin",
+            &PreferDeVerbReranker,
+            &mut cands,
+        );
         let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, vec!["得", "的", "地", "德"]);
 

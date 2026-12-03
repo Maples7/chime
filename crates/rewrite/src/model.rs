@@ -871,9 +871,7 @@ impl Qwen3RewriteModel {
         let start = Instant::now();
         let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
         let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
-        let first_f32 = first_logits
-            .as_dtype(MlxDtype::Float32)
-            .map_err(mlx_err)?;
+        let first_f32 = first_logits.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
         eval([&first_f32]).map_err(mlx_err)?;
         let ttft_ms = elapsed_ms_u64(start);
         let slice = first_f32.as_slice::<f32>();
@@ -905,7 +903,8 @@ impl Qwen3RewriteModel {
             return Ok((VoiceRepairDecision::Keep, ttft_ms, total_ms));
         };
 
-        // Continue decoding seamlessly from the exact same prefilled KV cache starting at `first_tok`.
+        // Continue decoding seamlessly from the exact same prefilled KV cache starting at
+        // `first_tok`.
         let max_tokens = 220usize;
         let sampling = SamplingConfig::greedy();
         let mut rng_state = 0x9e37_79b9_7f4a_7c15_u64;

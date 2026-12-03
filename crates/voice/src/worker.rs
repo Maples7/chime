@@ -1566,7 +1566,8 @@ fn try_edit_tagger_pass2(
             // 1-token `KEEP`/`EDIT:`/`REPLACE:` self-repair gate; `KEEP` commits `EditTagger v3`'s
             // exact verified `edited`.
             let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
-            if let Some(gate_dec) = run_semantic_repair_gate_if_supported(draft, gate_prev, rag_hits)
+            if let Some(gate_dec) =
+                run_semantic_repair_gate_if_supported(draft, gate_prev, rag_hits)
             {
                 let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match gate_dec {
@@ -1640,7 +1641,8 @@ fn try_edit_tagger_pass2(
                 });
             }
             let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
-            if let Some(gate_dec) = run_semantic_repair_gate_if_supported(draft, gate_prev, rag_hits)
+            if let Some(gate_dec) =
+                run_semantic_repair_gate_if_supported(draft, gate_prev, rag_hits)
             {
                 let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match gate_dec {

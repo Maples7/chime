@@ -29,12 +29,13 @@ You are an inline text rewriting engine inside a keyboard input method.\nOutput 
 /// `tools/colab_train_rewrite_lora.py::VOICE_SELF_REPAIR_INSTRUCTION`.
 pub const VOICE_SELF_REPAIR_INSTRUCTION: &str =
     "\
-Check if the transcript contains a spoken self-correction or mid-sentence repair. If the input has \
-     [PREV] and [CURR] lines and [CURR] corrects [PREV], output REPLACE: followed immediately by \
-     the corrected [PREV] sentence only. Otherwise if the transcript corrects itself, output EDIT: \
-     followed immediately by the repaired transcript only, preserving all uncorrected words, \
-     numbers, technical terms, and language verbatim. If there is no self-correction, output KEEP \
-     only.";
+Check if the transcript needs spoken self-correction or ASR formatting normalization (such as \
+     spaced letters like 'p m'/'a i', spoken alphanumeric codes like 'A一百', or lowercase \
+     English sentence starts). If the input has [PREV] and [CURR] lines and [CURR] corrects \
+     [PREV], output REPLACE: followed immediately by the corrected [PREV] sentence only. \
+     Otherwise if the transcript corrects itself or has ASR formatting defects, output EDIT: \
+     followed immediately by the full cleaned transcript, preserving all preceding sentences and \
+     uncorrected content verbatim. If no edit is needed, output KEEP only.";
 
 /// Formats the user payload for the DES-372 unified self-repair gate.
 #[must_use]

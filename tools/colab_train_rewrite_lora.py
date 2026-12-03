@@ -58,13 +58,44 @@ REWRITE_SYSTEM_PROMPT = (
 
 # Exact byte-for-byte match with `crates/rewrite/src/prompt.rs::VOICE_SELF_REPAIR_INSTRUCTION`
 VOICE_SELF_REPAIR_INSTRUCTION = (
-    "Check if the transcript contains a spoken self-correction or mid-sentence repair. "
-    "If the input has [PREV] and [CURR] lines and [CURR] corrects [PREV], output REPLACE: "
-    "followed immediately by the corrected [PREV] sentence only. Otherwise if the transcript "
-    "corrects itself, output EDIT: followed immediately by the repaired transcript only, "
-    "preserving all uncorrected words, numbers, technical terms, and language verbatim. "
-    "If there is no self-correction, output KEEP only."
+    "Check if the transcript needs spoken self-correction or ASR formatting normalization (such as "
+    "spaced letters like 'p m'/'a i', spoken alphanumeric codes like 'A一百', or lowercase English "
+    "sentence starts). If the input has [PREV] and [CURR] lines and [CURR] corrects [PREV], output "
+    "REPLACE: followed immediately by the corrected [PREV] sentence only. Otherwise if the "
+    "transcript corrects itself or has ASR formatting defects, output EDIT: followed immediately by "
+    "the full cleaned transcript, preserving all preceding sentences and uncorrected content "
+    "verbatim. If no edit is needed, output KEEP only."
 )
+
+# Real logged production utterances that must NEVER leak into training data (held out for Gate 5).
+FLIGHT_RECORDER_BLOCKLIST = (
+    "喂，你好，现在的这个结果怎么样？我感觉速度好像还是挺快的，呃，接下来我们安排一个会议在明天下午三点到四点，呃，不对，呃，明天下午五点到六点。",
+    "so let's do a meeting for 4 p m tomorrow for code review, oh no, a 5 p m.",
+    "let's do a meeting at 3 p.m. tomorrow afternoon, no, at 4 p.m.",
+    "呃，然后H1呃A一百，然后不断的去查，直到拿到GPU。",
+)
+
+
+def has_obvious_asr_itn_defect(text: str) -> bool:
+    """Detects legacy ASR formatting defects that should NOT be labeled as `KEEP` negatives."""
+    s = text.strip()
+    if not s:
+        return False
+    if re.search(r"\b\d{1,2}(?::\d{2})?\s+[ap]\s+m\b", s, flags=re.IGNORECASE):
+        return True
+    if re.search(r"\b(?:a\s+i|u\s+s(?:\s+a)?|p\s+h\s+d|c\s+p\s+u|g\s+p\s+u|a\s+p\s+i|u\s+r\s+l|c\s+e\s+o|s\s+q\s+l)\b", s, flags=re.IGNORECASE):
+        return True
+    if re.search(r"[AHLT]\s*一百|[AHLT]\s*二百|iOS\s*十八|GPT\s*四", s):
+        return True
+    # Pure English full sentence (>= 4 words, no CJK) starting with lowercase or containing standalone `i`.
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in s)
+    if not has_cjk:
+        words = re.findall(r"[A-Za-z']+", s)
+        if len(words) >= 4 and s[0].islower():
+            return True
+        if re.search(r"\bi\b", s):
+            return True
+    return False
 
 # High-value curated engineering + daily bilingual seeds (with inline code, paths, numbers, URLs)
 CURATED_TEXT_SEEDS = [
@@ -363,7 +394,13 @@ def run_local_smoke_test() -> None:
     assert is_clean_rewrite("Fix `foo()` in v0.28", "Please fix `foo()` in v0.28.")
     assert not is_clean_rewrite("Fix `foo()`", "Sure, here is the rewrite: Fix `foo()`.")
     assert not is_clean_rewrite("Check `bar.rs`", "Check the file.")
-    print("[SMOKE_TEST_OK] Rewrite Rank-16 LoRA schema + filter verified!", flush=True)
+    assert has_obvious_asr_itn_defect("let's meet at 4 p m tomorrow.")
+    assert has_obvious_asr_itn_defect("check the a p i logs")
+    assert has_obvious_asr_itn_defect("我们租了一台 H一百 来训练。")
+    assert not has_obvious_asr_itn_defect("Let's meet at 4 p.m. tomorrow.")
+    assert not has_obvious_asr_itn_defect("macOS 这边运行很稳定。")
+    assert not has_obvious_asr_itn_defect("明天下午三点到四点开会。")
+    print("[SMOKE_TEST_OK] Rewrite Rank-16 LoRA schema + ITN filter verified!", flush=True)
 
 
 def main() -> None:
@@ -380,12 +417,13 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--hf-subdir", type=str, default="rewrite/qwen3_17b_rewrite_r16_v1")
     ap.add_argument("--voice-repair-jsonl", type=pathlib.Path, default=None, help="Optional DES-372 spoken self-repair JSONL")
-    ap.add_argument("--extra-repair-jsonl", type=pathlib.Path, default=None, help="Optional v32 action-reversal + cross-sentence JSONL")
+    ap.add_argument("--extra-repair-jsonl", type=pathlib.Path, action="append", default=[], help="Optional extra v32/v33 repair+ITN+cross JSONL (repeatable)")
     ap.add_argument("--v13-clean-dir", type=pathlib.Path, default=None, help="Optional extracted v13 dir for clean everyday KEEP negatives")
     ap.add_argument("--self-repair-gate", action="store_true", help="Train 1-token KEEP/EDIT:/REPLACE: self-repair gate")
     ap.add_argument("--first-token-weight", type=float, default=1.0, help="Loss weight multiplier on first response token (decision margin)")
     ap.add_argument("--warm-start-hf-lora", type=str, default="", help="Optional HF repo path to warm-start LoRA weights")
     ap.add_argument("--eval-repair-suite", type=pathlib.Path, default=None, help="Optional frozen 100-case self-repair eval JSONL")
+    ap.add_argument("--eval-itn-suite", type=pathlib.Path, default=None, help="Optional frozen 30-case ITN + multi-sentence eval JSONL")
     ap.add_argument("--skip-hf-push", action="store_true")
     ap.add_argument("--seed", type=int, default=202806)
     ap.add_argument("--smoke-test", action="store_true")
@@ -561,16 +599,20 @@ def main() -> None:
         print(f"[Warm-Start LoRA] loaded {ws_n}/{len(attached)} modules from {args.warm_start_hf_lora}", flush=True)
 
     gate_mode = bool(args.self_repair_gate)
-    eval_blocked: set[str] = set()
-    if args.eval_repair_suite and args.eval_repair_suite.is_file():
-        for ln in args.eval_repair_suite.read_text("utf-8").splitlines():
-            if not ln.strip():
-                continue
-            er = json.loads(ln)
-            for k in ("draft", "expected"):
-                v = str(er.get(k, "")).strip().lower()
-                if v:
-                    eval_blocked.add(re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", v))
+    eval_blocked: set[str] = {
+        re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", s.strip().lower())
+        for s in FLIGHT_RECORDER_BLOCKLIST
+    }
+    for suite_path in (args.eval_repair_suite, args.eval_itn_suite):
+        if suite_path and suite_path.is_file():
+            for ln in suite_path.read_text("utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                er = json.loads(ln)
+                for k in ("draft", "expected", "prev"):
+                    v = str(er.get(k, "")).strip().lower()
+                    if v:
+                        eval_blocked.add(re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", v))
 
     if args.voice_repair_jsonl is not None:
         rp = args.voice_repair_jsonl
@@ -583,7 +625,7 @@ def main() -> None:
         if len(pairs) > 0 and len(repair_rows) > len(pairs) * 3:
             mult = min(5, max(1, len(repair_rows) // (len(pairs) * 2)))
             pairs = pairs * mult
-        n_pos = n_hneg = n_nneg = 0
+        n_pos = n_hneg = n_nneg = n_itn_skip = 0
         for r in repair_rows:
             d = str(r.get("draft", "")).strip()
             t = str(r.get("target", "")).strip()
@@ -607,6 +649,9 @@ def main() -> None:
                     )
                     n_pos += 1
             else:
+                if has_obvious_asr_itn_defect(d):
+                    n_itn_skip += 1
+                    continue
                 tgt = "KEEP" if gate_mode else d
                 pairs.append(
                     {
@@ -637,7 +682,11 @@ def main() -> None:
                     if nd in eval_blocked:
                         continue
                     body = t[len("[APPEND]") :].strip()
-                    if abs(len(body) - len(d)) <= 4 and not any(k in d for k in ("不对", "说错了", "改成", "算了")):
+                    if (
+                        abs(len(body) - len(d)) <= 4
+                        and not any(k in d for k in ("不对", "说错了", "改成", "算了"))
+                        and not has_obvious_asr_itn_defect(d)
+                    ):
                         norm_pool.append(d)
             rng_n.shuffle(norm_pool)
             for d in norm_pool[:3200]:
@@ -650,10 +699,12 @@ def main() -> None:
                     }
                 )
                 n_nneg += 1
-        # Optional v32 targeted action-reversal + cross-sentence `[PREV]/[CURR]` corpus
-        n_v32_intra = n_v32_xrep = n_v32_xkeep = 0
-        if args.extra_repair_jsonl is not None and args.extra_repair_jsonl.is_file():
-            for ln in args.extra_repair_jsonl.read_text("utf-8").splitlines():
+        # Optional v32/v33 targeted action-reversal + cross-sentence + ITN + multi-sentence corpora
+        n_extra_pos = n_extra_neg = n_extra_xrep = n_extra_xkeep = 0
+        for extra_path in args.extra_repair_jsonl or []:
+            if not extra_path.is_file():
+                continue
+            for ln in extra_path.read_text("utf-8").splitlines():
                 if not ln.strip():
                     continue
                 r = json.loads(ln)
@@ -680,7 +731,7 @@ def main() -> None:
                                     "target": f"REPLACE:{t}" if gate_mode else t,
                                 }
                             )
-                            n_v32_xrep += 1
+                            n_extra_xrep += 1
                     else:
                         for _ in range(2):
                             pairs.append(
@@ -691,22 +742,34 @@ def main() -> None:
                                     "target": "KEEP" if gate_mode else d,
                                 }
                             )
-                            n_v32_xkeep += 1
+                            n_extra_xkeep += 1
                 elif bool(r.get("need_repair", True)):
                     for _ in range(2):
                         pairs.append(
                             {
-                                "tag": "voice_v32_action_reversal",
+                                "tag": str(r.get("category", "voice_extra_pos")),
                                 "src": d,
                                 "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
                                 "target": f"EDIT:{t}" if gate_mode else t,
                             }
                         )
-                        n_v32_intra += 1
+                        n_extra_pos += 1
+                else:
+                    for _ in range(2):
+                        pairs.append(
+                            {
+                                "tag": str(r.get("category", "voice_extra_neg")),
+                                "src": d,
+                                "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                                "target": "KEEP" if gate_mode else d,
+                            }
+                        )
+                        n_extra_neg += 1
 
         print(
             f"[DES-372 Mix gate={gate_mode}] added pos={n_pos} hard_neg={n_hneg} norm_neg={n_nneg} "
-            f"v32_intra={n_v32_intra} v32_cross_replace={n_v32_xrep} v32_cross_keep={n_v32_xkeep} (total={len(pairs)})",
+            f"itn_neg_skipped={n_itn_skip} extra_pos={n_extra_pos} extra_neg={n_extra_neg} "
+            f"cross_replace={n_extra_xrep} cross_keep={n_extra_xkeep} (total={len(pairs)})",
             flush=True,
         )
 
@@ -722,7 +785,7 @@ def main() -> None:
     for p in pairs:
         p_ids = tok.encode(build_chatml_prompt(p["src"], p["instruction"]), add_special_tokens=False)
         r_ids = tok.encode(p["target"], add_special_tokens=False) + [eos_id]
-        if len(p_ids) + len(r_ids) > 640 or len(r_ids) < 2:
+        if len(p_ids) + len(r_ids) > 768 or len(r_ids) < 2:
             continue
         ids = p_ids + r_ids
         labels = [-100] * len(p_ids) + r_ids
@@ -930,6 +993,52 @@ def main() -> None:
         }
         print(f"[BLIND 100-CASE VOICE REPAIR EVAL] {repair_eval_summary['total_pass']} (pos={repair_eval_summary['pos_pass']}, neg={repair_eval_summary['neg_pass']})", flush=True)
 
+    itn_eval_summary: Dict[str, Any] = {}
+    if args.eval_itn_suite and args.eval_itn_suite.is_file():
+        itn_rows = [json.loads(ln) for ln in args.eval_itn_suite.read_text("utf-8").splitlines() if ln.strip()]
+        for m in attached.values():
+            m.enabled = True
+        pos_ok = pos_tot = neg_ok = neg_tot = 0
+        itn_misses: List[Dict[str, str]] = []
+        with torch.no_grad():
+            for row in itn_rows:
+                prompt = build_chatml_prompt(row["draft"], VOICE_SELF_REPAIR_INSTRUCTION)
+                enc = tok([prompt], return_tensors="pt").to(device)
+                in_len = int(enc["input_ids"].shape[1])
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    gen = student.generate(
+                        **enc, max_new_tokens=220, do_sample=False, eos_token_id=[eos_id, tok.eos_token_id]
+                    )
+                txt = tok.decode(gen[0, in_len:], skip_special_tokens=True).strip()
+                if txt.startswith("KEEP"):
+                    eval_txt = row["draft"]
+                    gate_fired = False
+                elif txt.startswith("EDIT:"):
+                    eval_txt = txt[len("EDIT:") :].strip()
+                    gate_fired = True
+                else:
+                    eval_txt = row["draft"]
+                    gate_fired = False
+                # Case-sensitive check for ITN capitalization & acronyms (`AI`, `CPU`, `Let's`, `3 p.m.`)!
+                ok_c = all(k in eval_txt for k in row.get("must_contain", []))
+                ok_nc = all(k not in eval_txt for k in row.get("must_not_contain", []))
+                passed = (ok_c and ok_nc and gate_fired) if row["need_edit"] else (not gate_fired)
+                if row["need_edit"]:
+                    pos_tot += 1
+                    pos_ok += int(passed)
+                else:
+                    neg_tot += 1
+                    neg_ok += int(passed)
+                if not passed and len(itn_misses) < 12:
+                    itn_misses.append({"id": row["id"], "draft": row["draft"], "out": txt, "expected": row["expected"]})
+        itn_eval_summary = {
+            "pos_pass": f"{pos_ok}/{pos_tot}",
+            "neg_pass": f"{neg_ok}/{neg_tot}",
+            "total_pass": f"{pos_ok + neg_ok}/{pos_tot + neg_tot}",
+            "sample_misses": itn_misses,
+        }
+        print(f"[BLIND 30-CASE ITN+MULTISENT EVAL] {itn_eval_summary['total_pass']} (pos={itn_eval_summary['pos_pass']}, neg={itn_eval_summary['neg_pass']})", flush=True)
+
     summary = {
         "base_val_nll": round(base_val_nll, 4),
         "best_lora_val_nll": round(best_nll, 4),
@@ -939,6 +1048,7 @@ def main() -> None:
         "lora_clean_probes": sum(1 for r in probe_results if r["lora"]["clean"] and r["lora"]["kept_tokens"]),
         "total_probes": len(probe_results),
         "voice_repair_eval_100": repair_eval_summary,
+        "voice_itn_multisent_eval_30": itn_eval_summary,
         "elapsed_s": round(time.perf_counter() - t0, 1),
         "probes": probe_results,
     }

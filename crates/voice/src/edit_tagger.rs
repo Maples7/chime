@@ -529,9 +529,7 @@ impl RepairRouterTransformer {
             .and_then(|a| a.reshape(&[s_i32, d_i32]))
             .map_err(|e| VoiceError::Mlx(format!("router sdpa failed: {e}")))?;
         let o_out = self.o_proj.forward(&attn)?;
-        x = x
-            .add(&o_out)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        x = x.add(&o_out).map_err(|e| VoiceError::Mlx(e.to_string()))?;
 
         // 2. SiLU FFN block
         let xn2 = rms_norm(&x, Some(&self.norm2), 1e-6)
