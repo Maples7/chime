@@ -129,7 +129,7 @@ struct SettingsView: View {
                 } header: {
                     Text("端侧神经整句重排（CoreML ANE）")
                 } footer: {
-                    Text("打开 App 时自动检查并下载/更新 4-bit 微型神经模型（~6 MB），仅在 Apple Neural Engine 单次并行运行 Top-6 整句重排（< 2 ms），低内存时自动无缝退回纯词库解码；手动移除后不再自动下载。")
+                    Text("打开 App 时自动检查并下载/更新 4-bit 微型神经模型（~6–8 MB），仅在 Apple Neural Engine 运行 Top-12 + 句中束引导整句重排（~1.6–3 ms），低内存时自动无缝退回纯词库解码；手动移除后不再自动下载。")
                 }
 
                 Section {
