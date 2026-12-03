@@ -5,13 +5,17 @@
 mod voice;
 
 use std::{
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use chime_core::{ChimeConfig, ChimeEngine, EngineResponse, KeyEvent, TouchKeyAlt, TouchKeyHint};
+use chime_core::{
+    Candidate, ChimeConfig, ChimeEngine, EngineResponse, KeyEvent, NeuralReranker, TouchKeyAlt,
+    TouchKeyHint,
+};
 use serde::Deserialize;
 #[cfg(feature = "voice-mlx")]
 pub use voice::*;
@@ -497,6 +501,136 @@ pub unsafe extern "C" fn chime_poll_async_rerank(
     }
 }
 
+/// C callback used by [`chime_session_rescore_guided`] to score a batch of candidate prefixes or
+/// full sentences on an external accelerator (such as iOS `CoreML` Apple Neural Engine).
+///
+/// The callback writes `candidate_count` additive log-likelihood scores into `out_scores` and
+/// returns `true` on success or `false` on degradation/cancellation.
+pub type ChimeExternalBatchScorerFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    left_context: *const c_char,
+    candidates: *const *const c_char,
+    candidate_count: usize,
+    out_scores: *mut f32,
+) -> bool;
+
+struct CallbackNeuralReranker {
+    ctx: *mut c_void,
+    scorer_fn: ChimeExternalBatchScorerFn,
+}
+
+impl std::fmt::Debug for CallbackNeuralReranker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackNeuralReranker").finish()
+    }
+}
+
+// SAFETY: `CallbackNeuralReranker` is exclusively used synchronously within the duration of a
+// single `chime_session_rescore_guided` call on the caller's thread and never escapes.
+unsafe impl Send for CallbackNeuralReranker {}
+// SAFETY: Same synchronous single-thread lifetime invariant as `Send`.
+unsafe impl Sync for CallbackNeuralReranker {}
+
+impl CallbackNeuralReranker {
+    fn invoke_batch(&self, left_context: &str, candidates: &[Candidate]) -> Vec<f32> {
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let Ok(c_left) = CString::new(left_context.replace('\0', "")) else {
+            return vec![0.0; candidates.len()];
+        };
+        let c_cands: Vec<CString> = candidates
+            .iter()
+            .map(|c| {
+                CString::new(c.text.replace('\0', "")).unwrap_or_else(|_| CString::default())
+            })
+            .collect();
+        let ptrs: Vec<*const c_char> = c_cands.iter().map(|s| s.as_ptr()).collect();
+        let mut out = vec![0.0_f32; candidates.len()];
+        // SAFETY: All CString buffers and `out` remain live and valid for the duration of the
+        // synchronous callback invocation.
+        let ok = unsafe {
+            (self.scorer_fn)(
+                self.ctx,
+                c_left.as_ptr(),
+                ptrs.as_ptr(),
+                ptrs.len(),
+                out.as_mut_ptr(),
+            )
+        };
+        if ok {
+            for v in &mut out {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+            out
+        } else {
+            vec![0.0; candidates.len()]
+        }
+    }
+}
+
+impl NeuralReranker for CallbackNeuralReranker {
+    fn score_batch(
+        &self,
+        left_context: &str,
+        _app_bundle_id: &str,
+        candidates: &[Candidate],
+    ) -> Vec<f32> {
+        self.invoke_batch(left_context, candidates)
+    }
+
+    fn score_open_prefix_batch(
+        &self,
+        left_context: &str,
+        _app_bundle_id: &str,
+        candidates: &[Candidate],
+    ) -> Vec<f32> {
+        self.invoke_batch(left_context, candidates)
+    }
+}
+
+/// Synchronously re-decodes an active composing session with an external batch scorer callback
+/// (for example iOS `CoreMLMicroReranker` on ANE) to enable mid-sentence open-prefix beam
+/// guidance, full-sentence reranking, and `{的, 地, 得}` polish (`RES-150 Wave 11c`).
+///
+/// Returns `NULL` if `generation_id` is stale, `scorer_fn` is null, or the session is not
+/// eligible. Non-null return must be freed via [`chime_string_free`].
+///
+/// # Safety
+///
+/// `engine` must be valid, and `scorer_ctx` must remain valid for all synchronous invocations of
+/// `scorer_fn` before this function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_session_rescore_guided(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    generation_id: u64,
+    scorer_ctx: *mut c_void,
+    scorer_fn: Option<ChimeExternalBatchScorerFn>,
+) -> *mut c_char {
+    let Some(scorer_fn) = scorer_fn else {
+        return std::ptr::null_mut();
+    };
+    let reranker: Arc<dyn NeuralReranker> = Arc::new(CallbackNeuralReranker {
+        ctx: scorer_ctx,
+        scorer_fn,
+    });
+    // SAFETY: Caller contract guarantees `engine` and `scorer_ctx` are valid for this call.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            eng.rescore_session_with_external_reranker(
+                session_id,
+                generation_id,
+                &reranker,
+                current_epoch_secs(),
+            )
+            .map_or(std::ptr::null_mut(), |resp| encode_json(&resp))
+        })
+    }
+}
+
 /// Imports an external dictionary or `.imepack` path and hot-mounts it. Returns imported count, or
 /// `-1` on error.
 ///
@@ -953,5 +1087,89 @@ mod tests {
 
         let empty = parse_touch_neighbors_json("not-json");
         assert!(empty.neighbors.is_empty());
+    }
+
+    unsafe extern "C" fn mock_guided_scorer(
+        ctx: *mut c_void,
+        _left_context: *const c_char,
+        candidates: *const *const c_char,
+        candidate_count: usize,
+        out_scores: *mut f32,
+    ) -> bool {
+        if !ctx.is_null() {
+            // SAFETY: Test passes a valid `&mut usize` counter.
+            let calls = unsafe { &mut *ctx.cast::<usize>() };
+            *calls += 1;
+        }
+        for i in 0..candidate_count {
+            // SAFETY: `candidates` and `out_scores` have `candidate_count` elements.
+            let ptr = unsafe { *candidates.add(i) };
+            let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+            let score = if text.contains('得') { 4.0 } else { 0.0 };
+            unsafe {
+                *out_scores.add(i) = score;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn test_guided_rescore_ffi_respects_generation_and_invokes_callback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let engine = chime_engine_new();
+        assert!(!engine.is_null());
+        let bundle = CString::new("app.tyrchen.chime.ios")?;
+        // SAFETY: Valid engine and C string.
+        let sid = unsafe { chime_session_create(engine, bundle.as_ptr()) };
+        assert_ne!(sid, 0);
+
+        let mut last_gen = 0u64;
+        for ch in b"wode" {
+            // SAFETY: Valid engine and session id.
+            let ptr = unsafe { chime_process_key(engine, sid, *ch, 0, false, false, false) };
+            assert!(!ptr.is_null());
+            let json = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            unsafe { chime_string_free(ptr) };
+            let resp: EngineResponse = serde_json::from_str(&json)?;
+            last_gen = resp.generation_id;
+        }
+        assert!(last_gen > 0);
+
+        // Stale generation returns NULL without invoking callback.
+        let mut call_count = 0usize;
+        // SAFETY: Valid engine, session id, and callback context.
+        let stale = unsafe {
+            chime_session_rescore_guided(
+                engine,
+                sid,
+                last_gen.saturating_sub(1),
+                (&raw mut call_count).cast::<c_void>(),
+                Some(mock_guided_scorer),
+            )
+        };
+        assert!(stale.is_null());
+        assert_eq!(call_count, 0);
+
+        // Current generation invokes callback and returns valid JSON snapshot.
+        // SAFETY: Valid engine, session id, and callback context.
+        let fresh = unsafe {
+            chime_session_rescore_guided(
+                engine,
+                sid,
+                last_gen,
+                (&raw mut call_count).cast::<c_void>(),
+                Some(mock_guided_scorer),
+            )
+        };
+        assert!(!fresh.is_null());
+        assert!(call_count >= 1);
+        let json = unsafe { CStr::from_ptr(fresh) }.to_string_lossy().into_owned();
+        unsafe { chime_string_free(fresh) };
+        let resp: EngineResponse = serde_json::from_str(&json)?;
+        assert!(resp.candidates.first().is_some_and(|c| c.text.contains('得')));
+
+        // SAFETY: Clean up test engine.
+        unsafe { chime_engine_free(engine) };
+        Ok(())
     }
 }

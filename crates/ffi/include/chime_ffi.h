@@ -57,6 +57,22 @@ void chime_engine_memory_warning(ChimeEngineHandle *engine);
 char *chime_select_candidate(ChimeEngineHandle *engine, uint64_t session_id, size_t index);
 char *chime_poll_async_rerank(ChimeEngineHandle *engine, uint64_t session_id);
 
+typedef bool (*ChimeExternalBatchScorerFn)(
+    void *ctx,
+    const char *left_context,
+    const char *const *candidates,
+    size_t candidate_count,
+    float *out_scores
+);
+
+char *chime_session_rescore_guided(
+    ChimeEngineHandle *engine,
+    uint64_t session_id,
+    uint64_t generation_id,
+    void *scorer_ctx,
+    ChimeExternalBatchScorerFn scorer_fn
+);
+
 int64_t chime_import_asset(ChimeEngineHandle *engine, const char *asset_path);
 bool chime_remove_pack(ChimeEngineHandle *engine, const char *pack_id);
 void chime_reload_assets(ChimeEngineHandle *engine);

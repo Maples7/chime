@@ -29,6 +29,8 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
     public static let maxLeftContextTokens: Int = 16
     public static let maxScoredTokensPerCandidate: Int = maxSequenceLength - maxLeftContextTokens - 1
     public static let stage1ScoreWeight: Float = 2.5
+    /// Additive ANE log-prob scale used during mid-sentence beam guidance (`RES-150 Wave 11c`).
+    public static let guidedBeamScale: Float = 0.28
     public static let minimumAvailableMemoryBytes: UInt64 = 24 * 1024 * 1024
     public static let compiledModelFilename = "ChimeIOS4L.mlmodelc"
     public static let vocabFilename = "vocab.json"
@@ -181,6 +183,150 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
                 completion(stillCurrent ? result : nil)
             }
         }
+    }
+
+    /// Asynchronously ensures the CoreML ANE model + vocab are warm-loaded on `workerQueue`
+    /// without blocking `@MainActor`, invoking `completion(true)` only when warm and current.
+    public func prepareWarm(
+        generation: UInt64,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        let capturedEpoch: UInt64 = stateLock.withLock { state in
+            if generation >= state.latestGeneration {
+                state.latestGeneration = generation
+            }
+            return state.cancelEpoch
+        }
+        guard #available(iOS 18.0, *), isAvailable else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        workerQueue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            let ready = self.isRequestCurrent(generation: generation, expectedEpoch: capturedEpoch)
+                && self.ensureModelLoadedOnWorkerQueue()
+            let stillCurrent = self.isRequestCurrent(generation: generation, expectedEpoch: capturedEpoch)
+            DispatchQueue.main.async {
+                completion(ready && stillCurrent)
+            }
+        }
+    }
+
+    /// Synchronously scores an arbitrary batch of candidate strings (`<= 12` typical) on the
+    /// already-warm ANE model in fixed `[6, 48]` chunks (`~0.8 ms` per chunk), returning scaled
+    /// additive log-likelihood bonuses for Rust mid-sentence beam guidance (`Wave 11c`).
+    ///
+    /// Never performs a cold model load; returns `nil` if the model is unloaded or headroom `< 24 MB`.
+    public func scoreBatchSync(
+        leftContext: String,
+        candidates: [String],
+        scale: Float = CoreMLMicroReranker.guidedBeamScale
+    ) -> [Float]? {
+        guard #available(iOS 18.0, *), !candidates.isEmpty, Self.hasSufficientMemory() else {
+            return nil
+        }
+        return workerQueue.sync { [weak self] () -> [Float]? in
+            guard let self,
+                  Self.hasSufficientMemory(),
+                  let loadedModel = self.model,
+                  let loadedVocab = self.vocab
+            else {
+                if !Self.hasSufficientMemory() {
+                    self?.unloadLockedOnWorkerQueue()
+                }
+                return nil
+            }
+            return self.scoreRawLogProbsOnWorkerQueue(
+                model: loadedModel,
+                vocab: loadedVocab,
+                leftContext: leftContext,
+                candidates: candidates,
+                scale: scale
+            )
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private func scoreRawLogProbsOnWorkerQueue(
+        model loadedModel: MLModel,
+        vocab loadedVocab: MicroVocab,
+        leftContext: String,
+        candidates: [String],
+        scale: Float
+    ) -> [Float]? {
+        var prefixTokens: [Int32] = [loadedVocab.bosTokenID]
+        let ctxIDs = loadedVocab.encode(leftContext)
+        if !ctxIDs.isEmpty {
+            prefixTokens.append(contentsOf: ctxIDs.suffix(Self.maxLeftContextTokens))
+        }
+        let prefixLen = prefixTokens.count
+        guard let inputIDs = try? MLMultiArray(
+            shape: [NSNumber(value: Self.aneBatchSize), NSNumber(value: Self.maxSequenceLength)],
+            dataType: .int32
+        ) else {
+            return nil
+        }
+        let idPtr = inputIDs.dataPointer.assumingMemoryBound(to: Int32.self)
+        let totalCells = Self.aneBatchSize * Self.maxSequenceLength
+        let maxCandLen = Self.maxSequenceLength - prefixLen
+        let outCols = Self.maxSequenceLength - 1
+
+        var results = [Float](repeating: 0.0, count: candidates.count)
+        var chunkStart = 0
+        while chunkStart < candidates.count {
+            guard Self.hasSufficientMemory() else {
+                unloadLockedOnWorkerQueue()
+                return nil
+            }
+            let chunkEnd = min(chunkStart + Self.aneBatchSize, candidates.count)
+            for i in 0..<totalCells {
+                idPtr[i] = loadedVocab.bosTokenID
+            }
+            var spans: [(start: Int, end: Int)] = []
+            spans.reserveCapacity(chunkEnd - chunkStart)
+            for idx in chunkStart..<chunkEnd {
+                let row = idx - chunkStart
+                let rowBase = row * Self.maxSequenceLength
+                for i in 0..<prefixLen {
+                    idPtr[rowBase + i] = prefixTokens[i]
+                }
+                let cIDs = loadedVocab.encode(candidates[idx])
+                let useLen = min(cIDs.count, maxCandLen)
+                for j in 0..<useLen {
+                    idPtr[rowBase + prefixLen + j] = cIDs[j]
+                }
+                spans.append((start: prefixLen - 1, end: prefixLen + useLen - 1))
+            }
+            guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
+                "input_ids": MLFeatureValue(multiArray: inputIDs),
+            ]),
+                let output = try? loadedModel.prediction(from: provider),
+                let tokenLogProbs = output.featureValue(for: "token_logprobs")?.multiArrayValue
+            else {
+                return nil
+            }
+            for idx in chunkStart..<chunkEnd {
+                let row = idx - chunkStart
+                let span = spans[row]
+                if span.end > span.start {
+                    let sum = Self.sumRowSpan(
+                        array: tokenLogProbs,
+                        row: row,
+                        cols: outCols,
+                        startCol: span.start,
+                        endCol: span.end
+                    )
+                    results[idx] = sum * scale
+                } else {
+                    results[idx] = -1e4 * scale
+                }
+            }
+            chunkStart = chunkEnd
+        }
+        return results
     }
 
     // MARK: - Worker Queue Execution

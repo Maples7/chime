@@ -15,12 +15,14 @@ mod voice_bridge;
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 #[cfg(feature = "neural-mlx")]
 use chime_decoder::apply_anti_jitter_freeze_window;
-use chime_decoder::{Candidate, DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
+pub use chime_decoder::{Candidate, NeuralReranker};
+use chime_decoder::{DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
 use chime_lexicon::{
     CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore,
     import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml, parse_scel_bytes,
@@ -1264,6 +1266,183 @@ impl ChimeEngine {
             Some(self.build_snapshot(pos, true, String::new()))
         } else {
             None
+        }
+    }
+
+    /// Re-decodes an active composing session using an external synchronous [`NeuralReranker`]
+    /// (such as iOS `CoreMLMicroReranker` on Apple Neural Engine) to enable mid-sentence
+    /// open-prefix beam guidance, full-sentence neural scoring, and conservative `{的, 地, 得}`
+    /// grammatical particle polish on Top-1 (`RES-150 Wave 11c`).
+    ///
+    /// Returns `None` if `session_id` is missing, `generation_id` is stale, `raw_buffer` is empty,
+    /// the user has already moved the highlight cursor or expanded the grid (PM-24 WYSIWYG lock),
+    /// or `inline_english_mode` is active.
+    pub fn rescore_session_with_external_reranker(
+        &mut self,
+        session_id: u64,
+        generation_id: u64,
+        reranker: &Arc<dyn NeuralReranker>,
+        now_epoch_secs: u64,
+    ) -> Option<EngineResponse> {
+        #[derive(Debug)]
+        struct ArcRerankerAdapter(Arc<dyn NeuralReranker>);
+        impl NeuralReranker for ArcRerankerAdapter {
+            fn score_batch(
+                &self,
+                left_context: &str,
+                app_bundle_id: &str,
+                candidates: &[Candidate],
+            ) -> Vec<f32> {
+                self.0.score_batch(left_context, app_bundle_id, candidates)
+            }
+
+            fn score_open_prefix_batch(
+                &self,
+                left_context: &str,
+                app_bundle_id: &str,
+                candidates: &[Candidate],
+            ) -> Vec<f32> {
+                self.0
+                    .score_open_prefix_batch(left_context, app_bundle_id, candidates)
+            }
+
+            fn score_contextual_open_batch(
+                &self,
+                left_context: &str,
+                app_bundle_id: &str,
+                candidates: &[Candidate],
+            ) -> Vec<f32> {
+                self.0
+                    .score_contextual_open_batch(left_context, app_bundle_id, candidates)
+            }
+        }
+
+        let idx = self.sessions.iter().position(|s| s.id == session_id)?;
+        if self.inline_english_mode
+            || self.sessions[idx].generation_id != generation_id
+            || self.sessions[idx].raw_buffer.is_empty()
+            || self.sessions[idx].all_candidates.is_empty()
+            || self.sessions[idx].selected_global_idx != 0
+            || self.sessions[idx].grid_expanded
+        {
+            return None;
+        }
+
+        let raw_clone = self.sessions[idx].raw_buffer.clone();
+        let app_clone = self.sessions[idx].app_bundle_id.clone();
+        let effective_left = self.effective_left_context(idx);
+        let touch_hints_clone = self.sessions[idx].touch_hints.clone();
+        let ctx = DecodeContext {
+            left_context: &effective_left,
+            app_bundle_id: &app_clone,
+            scheme: self.config.scheme,
+            fuzzy: self.config.fuzzy,
+            pangu_spacing: self.config.pangu_spacing,
+            uppercase_triggers_english: self.config.uppercase_triggers_english,
+            english_auto_correct: self.config.english_auto_correct,
+            now_epoch_secs,
+            touch_hints: &touch_hints_clone,
+        };
+
+        let guided_decoder =
+            LatticeDecoder::new().with_reranker(Box::new(ArcRerankerAdapter(Arc::clone(reranker))));
+        let mut cands =
+            guided_decoder.decode(&raw_clone, &self.lexicon, &self.user_store, &ctx);
+        if cands.is_empty() {
+            return None;
+        }
+
+        Self::polish_top_candidate_de_particles(&effective_left, &app_clone, reranker.as_ref(), &mut cands);
+
+        self.sessions[idx].all_candidates = cands;
+        self.inject_live_entity_stage1_matches(idx, &raw_clone);
+        self.sessions[idx].tab_completion =
+            extract_tab_only_completion(&mut self.sessions[idx].all_candidates);
+        self.apply_emoji_suggestions(idx);
+
+        Some(self.build_snapshot(idx, true, String::new()))
+    }
+
+    /// Runs a single batched neural check over `{的, 地, 得}` grammatical particle swaps of the
+    /// Top-1 candidate, promoting a swapped variant only when it beats the original by a strict
+    /// hysteresis margin (`+0.12` scaled nats, preventing false flips).
+    fn polish_top_candidate_de_particles(
+        left_context: &str,
+        app_bundle_id: &str,
+        reranker: &dyn NeuralReranker,
+        cands: &mut Vec<Candidate>,
+    ) {
+        const DE_PARTICLES: [char; 3] = ['的', '地', '得'];
+        const HYSTERESIS_MARGIN: f32 = 0.12;
+        const MAX_VARIANTS: usize = 5;
+
+        let Some(top0) = cands.first() else {
+            return;
+        };
+        if matches!(top0.kind, MatchKind::CodeSwitch | MatchKind::Completion) {
+            return;
+        }
+        let orig_text = top0.text.clone();
+        let chars: Vec<char> = orig_text.chars().collect();
+        let mut variants: Vec<Candidate> = Vec::with_capacity(MAX_VARIANTS + 1);
+        variants.push(top0.clone());
+
+        'outer: for (pos, &ch) in chars.iter().enumerate() {
+            if !DE_PARTICLES.contains(&ch) {
+                continue;
+            }
+            for &alt in &DE_PARTICLES {
+                if alt == ch {
+                    continue;
+                }
+                let mut mutated = chars.clone();
+                mutated[pos] = alt;
+                let text: String = mutated.into_iter().collect();
+                if variants.iter().all(|v| v.text != text) {
+                    let mut cand = top0.clone();
+                    cand.text = text;
+                    variants.push(cand);
+                    if variants.len() > MAX_VARIANTS {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if variants.len() <= 1 {
+            return;
+        }
+
+        let scores = reranker.score_batch(left_context, app_bundle_id, &variants);
+        let Some(&base_score) = scores.first() else {
+            return;
+        };
+        if !base_score.is_finite() {
+            return;
+        }
+        let mut best_idx = 0usize;
+        let mut best_score = base_score;
+        for (i, &sc) in scores.iter().enumerate().skip(1) {
+            if sc.is_finite() && sc > best_score {
+                best_score = sc;
+                best_idx = i;
+            }
+        }
+        if best_idx > 0 && (best_score - base_score) >= HYSTERESIS_MARGIN {
+            let winner_text = variants[best_idx].text.clone();
+            cands[0].text.clone_from(&winner_text);
+            let mut seen_top = false;
+            cands.retain(|c| {
+                if c.text == winner_text {
+                    if seen_top {
+                        false
+                    } else {
+                        seen_top = true;
+                        true
+                    }
+                } else {
+                    true
+                }
+            });
         }
     }
 

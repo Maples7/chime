@@ -606,9 +606,43 @@ final class KeyboardViewController: UIInputViewController {
         let topK = min(CoreMLMicroReranker.maxCandidates, snapshotCandidates.count)
         let texts = snapshotCandidates.prefix(topK).map(\.text)
         let scores = snapshotCandidates.prefix(topK).map(\.score)
+        let needsGuidedBeam = resp.preeditText.count >= 8
+            || (snapshotCandidates.first?.text.contains(where: { $0 == "的" || $0 == "地" || $0 == "得" }) == true)
 
         let work = DispatchWorkItem { [weak self] in
             guard let strongSelf = self else { return }
+            if needsGuidedBeam {
+                // Wave 11c: Warm model off-main, then run Rust mid-sentence ANE beam guidance
+                // (`+88` Top-5 ceiling on long sentences) + `{的, 地, 得}` polish (`~2-3 ms` total).
+                CoreMLMicroReranker.shared.prepareWarm(generation: gen) { [weak strongSelf] warm in
+                    guard let self = strongSelf,
+                          warm,
+                          self.microRerankGen == gen,
+                          !self.isGridExpanded,
+                          !self.isSecureTextField,
+                          let bridge = self.engineBridge
+                    else { return }
+                    guard let guidedResp = bridge.rescoreGuided(generationID: resp.generationID, scorer: { left, cands in
+                        CoreMLMicroReranker.shared.scoreBatchSync(
+                            leftContext: left,
+                            candidates: cands,
+                            scale: CoreMLMicroReranker.guidedBeamScale
+                        )
+                    }),
+                          !guidedResp.candidates.isEmpty
+                    else { return }
+
+                    // Skip UI redraw if candidate order and Top-1 text are identical.
+                    if guidedResp.candidates.prefix(6).map(\.text) == snapshotCandidates.prefix(6).map(\.text) {
+                        return
+                    }
+                    self.microRerankedEngineIndices = nil
+                    self.lastResponse = guidedResp
+                    self.refreshUI()
+                }
+                return
+            }
+
             CoreMLMicroReranker.shared.rescore(
                 leftContext: leftContext,
                 candidates: texts,
