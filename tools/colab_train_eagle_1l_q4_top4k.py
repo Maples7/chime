@@ -555,9 +555,14 @@ def main() -> None:
         oids = tok.encode(text, add_special_tokens=False)
         return [int(old_to_new_cpu[i]) for i in oids if 0 <= i < orig_vocab and old_to_new_cpu[i] >= 0]
 
-    ckpt_path = pathlib.Path(
-        hf_hub_download(
-            HF_REPO, "voice/pro-1.7b/s2_2_q3_qat_fp16/model.safetensors", local_dir=str(args.work_dir / "hf_cache")
+    local_ckpt = args.work_dir / "pro_s22_model.safetensors"
+    ckpt_path = (
+        local_ckpt
+        if local_ckpt.is_file() and local_ckpt.stat().st_size > 1_000_000_000
+        else pathlib.Path(
+            hf_hub_download(
+                HF_REPO, "voice/pro-1.7b/s2_2_q3_qat_fp16/model.safetensors", local_dir=str(args.work_dir / "hf_cache")
+            )
         )
     )
     print(f"=== [Wave 3 EAGLE-1L-Q4-Top{args.shortlist_size}] Frozen Golden Pro 1.7B S2.2 ({ckpt_path.name}) ===", flush=True)
@@ -733,12 +738,11 @@ def main() -> None:
     )
 
     def build_asr_prompt(response: str) -> str:
-        msgs = [
-            {"role": "system", "content": ""},
-            {"role": "user", "content": [{"type": "audio", "audio": ""}]},
-            {"role": "assistant", "content": response},
-        ]
-        return processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+        return (
+            "<|im_start|>system\n<|im_end|>\n"
+            "<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|><|im_end|>\n"
+            f"<|im_start|>assistant\n{response}<|im_end|>"
+        )
 
     rng = random.Random(args.seed)
     opt = torch.optim.AdamW(eagle.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
@@ -780,6 +784,7 @@ def main() -> None:
         h_all = h_all[:, :L, :]
         s_ids = s_ids[:, :L]
         shift_mask = resp_mask[:, 1:L] & valid_tok[:, 1:L]
+        assert bool(shift_mask.any().item()), f"FATAL: empty shift_mask (im_starts missing in prompt, L={L})"
         k_steps = max(1, min(rollout_k, len(rollout_weights)))
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             total_l = h_all.sum() * 0.0

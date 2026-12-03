@@ -23,5 +23,9 @@
   "voice_edit_tagger_version": "0.25.0",
   "voice_edit_tagger_url": "https://github.com/tyrchen/chime/releases/download/v0.25.0/chime-voice-edit-tagger-v0.25.0.zip",
   "voice_edit_tagger_sha256": "407de59a6a1200a9908cc2dd246cbbd4274aff1756903f22458bede80b069272",
-  "voice_edit_tagger_bytes": 77985093
+  "voice_edit_tagger_bytes": 77985093,
+  "micro_model_version": "0.28.0-beta.1",
+  "micro_pack_url": "https://github.com/tyrchen/chime/releases/download/v0.28.0-beta.1/chime-ios-micro-snlm-4l-q4.zip",
+  "micro_pack_sha256": "01096e2158ef91c975356aa2dde5990b75e3d256677d680e2d6dafbc529ac6dc",
+  "micro_pack_bytes": 6055877
 }
