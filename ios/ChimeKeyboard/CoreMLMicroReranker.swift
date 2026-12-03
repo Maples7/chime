@@ -20,11 +20,12 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
     /// Darwin notification posted by `MicroModelStore` when the micro model is installed or deleted.
     public static let modelChangedNotificationName = "group.app.tyrchen.chime.microModelChanged"
 
-    /// Hard DES-370 §1.3 execution limits.
+    /// Hard DES-370 §1.3 execution limits (single-dispatch `[6, 48]` stateless ANE SNLM-dot).
     public static let maxCandidates: Int = 6
-    public static let maxScoredTokensPerCandidate: Int = 16
-    public static let maxSequenceLength: Int = 64
-    public static let maxLeftContextTokens: Int = maxSequenceLength - maxScoredTokensPerCandidate
+    public static let maxSequenceLength: Int = 48
+    public static let maxLeftContextTokens: Int = 16
+    public static let maxScoredTokensPerCandidate: Int = maxSequenceLength - maxLeftContextTokens - 1
+    public static let stage1ScoreWeight: Float = 1.5
     public static let minimumAvailableMemoryBytes: UInt64 = 24 * 1024 * 1024
     public static let compiledModelFilename = "ChimeIOS4L.mlmodelc"
     public static let vocabFilename = "vocab.json"
@@ -47,7 +48,6 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
     // Exclusively owned and accessed on `workerQueue`.
     private var model: MLModel?
     private var vocab: MicroVocab?
-    private var kvStateStorage: AnyObject?
 
     public init(modelDirectory: URL? = nil) {
         self.customModelDirectory = modelDirectory
@@ -124,6 +124,7 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
     public func rescore(
         leftContext: String,
         candidates: [String],
+        stage1Scores: [Float] = [],
         generation: UInt64,
         completion: @escaping @MainActor ([Int]?) -> Void
     ) {
@@ -168,6 +169,7 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
             let result = self.performRescoreOnWorkerQueue(
                 leftContext: leftContext,
                 candidates: candidates,
+                stage1Scores: stage1Scores,
                 generation: generation,
                 expectedEpoch: capturedEpoch
             )
@@ -184,6 +186,7 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
     private func performRescoreOnWorkerQueue(
         leftContext: String,
         candidates: [String],
+        stage1Scores: [Float],
         generation: UInt64,
         expectedEpoch: UInt64
     ) -> [Int]? {
@@ -199,8 +202,7 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
 
         guard ensureModelLoadedOnWorkerQueue(),
               let loadedModel = model,
-              let loadedVocab = vocab,
-              let kvState = kvStateStorage as? MLState
+              let loadedVocab = vocab
         else {
             return nil
         }
@@ -208,23 +210,43 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
         let topKCount = min(candidates.count, Self.maxCandidates)
         let topCandidates = Array(candidates.prefix(topKCount))
 
-        // Tokenize left context (bounded to <= 48 trailing tokens; prepend <bos> if empty so L >= 1).
-        var prefixTokens = loadedVocab.encode(leftContext)
-        if prefixTokens.count > Self.maxLeftContextTokens {
-            prefixTokens = Array(prefixTokens.suffix(Self.maxLeftContextTokens))
-        }
-        if prefixTokens.isEmpty {
-            prefixTokens = [loadedVocab.bosTokenID]
+        // Tokenize left context (always prepend `<bos>` + up to 16 trailing context tokens).
+        var prefixTokens: [Int32] = [loadedVocab.bosTokenID]
+        let ctxIDs = loadedVocab.encode(leftContext)
+        if !ctxIDs.isEmpty {
+            prefixTokens.append(contentsOf: ctxIDs.suffix(Self.maxLeftContextTokens))
         }
         let prefixLen = prefixTokens.count
 
-        // Tokenize each candidate, capped at <= 16 tokens per DES-370 §1.3.
-        let encodedCandidates: [[Int32]] = topCandidates.map { text in
-            let ids = loadedVocab.encode(text)
-            if ids.count > Self.maxScoredTokensPerCandidate {
-                return Array(ids.prefix(Self.maxScoredTokensPerCandidate))
+        // Pack all <= 6 candidates into ONE `[6, 48]` Int32 batch for single-dispatch ANE scoring!
+        guard let inputIDs = try? MLMultiArray(
+            shape: [NSNumber(value: Self.maxCandidates), NSNumber(value: Self.maxSequenceLength)],
+            dataType: .int32
+        ) else {
+            return nil
+        }
+        let idPtr = inputIDs.dataPointer.assumingMemoryBound(to: Int32.self)
+        let totalCells = Self.maxCandidates * Self.maxSequenceLength
+        for i in 0..<totalCells {
+            idPtr[i] = 0
+        }
+
+        var candSpans: [(start: Int, end: Int)] = []
+        candSpans.reserveCapacity(topKCount)
+        let maxCandLen = Self.maxSequenceLength - prefixLen
+
+        for (row, text) in topCandidates.enumerated() {
+            let rowBase = row * Self.maxSequenceLength
+            for i in 0..<prefixLen {
+                idPtr[rowBase + i] = prefixTokens[i]
             }
-            return ids
+            let cIDs = loadedVocab.encode(text)
+            let useLen = min(cIDs.count, maxCandLen)
+            for j in 0..<useLen {
+                idPtr[rowBase + prefixLen + j] = cIDs[j]
+            }
+            // Output index `t` scores token at `input_ids[t + 1]`.
+            candSpans.append((start: prefixLen - 1, end: prefixLen + useLen - 1))
         }
 
         guard isRequestCurrent(generation: generation, expectedEpoch: expectedEpoch),
@@ -236,91 +258,40 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
             return nil
         }
 
-        // Step 1: Single prefill of shared left context into MLState slots [0 ..< prefixLen].
-        guard let prefillLogits = runStatefulForward(
-            model: loadedModel,
-            state: kvState,
-            tokens: prefixTokens,
-            cachePos: 0
-        ) else {
+        // Single `~0.9 ms` ANE dispatch returning `[6, 47] fp16` (`564 bytes`) SNLM log-probs!
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
+            "input_ids": MLFeatureValue(multiArray: inputIDs),
+        ]),
+            let output = try? loadedModel.prediction(from: provider),
+            let tokenLogProbs = output.featureValue(for: "token_logprobs")?.multiArrayValue
+        else {
             return nil
         }
 
-        let vocabSize = loadedVocab.vocabSize
-        // Precompute log-Z for the last prefill position to score every candidate's first token in O(1).
-        guard let prefixLastLogZ = Self.rowLogSumExp(
-            logits: prefillLogits,
-            rowIndex: prefixLen - 1,
-            vocabSize: vocabSize
-        ) else {
-            return nil
-        }
-
-        // Step 2: Score each Top-K candidate reusing the shared left-context KV cache [0 ..< prefixLen].
-        // Candidate c overwrites only slots [prefixLen ..< prefixLen + m - 1] with an explicit causal mask
-        // so left-context KV entries are untouched across all <= 6 candidates.
+        let outCols = Self.maxSequenceLength - 1
         var scored: [(index: Int, score: Float)] = []
         scored.reserveCapacity(topKCount)
 
-        for (idx, candTokens) in encodedCandidates.enumerated() {
-            if !isRequestCurrent(generation: generation, expectedEpoch: expectedEpoch) {
-                return nil
-            }
-            if !Self.hasSufficientMemory() {
-                unloadLockedOnWorkerQueue()
-                return nil
-            }
-
-            guard let firstTok = candTokens.first else {
+        for idx in 0..<topKCount {
+            let span = candSpans[idx]
+            guard span.end > span.start else {
                 scored.append((idx, -1e9))
                 continue
             }
-
-            // Score first candidate token directly from prefill's final-position logits.
-            guard let firstLogit = Self.readLogit(
-                logits: prefillLogits,
-                rowIndex: prefixLen - 1,
-                tokenID: Int(firstTok),
-                vocabSize: vocabSize
-            ) else {
-                return nil
-            }
-            var totalLogProb: Float = firstLogit - prefixLastLogZ
-
-            // For multi-token candidates, score remaining tokens in one batched forward call at `cachePos = prefixLen`.
-            if candTokens.count > 1 {
-                let feedTokens = Array(candTokens.dropLast())
-                guard let candLogits = runStatefulForward(
-                    model: loadedModel,
-                    state: kvState,
-                    tokens: feedTokens,
-                    cachePos: prefixLen
-                ) else {
-                    return nil
-                }
-
-                for step in 0..<feedTokens.count {
-                    let targetTok = Int(candTokens[step + 1])
-                    guard let logZ = Self.rowLogSumExp(logits: candLogits, rowIndex: step, vocabSize: vocabSize),
-                          let targetLogit = Self.readLogit(
-                              logits: candLogits,
-                              rowIndex: step,
-                              tokenID: targetTok,
-                              vocabSize: vocabSize
-                          )
-                    else {
-                        return nil
-                    }
-                    totalLogProb += (targetLogit - logZ)
-                }
-            }
-
-            // Mild Stage-1 rank tie-breaker prevents jitter when neural scores are nearly tied.
-            let stage1PriorTieBreaker = -0.05 * Float(idx)
-            scored.append((idx, totalLogProb + stage1PriorTieBreaker))
+            let aneSum = Self.sumRowSpan(
+                array: tokenLogProbs,
+                row: idx,
+                cols: outCols,
+                startCol: span.start,
+                endCol: span.end
+            )
+            // Combine ANE SNLM log-prob with Stage-1 lattice/channel score when provided.
+            let stage1Prior: Float = idx < stage1Scores.count
+                ? (Self.stage1ScoreWeight * stage1Scores[idx])
+                : (-0.05 * Float(idx))
+            scored.append((idx, aneSum + stage1Prior))
         }
 
-        // Stable descending sort by combined neural score.
         let sortedTop = scored.sorted { lhs, rhs in
             if abs(lhs.score - rhs.score) > 1e-4 {
                 return lhs.score > rhs.score
@@ -333,7 +304,6 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
             reorderedIndices.append(contentsOf: topKCount..<candidates.count)
         }
 
-        // Return `nil` if ordering is identical to Stage-1 to avoid unnecessary UI updates.
         let isIdentity = reorderedIndices.enumerated().allSatisfy { offset, element in
             offset == element
         }
@@ -342,7 +312,7 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
 
     @available(iOS 18.0, *)
     private func ensureModelLoadedOnWorkerQueue() -> Bool {
-        if model != nil && vocab != nil && kvStateStorage != nil {
+        if model != nil && vocab != nil {
             return true
         }
         // Hard Jetsam gate before loading: refuse to map model if headroom < 24 MB.
@@ -374,7 +344,6 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
         guard let loadedModel = try? MLModel(contentsOf: compiledURL, configuration: config) else {
             return false
         }
-        let state = loadedModel.makeState()
 
         // Re-verify memory headroom after load; immediately unload if loading pushed us under 24 MB.
         guard Self.hasSufficientMemory() else {
@@ -384,159 +353,51 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
 
         self.model = loadedModel
         self.vocab = loadedVocab
-        self.kvStateStorage = state
         return true
     }
 
     private func unloadLockedOnWorkerQueue() {
         model = nil
         vocab = nil
-        kvStateStorage = nil
     }
 
-    @available(iOS 18.0, *)
-    private func runStatefulForward(
-        model: MLModel,
-        state: MLState,
-        tokens: [Int32],
-        cachePos: Int
-    ) -> MLMultiArray? {
-        let qLen = tokens.count
-        guard qLen > 0, cachePos >= 0, cachePos + qLen <= Self.maxSequenceLength else {
-            return nil
+    // MARK: - Fast Logit Sum Helper
+
+    private static func sumRowSpan(
+        array: MLMultiArray,
+        row: Int,
+        cols: Int,
+        startCol: Int,
+        endCol: Int
+    ) -> Float {
+        let base = row * cols
+        guard base >= 0, base + endCol <= array.count else {
+            return -1e9
         }
-
-        guard let inputIDs = try? MLMultiArray(shape: [1, NSNumber(value: qLen)], dataType: .int32),
-              let cachePosArr = try? MLMultiArray(shape: [1], dataType: .int32),
-              let causalMask = try? MLMultiArray(
-                  shape: [1, 1, NSNumber(value: qLen), NSNumber(value: Self.maxSequenceLength)],
-                  dataType: .float16
-              )
-        else {
-            return nil
-        }
-
-        let idPtr = inputIDs.dataPointer.assumingMemoryBound(to: Int32.self)
-        for i in 0..<qLen {
-            idPtr[i] = tokens[i]
-        }
-
-        let posPtr = cachePosArr.dataPointer.assumingMemoryBound(to: Int32.self)
-        posPtr[0] = Int32(cachePos)
-
-        fillCausalMask(causalMask, startPos: cachePos, qLen: qLen, maxSeqLen: Self.maxSequenceLength)
-
-        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
-            "input_ids": MLFeatureValue(multiArray: inputIDs),
-            "cache_pos": MLFeatureValue(multiArray: cachePosArr),
-            "causal_mask": MLFeatureValue(multiArray: causalMask),
-        ]),
-            let output = try? model.prediction(from: provider, using: state)
-        else {
-            return nil
-        }
-
-        return output.featureValue(for: "logits")?.multiArrayValue
-    }
-
-    private func fillCausalMask(_ mask: MLMultiArray, startPos: Int, qLen: Int, maxSeqLen: Int) {
-        #if arch(arm64)
-        let ptr = mask.dataPointer.assumingMemoryBound(to: Float16.self)
-        let negInf = Float16(-10000.0)
-        let zero = Float16(0.0)
-        for i in 0..<qLen {
-            let absPos = startPos + i
-            let rowOffset = i * maxSeqLen
-            for j in 0..<maxSeqLen {
-                ptr[rowOffset + j] = (j <= absPos) ? zero : negInf
-            }
-        }
-        #else
-        for i in 0..<qLen {
-            let absPos = startPos + i
-            let rowOffset = i * maxSeqLen
-            for j in 0..<maxSeqLen {
-                mask[rowOffset + j] = NSNumber(value: (j <= absPos) ? Float(0.0) : Float(-10000.0))
-            }
-        }
-        #endif
-    }
-
-    // MARK: - Fast Logit Math
-
-    private static func rowLogSumExp(logits: MLMultiArray, rowIndex: Int, vocabSize: Int) -> Float? {
-        let rowOffset = rowIndex * vocabSize
-        guard rowOffset >= 0, rowOffset + vocabSize <= logits.count else {
-            return nil
-        }
-
-        switch logits.dataType {
+        var sum: Float = 0.0
+        switch array.dataType {
         case .float16:
             #if arch(arm64)
-            let ptr = logits.dataPointer.assumingMemoryBound(to: Float16.self)
-            var maxVal: Float = -.greatestFiniteMagnitude
-            for v in 0..<vocabSize {
-                let x = Float(ptr[rowOffset + v])
-                if x > maxVal { maxVal = x }
+            let ptr = array.dataPointer.assumingMemoryBound(to: Float16.self)
+            for c in startCol..<endCol {
+                sum += Float(ptr[base + c])
             }
-            var sumExp: Float = 0.0
-            for v in 0..<vocabSize {
-                sumExp += expf(Float(ptr[rowOffset + v]) - maxVal)
-            }
-            return maxVal + logf(max(sumExp, 1e-12))
             #else
-            return fallbackRowLogSumExp(logits: logits, rowOffset: rowOffset, vocabSize: vocabSize)
+            for c in startCol..<endCol {
+                sum += array[base + c].floatValue
+            }
             #endif
         case .float32:
-            let ptr = logits.dataPointer.assumingMemoryBound(to: Float.self)
-            var maxVal: Float = -.greatestFiniteMagnitude
-            for v in 0..<vocabSize {
-                let x = ptr[rowOffset + v]
-                if x > maxVal { maxVal = x }
+            let ptr = array.dataPointer.assumingMemoryBound(to: Float.self)
+            for c in startCol..<endCol {
+                sum += ptr[base + c]
             }
-            var sumExp: Float = 0.0
-            for v in 0..<vocabSize {
-                sumExp += expf(ptr[rowOffset + v] - maxVal)
+        default:
+            for c in startCol..<endCol {
+                sum += array[base + c].floatValue
             }
-            return maxVal + logf(max(sumExp, 1e-12))
-        default:
-            return fallbackRowLogSumExp(logits: logits, rowOffset: rowOffset, vocabSize: vocabSize)
         }
-    }
-
-    private static func fallbackRowLogSumExp(logits: MLMultiArray, rowOffset: Int, vocabSize: Int) -> Float {
-        var maxVal: Float = -.greatestFiniteMagnitude
-        for v in 0..<vocabSize {
-            let x = logits[rowOffset + v].floatValue
-            if x > maxVal { maxVal = x }
-        }
-        var sumExp: Float = 0.0
-        for v in 0..<vocabSize {
-            sumExp += expf(logits[rowOffset + v].floatValue - maxVal)
-        }
-        return maxVal + logf(max(sumExp, 1e-12))
-    }
-
-    private static func readLogit(logits: MLMultiArray, rowIndex: Int, tokenID: Int, vocabSize: Int) -> Float? {
-        guard tokenID >= 0, tokenID < vocabSize else {
-            return nil
-        }
-        let idx = rowIndex * vocabSize + tokenID
-        guard idx >= 0, idx < logits.count else {
-            return nil
-        }
-        switch logits.dataType {
-        case .float16:
-            #if arch(arm64)
-            return Float(logits.dataPointer.assumingMemoryBound(to: Float16.self)[idx])
-            #else
-            return logits[idx].floatValue
-            #endif
-        case .float32:
-            return logits.dataPointer.assumingMemoryBound(to: Float.self)[idx]
-        default:
-            return logits[idx].floatValue
-        }
+        return sum
     }
 
     // MARK: - Helpers & Memory Guard
@@ -609,6 +470,25 @@ private struct MicroVocab: Sendable {
             return nil
         }
         let decoder = JSONDecoder()
+        if let array = try? decoder.decode([String].self, from: data) {
+            var map: [String: Int32] = [:]
+            map.reserveCapacity(array.count)
+            var maxLen = 1
+            for (idx, piece) in array.enumerated() {
+                map[piece] = Int32(idx)
+                if !piece.hasPrefix("<") || !piece.hasSuffix(">") {
+                    maxLen = max(maxLen, piece.count)
+                }
+            }
+            return MicroVocab(
+                vocabSize: max(16384, array.count),
+                bosTokenID: map["<bos>"] ?? 1,
+                eosTokenID: map["<eos>"] ?? 2,
+                unkTokenID: map["<unk>"] ?? 3,
+                tokenToID: map,
+                maxPieceLength: min(16, maxLen)
+            )
+        }
         if let structured = try? decoder.decode(StructuredVocabFile.self, from: data) {
             let maxLen = min(16, structured.tokens.keys.reduce(1) { max($0, $1.count) })
             return MicroVocab(

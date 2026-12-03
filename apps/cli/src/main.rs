@@ -1893,11 +1893,46 @@ fn run_large_bench(
                 .iter()
                 .filter(|c| c.consumed_bytes == keys.len())
                 .collect();
-            if full_cands.is_empty() {
-                cands.into_iter().map(|c| c.text).collect()
+            let chosen: Vec<&Candidate> = if full_cands.is_empty() {
+                cands.iter().collect()
             } else {
-                full_cands.into_iter().map(|c| c.text.clone()).collect()
+                full_cands
+            };
+            if dump_cands_out.is_some() {
+                fn esc_s1(s: &str) -> String {
+                    let mut out = String::with_capacity(s.len() + 2);
+                    out.push('"');
+                    for ch in s.chars() {
+                        match ch {
+                            '"' => out.push_str("\\\""),
+                            '\\' => out.push_str("\\\\"),
+                            '\n' => out.push_str("\\n"),
+                            '\r' => out.push_str("\\r"),
+                            '\t' => out.push_str("\\t"),
+                            c => out.push(c),
+                        }
+                    }
+                    out.push('"');
+                    out
+                }
+                let c_json: Vec<String> = chosen
+                    .iter()
+                    .take(6)
+                    .map(|c| format!("{{\"text\":{},\"score\":{:.5}}}", esc_s1(&c.text), c.score))
+                    .collect();
+                let exp_json: Vec<String> = expected_alts.iter().map(|e| esc_s1(e)).collect();
+                dump_lines.push(format!(
+                    "{{\"category\":{},\"scheme\":{},\"left_ctx\":{},\"keys\":{},\"expected\":\
+                     [{}],\"cands\":[{}]}}",
+                    esc_s1(category),
+                    esc_s1(cols[1].trim()),
+                    esc_s1(left_ctx),
+                    esc_s1(keys),
+                    exp_json.join(","),
+                    c_json.join(","),
+                ));
             }
+            chosen.into_iter().map(|c| c.text.clone()).collect()
         };
         let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         let eval_pool: Vec<&str> = eval_owned.iter().map(String::as_str).collect();

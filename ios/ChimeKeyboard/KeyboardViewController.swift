@@ -522,12 +522,14 @@ final class KeyboardViewController: UIInputViewController {
         let snapshotCandidates = resp.candidates
         let topK = min(CoreMLMicroReranker.maxCandidates, snapshotCandidates.count)
         let texts = snapshotCandidates.prefix(topK).map(\.text)
+        let scores = snapshotCandidates.prefix(topK).map(\.score)
 
         let work = DispatchWorkItem { [weak self] in
             guard let strongSelf = self else { return }
             CoreMLMicroReranker.shared.rescore(
                 leftContext: leftContext,
                 candidates: texts,
+                stage1Scores: scores,
                 generation: gen
             ) { [weak strongSelf] reorderedPrefix in
                 guard let self = strongSelf,
