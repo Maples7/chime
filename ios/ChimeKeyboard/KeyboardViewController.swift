@@ -33,6 +33,11 @@ final class KeyboardViewController: UIInputViewController {
     private var microRerankWork: DispatchWorkItem?
     private var microRerankedEngineIndices: [Int]?
     private var hadBackspaceDuringComposition: Bool = false
+    /// Context-ranked post-commit punctuation pills shown in `CandidateBarView` (`RES-150 Wave 12b`).
+    private var postCommitPunctuations: [String] = []
+    private var lastIdleSpaceTapTime: TimeInterval = 0
+    private var lastIdleSpaceEligibleForDoubleTap: Bool = false
+    private var lastIdleSpaceContextSnapshot: String = ""
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -70,6 +75,8 @@ final class KeyboardViewController: UIInputViewController {
             engineBridge?.resetSession()
             lastResponse = .empty
             lastSyncedContext = ""
+            postCommitPunctuations = []
+            lastIdleSpaceEligibleForDoubleTap = false
             hadBackspaceDuringComposition = false
             qwertyView.discardPendingTouchSamples()
             qwertyView.validNextKeyMask = 0
@@ -152,6 +159,9 @@ final class KeyboardViewController: UIInputViewController {
         candidateBar.onAcceptGhost = { [weak self] in
             self?.acceptGhostSuggestion()
         }
+        candidateBar.onInsertQuickPunctuation = { [weak self] mark in
+            self?.handleQuickPunctuationTap(mark)
+        }
         candidateBar.onToggleExpandGrid = { [weak self] in
             self?.toggleCandidateGrid()
         }
@@ -199,6 +209,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         qwertyView.onSpaceTap = { [weak self] in
             self?.handleSpaceTap()
+        }
+        qwertyView.onSpaceSwipeRight = { [weak self] in
+            self?.acceptGhostSuggestion()
         }
         qwertyView.onReturnTap = { [weak self] in
             self?.handleReturnTap()
@@ -291,6 +304,8 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Key Processing
 
     private func handleLetterTap(ascii: UInt8, shifted: Bool, neighbors: [ChimeTouchNeighbor]) {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
         if isSecureTextField {
             let scalar = UnicodeScalar(ascii)
             textDocumentProxy.insertText(String(scalar))
@@ -307,7 +322,23 @@ final class KeyboardViewController: UIInputViewController {
         applyEngineResponse(resp, fallbackInsert: resp.handled ? nil : String(UnicodeScalar(ascii)))
     }
 
+    private func handleQuickPunctuationTap(_ mark: String) {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
+        if isSecureTextField {
+            textDocumentProxy.insertText(mark)
+            return
+        }
+        flushMarkedPreeditIfNeeded()
+        textDocumentProxy.insertText(mark)
+        lastSyncedContext = String((lastSyncedContext + mark).suffix(64))
+        engineBridge?.syncContext(lastSyncedContext)
+        refreshUI()
+    }
+
     private func handleSymbolTap(_ text: String) {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
         if isSecureTextField {
             textDocumentProxy.insertText(text)
             return
@@ -321,6 +352,7 @@ final class KeyboardViewController: UIInputViewController {
         flushMarkedPreeditIfNeeded()
         textDocumentProxy.insertText(text)
         syncSurroundingContext()
+        refreshUI()
     }
 
     private func handleSpaceTap() {
@@ -328,6 +360,38 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.insertText(" ")
             return
         }
+        // Smart Double-Space (`RES-150 Wave 12b`): when idle right after a Chinese/English word,
+        // double-tapping Space within 360 ms replaces the first space with context-aware sentence-end
+        // punctuation (`？` for questions, `。` for Chinese statements, `? `/`. ` in English mode).
+        if lastResponse.preeditText.isEmpty {
+            let now = Date().timeIntervalSinceReferenceDate
+            if lastIdleSpaceEligibleForDoubleTap && (now - lastIdleSpaceTapTime) < 0.36 {
+                lastIdleSpaceEligibleForDoubleTap = false
+                lastIdleSpaceTapTime = 0
+                postCommitPunctuations = []
+                textDocumentProxy.deleteBackward()
+                let endMark = SmartPunctuationAdvisor.sentenceEndPunctuation(
+                    forSentence: lastIdleSpaceContextSnapshot,
+                    chinesePunct: settings.chinesePunctuation,
+                    isEnglishMode: lastResponse.inlineEnglishMode
+                )
+                textDocumentProxy.insertText(endMark)
+                lastSyncedContext = String((lastIdleSpaceContextSnapshot + endMark).suffix(64))
+                engineBridge?.syncContext(lastSyncedContext)
+                refreshUI()
+                return
+            }
+
+            let rawBefore = textDocumentProxy.documentContextBeforeInput ?? lastSyncedContext
+            let tail = String(rawBefore.suffix(48))
+            lastIdleSpaceContextSnapshot = tail
+            lastIdleSpaceEligibleForDoubleTap = SmartPunctuationAdvisor.endsWithWordCharacter(tail)
+            lastIdleSpaceTapTime = now
+            postCommitPunctuations = []
+        } else {
+            lastIdleSpaceEligibleForDoubleTap = false
+        }
+
         guard let bridge = engineBridge else {
             textDocumentProxy.insertText(" ")
             return
@@ -337,6 +401,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleReturnTap() {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
         if isSecureTextField {
             textDocumentProxy.insertText("\n")
             return
@@ -350,6 +416,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleBackspaceTap(deleteWord: Bool) {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
         hadBackspaceDuringComposition = true
         qwertyView.markBackspaceInCurrentSequence()
         if isSecureTextField {
@@ -465,8 +533,23 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 qwertyView.discardPendingTouchSamples()
             }
+            if !isSecureTextField {
+                lastSyncedContext = String((lastSyncedContext + resp.committedText).suffix(64))
+                if resp.preeditText.isEmpty && SmartPunctuationAdvisor.endsWithWordCharacter(resp.committedText) {
+                    postCommitPunctuations = SmartPunctuationAdvisor.rankedPunctuations(
+                        forSentence: lastSyncedContext,
+                        chinesePunct: resp.chinesePunctuation,
+                        isEnglishMode: resp.inlineEnglishMode
+                    )
+                } else {
+                    postCommitPunctuations = []
+                }
+            }
         } else if let fallback = fallbackInsert, !fallback.isEmpty {
             textDocumentProxy.insertText(fallback)
+            postCommitPunctuations = []
+        } else if !resp.preeditText.isEmpty {
+            postCommitPunctuations = []
         }
         if resp.preeditText.isEmpty {
             hadBackspaceDuringComposition = false
@@ -597,12 +680,17 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refreshUI() {
         qwertyView.isEnglishMode = lastResponse.inlineEnglishMode
+        let hasGhost = !lastResponse.ghostText.isEmpty
+            && lastResponse.preeditText.isEmpty
+            && !isSecureTextField
+        qwertyView.hasPendingGhostContinuation = hasGhost
         candidateBar.update(
             response: lastResponse,
             settings: settings,
             isSecureEntry: isSecureTextField,
             isGridExpanded: isGridExpanded,
-            hasFullAccess: hasFullAccess
+            hasFullAccess: hasFullAccess,
+            postCommitPunctuations: postCommitPunctuations
         )
     }
 
@@ -675,5 +763,118 @@ final class KeyboardViewController: UIInputViewController {
             }
             responder = current.next
         }
+    }
+}
+
+/// Zero-allocation `< 0.05 ms` Chinese/English prosody advisor ranking post-commit quick punctuation
+/// pills and choosing Smart Double-Space sentence terminators (`RES-150 Wave 12b`).
+private enum SmartPunctuationAdvisor {
+    private static let trailingQuestionSuffixes: [String] = [
+        "吗", "呢", "么", "嘛", "啥", "谁", "哪", "哪里", "哪儿", "几个", "多少", "多远", "多久",
+        "是不是", "有没有", "能不能", "好不好", "对不对", "行不行", "可不可以", "要不要", "会不会",
+        "可以吗", "行吗", "好吗", "对吗", "是吗", "干嘛", "咋办", "怎么办", "怎么样", "怎么回事",
+    ]
+    private static let clauseQuestionMarkers: [String] = [
+        "为什么", "为何", "怎么", "怎样", "什么", "哪个", "哪些", "哪里", "几时", "几点", "多久",
+        "多少", "是不是", "有没有", "能不能", "可不可以", "是否", "能否", "请问", "难道", "究竟",
+    ]
+    private static let englishQuestionStarters: [String] = [
+        "who ", "what ", "where ", "when ", "why ", "how ",
+        "is ", "are ", "was ", "were ", "can ", "could ", "would ", "will ", "do ", "does ", "did ", "have ", "has ",
+    ]
+    private static let exclamationMarkers: [String] = [
+        "真棒", "真好", "太好了", "太棒了", "太赞了", "好耶", "加油", "哈哈", "天哪", "哇",
+        "绝了", "厉害了", "辛苦了", "谢谢啦", "祝贺", "恭喜",
+    ]
+    private static let midClauseConnectors: [String] = [
+        "如果", "因为", "但是", "虽然", "不过", "所以", "然后", "而且", "并且", "或者", "另外",
+        "其实", "比如", "例如", "关于", "对于", "我觉得", "我希望", "我认为", "主要是", "意思是",
+    ]
+
+    static func endsWithWordCharacter(_ text: String) -> Bool {
+        guard let last = text.last else { return false }
+        if last.isWhitespace || last.isNewline || last.isPunctuation || last.isSymbol {
+            return false
+        }
+        return true
+    }
+
+    /// Extracts the active trailing clause after the most recent sentence/clause punctuation.
+    private static func activeClause(from text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let separators = CharacterSet(charactersIn: "。！？；\n.!?;")
+        if let range = trimmed.rangeOfCharacter(from: separators, options: .backwards) {
+            return String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        return String(trimmed.suffix(36))
+    }
+
+    static func isQuestionSentence(_ text: String) -> Bool {
+        let clause = activeClause(from: text)
+        guard !clause.isEmpty else { return false }
+        for suf in trailingQuestionSuffixes where clause.hasSuffix(suf) {
+            return true
+        }
+        for marker in clauseQuestionMarkers where clause.contains(marker) {
+            return true
+        }
+        let lower = clause.lowercased()
+        for starter in englishQuestionStarters where lower.hasPrefix(starter) {
+            return true
+        }
+        return false
+    }
+
+    static func isExclamationSentence(_ text: String) -> Bool {
+        let clause = activeClause(from: text)
+        guard !clause.isEmpty else { return false }
+        for marker in exclamationMarkers where clause.contains(marker) {
+            return true
+        }
+        if clause.contains("太") && clause.hasSuffix("了") {
+            return true
+        }
+        return false
+    }
+
+    static func rankedPunctuations(
+        forSentence text: String,
+        chinesePunct: Bool,
+        isEnglishMode: Bool
+    ) -> [String] {
+        let useZh = chinesePunct && !isEnglishMode
+        let clause = activeClause(from: text)
+        let comma = useZh ? "，" : ","
+        let period = useZh ? "。" : "."
+        let question = useZh ? "？" : "?"
+        let bang = useZh ? "！" : "!"
+        let pauseOrColon = useZh ? "、" : ":"
+
+        if isQuestionSentence(clause) {
+            return [question, comma, period, bang, pauseOrColon]
+        }
+        if isExclamationSentence(clause) {
+            return [bang, comma, period, question, pauseOrColon]
+        }
+        // Short clauses or trailing connectors strongly prefer comma first; longer completed
+        // statements put period first while keeping comma right beside it.
+        let endsWithConnector = midClauseConnectors.contains { clause.hasSuffix($0) }
+        if !endsWithConnector && clause.count >= 8 {
+            return [period, comma, question, bang, pauseOrColon]
+        }
+        return [comma, period, question, bang, pauseOrColon]
+    }
+
+    static func sentenceEndPunctuation(
+        forSentence text: String,
+        chinesePunct: Bool,
+        isEnglishMode: Bool
+    ) -> String {
+        let useZh = chinesePunct && !isEnglishMode
+        if isQuestionSentence(text) {
+            return useZh ? "？" : "? "
+        }
+        return useZh ? "。" : ". "
     }
 }

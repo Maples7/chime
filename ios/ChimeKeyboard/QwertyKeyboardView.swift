@@ -23,6 +23,7 @@ final class QwertyKeyboardView: UIView {
         enum Kind: Equatable {
             case letter(String)
             case symbol(String)
+            case quickPunct
             case shift
             case backspace
             case switchPage(Page, String)
@@ -40,12 +41,14 @@ final class QwertyKeyboardView: UIView {
     var onLetterTap: ((_ ascii: UInt8, _ shifted: Bool, _ neighbors: [ChimeTouchNeighbor]) -> Void)?
     var onSymbolTap: ((_ text: String) -> Void)?
     var onSpaceTap: (() -> Void)?
+    var onSpaceSwipeRight: (() -> Void)?
     var onReturnTap: (() -> Void)?
     var onBackspaceTap: ((_ deleteWord: Bool) -> Void)?
     var onGlobeTap: (() -> Void)?
     var onToggleChineseEnglish: (() -> Void)?
     var onCursorSlide: ((_ characterOffset: Int) -> Void)?
 
+    var hasPendingGhostContinuation: Bool = false
     var hapticsEnabled: Bool = true
     var needsGlobeKey: Bool = true {
         didSet {
@@ -63,8 +66,12 @@ final class QwertyKeyboardView: UIView {
     }
     var isChinesePunctuation: Bool = true {
         didSet {
-            if oldValue != isChinesePunctuation && currentPage != .letters {
-                rebuildKeys()
+            if oldValue != isChinesePunctuation {
+                if currentPage != .letters {
+                    rebuildKeys()
+                } else {
+                    updateDynamicLabels()
+                }
             }
         }
     }
@@ -186,6 +193,10 @@ final class QwertyKeyboardView: UIView {
     private var trackedTouches: [UITouch: TrackedTouch] = [:]
     private weak var spaceTrackpadTouch: UITouch?
     private weak var backspaceTouch: UITouch?
+    /// Tracks a `123` one-stroke press-drag-release gesture so releasing on any symbol/digit
+    /// inserts it and immediately snaps back to `.letters` (`RES-150 Wave 12b`).
+    private weak var oneStrokeNumbersTouch: UITouch?
+    private var oneStrokeDraggedOntoSymbol: Bool = false
 
     // Backspace repeat timer
     private var backspaceTimer: Timer?
@@ -237,11 +248,16 @@ final class QwertyKeyboardView: UIView {
                 row.append(KeySpec(label: "ABC", kind: .switchPage(.letters, "ABC"), widthWeight: 1.35))
             }
             if needsGlobeKey {
-                row.append(KeySpec(label: "", kind: .globe, widthWeight: 1.15))
+                row.append(KeySpec(label: "", kind: .globe, widthWeight: 1.10))
             }
-            row.append(KeySpec(label: isEnglishMode ? "中" : "En", kind: .toggleChineseEnglish, widthWeight: 1.15))
-            row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 4.35 : 5.5))
-            row.append(KeySpec(label: returnKeyTitle, kind: .returnKey, widthWeight: 2.0))
+            row.append(KeySpec(label: isEnglishMode ? "中" : "En", kind: .toggleChineseEnglish, widthWeight: 1.10))
+            if currentPage == .letters {
+                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 3.55 : 4.65))
+                row.append(KeySpec(label: (isChinesePunctuation && !isEnglishMode) ? "，" : ",", kind: .quickPunct, widthWeight: 1.05))
+            } else {
+                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 4.60 : 5.70))
+            }
+            row.append(KeySpec(label: returnKeyTitle, kind: .returnKey, widthWeight: 1.85))
             return row
         }()
 
@@ -291,11 +307,15 @@ final class QwertyKeyboardView: UIView {
         }
     }
 
-    private func rebuildKeys() {
+    private func rebuildKeys(preservingOneStrokeTouch: UITouch? = nil) {
         stopBackspaceRepeat()
         cancelSpaceTrackpadTimer()
         isSpaceTrackpadActive = false
-        trackedTouches.removeAll(keepingCapacity: true)
+        if preservingOneStrokeTouch == nil {
+            trackedTouches.removeAll(keepingCapacity: true)
+            oneStrokeNumbersTouch = nil
+            oneStrokeDraggedOntoSymbol = false
+        }
         spaceTrackpadTouch = nil
         backspaceTouch = nil
         hidePopup()
@@ -316,6 +336,9 @@ final class QwertyKeyboardView: UIView {
         applyTheme()
         updateDynamicLabels()
         setNeedsLayout()
+        if preservingOneStrokeTouch != nil {
+            layoutIfNeeded()
+        }
     }
 
     override func layoutSubviews() {
@@ -356,7 +379,7 @@ final class QwertyKeyboardView: UIView {
 
     private func baseBackgroundColor(for cap: KeyCapView) -> UIColor {
         switch cap.spec.kind {
-        case .letter, .symbol, .space:
+        case .letter, .symbol, .quickPunct, .space:
             return normalLetterBg
         case .returnKey:
             return .systemBlue
@@ -417,6 +440,14 @@ final class QwertyKeyboardView: UIView {
                 cap.iconView.image = nil
                 cap.label.text = s
                 cap.label.font = .systemFont(ofSize: 20, weight: .regular)
+            case .quickPunct:
+                let useZh = isChinesePunctuation && !isEnglishMode
+                cap.iconView.image = nil
+                cap.label.text = useZh ? "，" : ","
+                cap.label.font = .systemFont(ofSize: 21, weight: .medium)
+                cap.subLabel.text = useZh ? "。" : "."
+                cap.subLabel.isHidden = false
+                cap.setNeedsLayout()
             case .shift:
                 cap.label.text = nil
                 let symbol: String
@@ -659,6 +690,25 @@ final class QwertyKeyboardView: UIView {
         return ranked.prefix(2).map { ChimeTouchNeighbor(key: $0.0, cost: $0.1) }
     }
 
+    private func quickPunctSymbol(from start: CGPoint, to end: CGPoint) -> String {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let useZh = isChinesePunctuation && !isEnglishMode
+        if dy <= -20 && abs(dy) >= abs(dx) {
+            return useZh ? "。" : "."
+        }
+        if dx <= -22 && abs(dx) > abs(dy) {
+            return useZh ? "？" : "?"
+        }
+        if dx >= 22 && abs(dx) > abs(dy) {
+            return useZh ? "！" : "!"
+        }
+        if dy >= 20 && abs(dy) >= abs(dx) {
+            return useZh ? "、" : ":"
+        }
+        return useZh ? "，" : ","
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         // Two-thumb rollover: commit any earlier held letter/symbol/space tap immediately when
         // the next thumb lands so fast overlapping typing never stalls or drops keys.
@@ -668,6 +718,21 @@ final class QwertyKeyboardView: UIView {
             let pt = touch.location(in: self)
             guard let cap = hitKey(at: pt) else { continue }
 
+            // `123` One-Stroke Flick (`RES-150 Wave 12b`): immediately reveal `.numbers` on
+            // touchdown so dragging onto any digit/punctuation and releasing auto-returns to `.letters`.
+            if currentPage == .letters, case .switchPage(.numbers, _) = cap.spec.kind {
+                fireHaptic()
+                currentPage = .numbers
+                oneStrokeNumbersTouch = touch
+                oneStrokeDraggedOntoSymbol = false
+                rebuildKeys(preservingOneStrokeTouch: touch)
+                if let originCap = hitKey(at: pt) {
+                    trackedTouches[touch] = TrackedTouch(cap: originCap, startPoint: pt, lastPoint: pt)
+                    highlight(cap: originCap, pressed: true)
+                }
+                continue
+            }
+
             trackedTouches[touch] = TrackedTouch(cap: cap, startPoint: pt, lastPoint: pt)
             highlight(cap: cap, pressed: true)
             fireHaptic()
@@ -675,6 +740,8 @@ final class QwertyKeyboardView: UIView {
             switch cap.spec.kind {
             case .letter, .symbol:
                 showPopup(for: cap)
+            case .quickPunct:
+                showPopup(for: cap, overrideText: quickPunctSymbol(from: pt, to: pt))
             case .backspace:
                 backspaceTouch = touch
                 markBackspaceInCurrentSequence()
@@ -715,6 +782,13 @@ final class QwertyKeyboardView: UIView {
                 continue
             }
 
+            if case .quickPunct = entry.cap.spec.kind {
+                let sym = quickPunctSymbol(from: entry.startPoint, to: pt)
+                showPopup(for: entry.cap, overrideText: sym)
+                trackedTouches[touch] = entry
+                continue
+            }
+
             if case .backspace = entry.cap.spec.kind {
                 trackedTouches[touch] = entry
                 continue
@@ -726,8 +800,14 @@ final class QwertyKeyboardView: UIView {
                 highlight(cap: hovered, pressed: true)
                 switch hovered.spec.kind {
                 case .letter, .symbol:
+                    if touch === oneStrokeNumbersTouch {
+                        oneStrokeDraggedOntoSymbol = true
+                    }
                     showPopup(for: hovered)
                 default:
+                    if touch === oneStrokeNumbersTouch {
+                        oneStrokeDraggedOntoSymbol = false
+                    }
                     hidePopup()
                 }
             }
@@ -739,6 +819,7 @@ final class QwertyKeyboardView: UIView {
         for touch in touches {
             let pt = touch.location(in: self)
             let wasSpaceTrackpad = (touch === spaceTrackpadTouch && isSpaceTrackpadActive)
+            let wasOneStrokeNumbers = (touch === oneStrokeNumbersTouch)
 
             if touch === backspaceTouch {
                 stopBackspaceRepeat()
@@ -752,12 +833,39 @@ final class QwertyKeyboardView: UIView {
                 }
                 spaceTrackpadTouch = nil
             }
+            if wasOneStrokeNumbers {
+                oneStrokeNumbersTouch = nil
+            }
 
             guard let entry = trackedTouches.removeValue(forKey: touch) else { continue }
             if !entry.committedEarly {
                 unhighlightIfUnused(cap: entry.cap)
+                if wasOneStrokeNumbers {
+                    if oneStrokeDraggedOntoSymbol, case .symbol(let sym) = entry.cap.spec.kind {
+                        oneStrokeDraggedOntoSymbol = false
+                        onSymbolTap?(sym)
+                        currentPage = .letters
+                        rebuildKeys()
+                    } else {
+                        oneStrokeDraggedOntoSymbol = false
+                        // Plain tap on `123` stays on `.numbers` as expected.
+                    }
+                    continue
+                }
                 if !wasSpaceTrackpad {
-                    commitKey(cap: entry.cap, at: pt)
+                    if case .quickPunct = entry.cap.spec.kind {
+                        let sym = quickPunctSymbol(from: entry.startPoint, to: pt)
+                        onSymbolTap?(sym)
+                    } else if case .space = entry.cap.spec.kind,
+                              hasPendingGhostContinuation,
+                              (pt.x - entry.startPoint.x) >= 26,
+                              abs(pt.y - entry.startPoint.y) < 34
+                    {
+                        fireHaptic()
+                        onSpaceSwipeRight?()
+                    } else {
+                        commitKey(cap: entry.cap, at: pt)
+                    }
                 }
             }
         }
@@ -779,6 +887,10 @@ final class QwertyKeyboardView: UIView {
                     updateDynamicLabels()
                 }
                 spaceTrackpadTouch = nil
+            }
+            if touch === oneStrokeNumbersTouch {
+                oneStrokeNumbersTouch = nil
+                oneStrokeDraggedOntoSymbol = false
             }
             if let entry = trackedTouches.removeValue(forKey: touch) {
                 unhighlightIfUnused(cap: entry.cap)
@@ -841,6 +953,8 @@ final class QwertyKeyboardView: UIView {
             }
         case .symbol(let s):
             onSymbolTap?(s)
+        case .quickPunct:
+            onSymbolTap?((isChinesePunctuation && !isEnglishMode) ? "，" : ",")
         case .shift:
             let now = Date().timeIntervalSinceReferenceDate
             if shiftState == .shifted && (now - lastShiftTapTime) < 0.35 {
@@ -884,8 +998,8 @@ final class QwertyKeyboardView: UIView {
         }
     }
 
-    private func showPopup(for cap: KeyCapView) {
-        popupBubble.text = cap.label.text
+    private func showPopup(for cap: KeyCapView, overrideText: String? = nil) {
+        popupBubble.text = overrideText ?? cap.label.text
         let w = max(cap.bounds.width * 1.45, 44)
         let h = cap.bounds.height * 1.25
         let x = min(max(2, cap.center.x - w * 0.5), bounds.width - w - 2)
