@@ -114,11 +114,15 @@ pub enum OutboundRewriteEvent {
 /// resident `Qwen3-1.7B` model + Prompt KV Prefix Cache (saving `~950 MB` unified memory).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceRepairRpcRequest {
-    /// Raw Pass-1 draft utterance.
+    /// Raw Pass-1 draft utterance (or spoken utterance for selection-intent classification).
     pub draft: String,
     /// Optional immediately preceding committed utterance for cross-sentence correction.
     #[serde(default)]
     pub prev_commit: Option<String>,
+    /// Optional highlighted selection text. When present and non-empty, runs the 1-token
+    /// Selection Intent Gate (`COMMAND` vs `INSERT`) instead of voice self-repair.
+    #[serde(default)]
+    pub selected_text: Option<String>,
     /// Retrieved domain/RAG spellings.
     #[serde(default)]
     pub rag_hits: Vec<String>,
@@ -133,6 +137,13 @@ pub struct VoiceRepairRpcResponse {
     pub repaired: Option<String>,
     /// `true` when `repaired` replaces `prev_commit` (`REPLACE:`), `false` for `EDIT:`.
     pub replace_prev: bool,
+    /// `true` when the speaker asked to abort/discard the entire utterance (`CANCEL`).
+    #[serde(default)]
+    pub cancel: bool,
+    /// Populated when `selected_text` was sent: `Some(true)` for `COMMAND` (rewrite),
+    /// `Some(false)` for `INSERT` (direct replace).
+    #[serde(default)]
+    pub is_command: Option<bool>,
     /// Time to first token in milliseconds.
     pub ttft_ms: u64,
     /// End-to-end gate latency in milliseconds.
@@ -162,22 +173,61 @@ pub fn try_remote_voice_repair_gate(
     try_remote_voice_repair_gate_at(&sock_path, draft, prev_commit, rag_hits)
 }
 
+/// Attempts a fast (`< 25 ms` total) 1-token Selection Intent Gate (`COMMAND` vs `INSERT`) RPC
+/// against an already-running `Chime --rewrite-worker` socket. Returns `None` if no rewrite worker
+/// is resident or the loaded `LoRA` does not support the gate.
+#[must_use]
+pub fn try_remote_selection_intent_gate(
+    selected_text: &str,
+    spoken_utterance: &str,
+) -> Option<bool> {
+    let sock_path = default_repair_socket_path()?;
+    let resp = try_remote_selection_intent_gate_at(&sock_path, selected_text, spoken_utterance)?;
+    if resp.supported {
+        resp.is_command
+    } else {
+        None
+    }
+}
+
+fn try_remote_selection_intent_gate_at(
+    sock_path: &Path,
+    selected_text: &str,
+    spoken_utterance: &str,
+) -> Option<VoiceRepairRpcResponse> {
+    let req = VoiceRepairRpcRequest {
+        draft: spoken_utterance.to_string(),
+        prev_commit: None,
+        selected_text: Some(selected_text.to_string()),
+        rag_hits: Vec::new(),
+    };
+    send_rpc_request(sock_path, &req)
+}
+
 fn try_remote_voice_repair_gate_at(
     sock_path: &Path,
     draft: &str,
     prev_commit: Option<&str>,
     rag_hits: &[String],
 ) -> Option<VoiceRepairRpcResponse> {
+    let req = VoiceRepairRpcRequest {
+        draft: draft.to_string(),
+        prev_commit: prev_commit.map(str::to_string),
+        selected_text: None,
+        rag_hits: rag_hits.to_vec(),
+    };
+    send_rpc_request(sock_path, &req)
+}
+
+fn send_rpc_request(
+    sock_path: &Path,
+    req: &VoiceRepairRpcRequest,
+) -> Option<VoiceRepairRpcResponse> {
     let mut stream = UnixStream::connect(sock_path).ok()?;
     let timeout = Duration::from_millis(2500);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = VoiceRepairRpcRequest {
-        draft: draft.to_string(),
-        prev_commit: prev_commit.map(str::to_string),
-        rag_hits: rag_hits.to_vec(),
-    };
-    let mut line = serde_json::to_string(&req).ok()?;
+    let mut line = serde_json::to_string(req).ok()?;
     line.push('\n');
     stream.write_all(line.as_bytes()).ok()?;
     stream.flush().ok()?;
@@ -344,22 +394,51 @@ fn handle_socket_repair_gate(
     loaded_model: Option<&(PathBuf, Qwen3RewriteModel)>,
     req: &VoiceRepairRpcRequest,
 ) -> VoiceRepairRpcResponse {
+    let unsupported = VoiceRepairRpcResponse {
+        supported: false,
+        repaired: None,
+        replace_prev: false,
+        cancel: false,
+        is_command: None,
+        ttft_ms: 0,
+        total_ms: 0,
+    };
     let Some((_, model)) = loaded_model else {
-        return VoiceRepairRpcResponse {
-            supported: false,
-            repaired: None,
-            replace_prev: false,
-            ttft_ms: 0,
-            total_ms: 0,
-        };
+        return unsupported;
     };
     if !model.supports_self_repair_gate() {
-        return VoiceRepairRpcResponse {
-            supported: false,
-            repaired: None,
-            replace_prev: false,
-            ttft_ms: 0,
-            total_ms: 0,
+        return unsupported;
+    }
+    if let Some(sel) = req
+        .selected_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match model.run_selection_intent_gate(sel, &req.draft) {
+            Ok((crate::intent::SelectionIntent::Rewrite { .. }, latency_ms)) => {
+                VoiceRepairRpcResponse {
+                    supported: true,
+                    repaired: None,
+                    replace_prev: false,
+                    cancel: false,
+                    is_command: Some(true),
+                    ttft_ms: latency_ms,
+                    total_ms: latency_ms,
+                }
+            }
+            Ok((crate::intent::SelectionIntent::DirectReplace, latency_ms)) => {
+                VoiceRepairRpcResponse {
+                    supported: true,
+                    repaired: None,
+                    replace_prev: false,
+                    cancel: false,
+                    is_command: Some(false),
+                    ttft_ms: latency_ms,
+                    total_ms: latency_ms,
+                }
+            }
+            Err(_) => unsupported,
         };
     }
     match model.run_voice_self_repair_gate(&req.draft, req.prev_commit.as_deref(), &req.rag_hits) {
@@ -367,6 +446,8 @@ fn handle_socket_repair_gate(
             supported: true,
             repaired: Some(text),
             replace_prev: false,
+            cancel: false,
+            is_command: None,
             ttft_ms,
             total_ms,
         },
@@ -374,6 +455,17 @@ fn handle_socket_repair_gate(
             supported: true,
             repaired: Some(text),
             replace_prev: true,
+            cancel: false,
+            is_command: None,
+            ttft_ms,
+            total_ms,
+        },
+        Ok((VoiceRepairDecision::Cancel, ttft_ms, total_ms)) => VoiceRepairRpcResponse {
+            supported: true,
+            repaired: None,
+            replace_prev: false,
+            cancel: true,
+            is_command: None,
             ttft_ms,
             total_ms,
         },
@@ -381,6 +473,8 @@ fn handle_socket_repair_gate(
             supported: true,
             repaired: None,
             replace_prev: false,
+            cancel: false,
+            is_command: None,
             ttft_ms,
             total_ms,
         },
@@ -388,6 +482,8 @@ fn handle_socket_repair_gate(
             supported: true,
             repaired: None,
             replace_prev: false,
+            cancel: false,
+            is_command: None,
             ttft_ms: 0,
             total_ms: 0,
         },
@@ -718,10 +814,15 @@ mod tests {
                 supported: false,
                 repaired: None,
                 replace_prev: false,
+                cancel: false,
+                is_command: None,
                 ttft_ms: 0,
                 total_ms: 0,
             })
         );
+        // Also exercise the selection-intent RPC request/response serialization round-trip.
+        let sel_resp = try_remote_selection_intent_gate_at(&sock_path, "hello", "translate to zh");
+        assert!(sel_resp.is_some());
         assert_eq!(handle.join().ok(), Some(0));
         assert!(
             !sock_path.exists(),

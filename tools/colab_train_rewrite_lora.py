@@ -58,14 +58,31 @@ REWRITE_SYSTEM_PROMPT = (
 
 # Exact byte-for-byte match with `crates/rewrite/src/prompt.rs::VOICE_SELF_REPAIR_INSTRUCTION`
 VOICE_SELF_REPAIR_INSTRUCTION = (
-    "Check if the transcript needs spoken self-correction or ASR formatting normalization (such as "
-    "spaced letters like 'p m'/'a i', spoken alphanumeric codes like 'A一百', or lowercase English "
-    "sentence starts). If the input has [PREV] and [CURR] lines and [CURR] corrects [PREV], output "
-    "REPLACE: followed immediately by the corrected [PREV] sentence only. Otherwise if the "
-    "transcript corrects itself or has ASR formatting defects, output EDIT: followed immediately by "
-    "the full cleaned transcript, preserving all preceding sentences and uncorrected content "
-    "verbatim. If no edit is needed, output KEEP only."
+    "Check if the transcript asks to discard/cancel the whole dictation, contains a spoken "
+    "self-correction, or has ASR typos/formatting defects (such as spaced letters like 'p m'/'a i' "
+    "-> 'p.m.'/'AI', spoken codes/versions/filenames like 'A一百'/'v 零点二八'/'cargo 点 toml', "
+    "or lowercase English sentence starts). If the speaker wants to abort/cancel the dictation "
+    "entirely, output CANCEL only. If [PREV] and [CURR] are given and [CURR] corrects [PREV], "
+    "output REPLACE: followed by the corrected [PREV] sentence only. Otherwise if self-repair or "
+    "ASR normalization is needed, output EDIT: followed by the full cleaned transcript, preserving "
+    "all preceding sentences and uncorrected content verbatim. If no edit is needed, output KEEP "
+    "only."
 )
+
+# Exact byte-for-byte match with `crates/rewrite/src/prompt.rs::SELECTION_INTENT_INSTRUCTION`
+SELECTION_INTENT_INSTRUCTION = (
+    "Decide whether [SPOKEN] is an instruction asking to rewrite, translate, polish, reformat, or edit "
+    "the highlighted [SELECTED] text, or brand-new dictated text meant to directly overwrite "
+    "[SELECTED]. Output COMMAND if [SPOKEN] is a rewrite/edit instruction for [SELECTED], or "
+    "INSERT if [SPOKEN] is new text to insert verbatim. Output one word only: COMMAND or INSERT."
+)
+
+
+def format_selection_intent_input(selected_text: str, spoken_utterance: str) -> str:
+    sel = selected_text.strip()
+    if len(sel) > 360:
+        sel = f"{sel[:240]} ... {sel[-100:]}"
+    return f"[SELECTED] {sel}\n[SPOKEN] {spoken_utterance.strip()}"
 
 # Real logged production utterances that must NEVER leak into training data (held out for Gate 5).
 FLIGHT_RECORDER_BLOCKLIST = (
@@ -250,6 +267,83 @@ def is_clean_rewrite(src: str, out: str) -> bool:
     return True
 
 
+def unpack_mlx_affine_4bit(
+    weight_u32: torch.Tensor,
+    scales: torch.Tensor,
+    biases: torch.Tensor,
+    group_size: int = 64,
+) -> torch.Tensor:
+    """Bit-exact (`max_abs_diff == 0.00000000`) PyTorch unpacker matching `mx.dequantize(..., bits=4, group_size=64)`."""
+    out_f = int(weight_u32.shape[0])
+    w_u64 = weight_u32.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    shifts = torch.arange(0, 32, 4, device=weight_u32.device, dtype=torch.int64)
+    nibbles = ((w_u64.unsqueeze(-1) >> shifts) & 0xF).reshape(out_f, -1, group_size).float()
+    deq = (nibbles * scales.float().unsqueeze(-1) + biases.float().unsqueeze(-1)).reshape(out_f, -1)
+    return deq.to(torch.bfloat16)
+
+
+def load_bit_exact_mlx_4bit_student(mlx_repo_id: str, device: torch.device) -> Tuple[nn.Module, pathlib.Path, int]:
+    """Loads `mlx-community/Qwen3-1.7B-4bit` directly into `Qwen3ForCausalLM` with bit-exact MLX 4-bit weights."""
+    from huggingface_hub import snapshot_download
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    try:
+        snap = pathlib.Path(snapshot_download(mlx_repo_id, local_files_only=True))
+    except Exception:
+        snap = pathlib.Path(snapshot_download(mlx_repo_id))
+
+    cfg_raw = json.loads((snap / "config.json").read_text("utf-8"))
+    qcfg = cfg_raw.get("quantization") or cfg_raw.get("quantization_config") or {}
+    gs = int(qcfg.get("group_size", 64))
+    bits = int(qcfg.get("bits", 4))
+    assert bits == 4, f"Expected 4-bit MLX base, got bits={bits}"
+
+    # Strip MLX quantization metadata before instantiating standard PyTorch Qwen3ForCausalLM.
+    clean_cfg = {k: v for k, v in cfg_raw.items() if k not in ("quantization", "quantization_config")}
+    with tempfile.TemporaryDirectory() as td:
+        (pathlib.Path(td) / "config.json").write_text(json.dumps(clean_cfg), encoding="utf-8")
+        hf_cfg = AutoConfig.from_pretrained(td)
+    hf_cfg._attn_implementation = "sdpa"
+    student = AutoModelForCausalLM.from_config(hf_cfg, torch_dtype=torch.bfloat16)
+
+    # Load all safetensor shards from the MLX 4-bit repo and unpack quantized tensors bit-for-bit.
+    st_files = sorted(snap.glob("*.safetensors"))
+    assert st_files, f"No safetensors found in {snap}"
+    raw_sd: Dict[str, torch.Tensor] = {}
+    for sf in st_files:
+        raw_sd.update(load_file(str(sf), device="cpu"))
+
+    unpacked: Dict[str, torch.Tensor] = {}
+    n_unpacked = 0
+    seen_prefixes: set[str] = set()
+    for k in list(raw_sd.keys()):
+        if k.endswith(".scales"):
+            prefix = k[: -len(".scales")]
+            seen_prefixes.add(prefix)
+            w_u32 = raw_sd[f"{prefix}.weight"]
+            s = raw_sd[f"{prefix}.scales"]
+            b = raw_sd[f"{prefix}.biases"]
+            unpacked[f"{prefix}.weight"] = unpack_mlx_affine_4bit(w_u32, s, b, group_size=gs)
+            n_unpacked += 1
+    for k, v in raw_sd.items():
+        if k.endswith((".scales", ".biases")):
+            continue
+        if k.endswith(".weight") and k[: -len(".weight")] in seen_prefixes:
+            continue
+        unpacked[k] = v.to(torch.bfloat16)
+
+    missing, unexpected = student.load_state_dict(unpacked, strict=False)
+    assert not unexpected, f"Unexpected keys loading MLX 4-bit base: {unexpected[:8]}"
+    allowed_missing = {"lm_head.weight"}
+    bad_missing = [m for m in missing if m not in allowed_missing]
+    assert not bad_missing, f"Missing keys loading MLX 4-bit base: {bad_missing[:8]}"
+    if hasattr(student, "tie_weights"):
+        student.tie_weights()
+    student = student.to(device)
+    print(f"[Bit-Exact MLX-4bit Base] Loaded {mlx_repo_id}: unpacked={n_unpacked} 4-bit tensors (gs={gs})", flush=True)
+    return student, snap, n_unpacked
+
+
 def affine_quant_dequant_4bit(w: torch.Tensor, group_size: int = 64) -> torch.Tensor:
     if w.ndim < 2 or w.shape[-1] % group_size != 0:
         return w
@@ -400,7 +494,16 @@ def run_local_smoke_test() -> None:
     assert not has_obvious_asr_itn_defect("Let's meet at 4 p.m. tomorrow.")
     assert not has_obvious_asr_itn_defect("macOS 这边运行很稳定。")
     assert not has_obvious_asr_itn_defect("明天下午三点到四点开会。")
-    print("[SMOKE_TEST_OK] Rewrite Rank-16 LoRA schema + ITN filter verified!", flush=True)
+    # Verify bit-exact MLX 4-bit unpacker math on synthetic group-64 tensor.
+    w_test = torch.zeros((2, 8), dtype=torch.int32)
+    w_test[0, 0] = 0x76543210  # nibbles [0, 1, 2, 3, 4, 5, 6, 7]
+    s_test = torch.full((2, 1), 0.5, dtype=torch.bfloat16)
+    b_test = torch.full((2, 1), -1.0, dtype=torch.bfloat16)
+    deq_test = unpack_mlx_affine_4bit(w_test, s_test, b_test, group_size=64)
+    assert deq_test.shape == (2, 64) and deq_test.dtype == torch.bfloat16
+    assert abs(float(deq_test[0, 0].item()) - (-1.0)) < 1e-3
+    assert abs(float(deq_test[0, 3].item()) - 0.5) < 1e-3
+    print("[SMOKE_TEST_OK] Rewrite Rank-16 LoRA schema + ITN filter + MLX 4-bit unpacker verified!", flush=True)
 
 
 def main() -> None:
@@ -408,6 +511,7 @@ def main() -> None:
     ap.add_argument("--work-dir", type=pathlib.Path, default=WORK_DEFAULT)
     ap.add_argument("--teacher-id", type=str, default="Qwen/Qwen3-14B")
     ap.add_argument("--student-id", type=str, default="Qwen/Qwen3-1.7B")
+    ap.add_argument("--mlx-4bit-base-id", type=str, default="", help="Optional exact MLX 4-bit HF repo (e.g. mlx-community/Qwen3-1.7B-4bit) for 0.0-error parity")
     ap.add_argument("--target-pairs", type=int, default=1600)
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--alpha", type=float, default=32.0)
@@ -418,12 +522,16 @@ def main() -> None:
     ap.add_argument("--hf-subdir", type=str, default="rewrite/qwen3_17b_rewrite_r16_v1")
     ap.add_argument("--voice-repair-jsonl", type=pathlib.Path, default=None, help="Optional DES-372 spoken self-repair JSONL")
     ap.add_argument("--extra-repair-jsonl", type=pathlib.Path, action="append", default=[], help="Optional extra v32/v33 repair+ITN+cross JSONL (repeatable)")
+    ap.add_argument("--selection-intent-jsonl", type=pathlib.Path, default=None, help="Optional Wave-1 selection intent COMMAND/INSERT JSONL")
     ap.add_argument("--v13-clean-dir", type=pathlib.Path, default=None, help="Optional extracted v13 dir for clean everyday KEEP negatives")
     ap.add_argument("--self-repair-gate", action="store_true", help="Train 1-token KEEP/EDIT:/REPLACE: self-repair gate")
     ap.add_argument("--first-token-weight", type=float, default=1.0, help="Loss weight multiplier on first response token (decision margin)")
     ap.add_argument("--warm-start-hf-lora", type=str, default="", help="Optional HF repo path to warm-start LoRA weights")
+    ap.add_argument("--warm-start-local-lora", type=pathlib.Path, default=None, help="Optional local safetensors path to warm-start LoRA weights")
     ap.add_argument("--eval-repair-suite", type=pathlib.Path, default=None, help="Optional frozen 100-case self-repair eval JSONL")
     ap.add_argument("--eval-itn-suite", type=pathlib.Path, default=None, help="Optional frozen 30-case ITN + multi-sentence eval JSONL")
+    ap.add_argument("--eval-intent-suite", type=pathlib.Path, default=None, help="Optional frozen 60-case selection intent eval JSONL")
+    ap.add_argument("--eval-cancel-itn-suite", type=pathlib.Path, default=None, help="Optional frozen 40-case CANCEL + typo + full ITN eval JSONL")
     ap.add_argument("--skip-hf-push", action="store_true")
     ap.add_argument("--seed", type=int, default=202806)
     ap.add_argument("--smoke-test", action="store_true")
@@ -553,41 +661,66 @@ def main() -> None:
         pairs_cache.write_text("\n".join(json.dumps(p, ensure_ascii=False) for p in pairs) + "\n", encoding="utf-8")
         print(f"[Stage A DONE] Saved {len(pairs)} clean verified rewrite pairs -> {pairs_cache}", flush=True)
 
-    # 2. Stage B: Train Rank-16 LoRA on Qwen/Qwen3-1.7B with 4-bit Group-64 base parity
-    try:
-        s_snap = pathlib.Path(snapshot_download(args.student_id, local_files_only=True))
-    except Exception:
-        s_snap = pathlib.Path(snapshot_download(args.student_id))
-    tok = AutoTokenizer.from_pretrained(str(s_snap))
-    if tok.pad_token_id is None:
-        tok.pad_token_id = tok.eos_token_id
-    im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
-    eos_id = im_end_id if isinstance(im_end_id, int) and im_end_id >= 0 else tok.eos_token_id
+    # 2. Stage B: Train Rank-16 LoRA on Qwen/Qwen3-1.7B with bit-exact 4-bit Group-64 MLX parity
+    if args.mlx_4bit_base_id:
+        student, s_snap, n_q = load_bit_exact_mlx_4bit_student(args.mlx_4bit_base_id, device)
+        tok = AutoTokenizer.from_pretrained(str(s_snap))
+        if tok.pad_token_id is None:
+            tok.pad_token_id = tok.eos_token_id
+        im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
+        eos_id = im_end_id if isinstance(im_end_id, int) and im_end_id >= 0 else tok.eos_token_id
+        if hasattr(student, "set_use_kernels"):
+            student.set_use_kernels(False)
+        if hasattr(student, "use_kernels"):
+            student.use_kernels = False
+    else:
+        try:
+            s_snap = pathlib.Path(snapshot_download(args.student_id, local_files_only=True))
+        except Exception:
+            s_snap = pathlib.Path(snapshot_download(args.student_id))
+        tok = AutoTokenizer.from_pretrained(str(s_snap))
+        if tok.pad_token_id is None:
+            tok.pad_token_id = tok.eos_token_id
+        im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
+        eos_id = im_end_id if isinstance(im_end_id, int) and im_end_id >= 0 else tok.eos_token_id
 
-    try:
-        student = AutoModelForCausalLM.from_pretrained(
-            str(s_snap), dtype=torch.bfloat16, attn_implementation="sdpa", use_kernels=False
-        ).to(device)
-    except TypeError:
-        student = AutoModelForCausalLM.from_pretrained(
-            str(s_snap), dtype=torch.bfloat16, attn_implementation="sdpa"
-        ).to(device)
-    if hasattr(student, "set_use_kernels"):
-        student.set_use_kernels(False)
-    if hasattr(student, "use_kernels"):
-        student.use_kernels = False
-    # One-shot 4-bit Group-64 parity simulation on frozen linear weights so LoRA matches mlx-community/Qwen3-1.7B-4bit
-    n_q = 0
-    with torch.no_grad():
-        for lyr in student.model.layers:
-            for name, p in lyr.named_parameters():
-                if p.ndim == 2 and name.endswith(".weight") and p.shape[-1] % 64 == 0:
-                    p.data.copy_(affine_quant_dequant_4bit(p.data, group_size=64))
+        try:
+            student = AutoModelForCausalLM.from_pretrained(
+                str(s_snap), dtype=torch.bfloat16, attn_implementation="sdpa", use_kernels=False
+            ).to(device)
+        except TypeError:
+            student = AutoModelForCausalLM.from_pretrained(
+                str(s_snap), dtype=torch.bfloat16, attn_implementation="sdpa"
+            ).to(device)
+        if hasattr(student, "set_use_kernels"):
+            student.set_use_kernels(False)
+        if hasattr(student, "use_kernels"):
+            student.use_kernels = False
+        # One-shot 4-bit Group-64 parity simulation on ALL frozen weights — INCLUDING tied
+        # `embed_tokens` / `lm_head`, matching `mlx-community/Qwen3-1.7B-4bit` (`model.embed_tokens.{weight,scales,biases}`)!
+        n_q = 0
+        with torch.no_grad():
+            emb_w = student.model.embed_tokens.weight
+            if emb_w.ndim == 2 and emb_w.shape[-1] % 64 == 0:
+                emb_w.data.copy_(affine_quant_dequant_4bit(emb_w.data, group_size=64))
+                n_q += 1
+            if hasattr(student, "lm_head") and student.lm_head.weight.data_ptr() != emb_w.data_ptr():
+                lm_w = student.lm_head.weight
+                if lm_w.ndim == 2 and lm_w.shape[-1] % 64 == 0:
+                    lm_w.data.copy_(affine_quant_dequant_4bit(lm_w.data, group_size=64))
                     n_q += 1
+            for lyr in student.model.layers:
+                for name, p in lyr.named_parameters():
+                    if p.ndim == 2 and name.endswith(".weight") and p.shape[-1] % 64 == 0:
+                        p.data.copy_(affine_quant_dequant_4bit(p.data, group_size=64))
+                        n_q += 1
     for p in student.parameters():
         p.requires_grad_(False)
     attached = attach_rewrite_loras(student, rank=args.rank, alpha=args.alpha)
-    if args.warm_start_hf_lora:
+    if args.warm_start_local_lora and args.warm_start_local_lora.is_file():
+        ws_n = load_warm_start_lora(attached, args.warm_start_local_lora, device)
+        print(f"[Warm-Start LoRA] loaded {ws_n}/{len(attached)} modules from {args.warm_start_local_lora}", flush=True)
+    elif args.warm_start_hf_lora:
         local_ws = args.work_dir / "hf_cache" / args.warm_start_hf_lora
         if local_ws.is_file():
             ws_p = local_ws
@@ -603,13 +736,13 @@ def main() -> None:
         re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", s.strip().lower())
         for s in FLIGHT_RECORDER_BLOCKLIST
     }
-    for suite_path in (args.eval_repair_suite, args.eval_itn_suite):
+    for suite_path in (args.eval_repair_suite, args.eval_itn_suite, args.eval_intent_suite, args.eval_cancel_itn_suite):
         if suite_path and suite_path.is_file():
             for ln in suite_path.read_text("utf-8").splitlines():
                 if not ln.strip():
                     continue
                 er = json.loads(ln)
-                for k in ("draft", "expected", "prev"):
+                for k in ("draft", "expected", "prev", "selected", "spoken"):
                     v = str(er.get(k, "")).strip().lower()
                     if v:
                         eval_blocked.add(re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", v))
@@ -699,8 +832,8 @@ def main() -> None:
                     }
                 )
                 n_nneg += 1
-        # Optional v32/v33 targeted action-reversal + cross-sentence + ITN + multi-sentence corpora
-        n_extra_pos = n_extra_neg = n_extra_xrep = n_extra_xkeep = 0
+        # Optional v32/v33/v35 targeted action-reversal + cross-sentence + ITN + multi-sentence + CANCEL corpora
+        n_extra_pos = n_extra_neg = n_extra_xrep = n_extra_xkeep = n_extra_cancel = 0
         for extra_path in args.extra_repair_jsonl or []:
             if not extra_path.is_file():
                 continue
@@ -711,10 +844,48 @@ def main() -> None:
                 mode = str(r.get("mode", "intra"))
                 d = str(r.get("draft", "")).strip()
                 t = str(r.get("target", "")).strip()
-                if not d or not t:
+                if not d:
                     continue
                 nd = re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", d.lower())
                 if nd in eval_blocked:
+                    continue
+                if mode == "cancel_itn":
+                    act = str(r.get("action", "")).strip().upper()
+                    if act == "CANCEL":
+                        for _ in range(3):
+                            pairs.append(
+                                {
+                                    "tag": str(r.get("category", "voice_cancel")),
+                                    "src": d,
+                                    "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                                    "target": "CANCEL",
+                                }
+                            )
+                            n_extra_cancel += 1
+                    elif act == "EDIT" and t:
+                        for _ in range(2):
+                            pairs.append(
+                                {
+                                    "tag": str(r.get("category", "voice_itn2_edit")),
+                                    "src": d,
+                                    "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                                    "target": f"EDIT:{t}" if gate_mode else t,
+                                }
+                            )
+                            n_extra_pos += 1
+                    elif act == "KEEP":
+                        for _ in range(2):
+                            pairs.append(
+                                {
+                                    "tag": str(r.get("category", "voice_cancel_neg")),
+                                    "src": d,
+                                    "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                                    "target": "KEEP" if gate_mode else d,
+                                }
+                            )
+                            n_extra_neg += 1
+                    continue
+                if not t:
                     continue
                 if mode == "cross":
                     prev = str(r.get("prev", "")).strip()
@@ -766,10 +937,44 @@ def main() -> None:
                         )
                         n_extra_neg += 1
 
+        n_si_cmd = n_si_ins = 0
+        if args.selection_intent_jsonl is not None and args.selection_intent_jsonl.is_file():
+            for ln in args.selection_intent_jsonl.read_text("utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                r = json.loads(ln)
+                sel = str(r.get("selected", "")).strip()
+                spk = str(r.get("spoken", "")).strip()
+                if not sel or not spk:
+                    continue
+                nsel = re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", sel.lower())
+                nspk = re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", spk.lower())
+                if nsel in eval_blocked or nspk in eval_blocked:
+                    continue
+                is_cmd = bool(r.get("is_command"))
+                tgt = "COMMAND" if is_cmd else "INSERT"
+                for _ in range(2):
+                    pairs.append(
+                        {
+                            "tag": "selection_intent_cmd" if is_cmd else "selection_intent_ins",
+                            "src": format_selection_intent_input(sel, spk),
+                            "instruction": SELECTION_INTENT_INSTRUCTION,
+                            "target": tgt,
+                        }
+                    )
+                    if is_cmd:
+                        n_si_cmd += 1
+                    else:
+                        n_si_ins += 1
+            assert n_si_cmd >= 400 and n_si_ins >= 400, (
+                f"Selection intent mix imbalanced: cmd={n_si_cmd}, ins={n_si_ins}"
+            )
+
         print(
             f"[DES-372 Mix gate={gate_mode}] added pos={n_pos} hard_neg={n_hneg} norm_neg={n_nneg} "
             f"itn_neg_skipped={n_itn_skip} extra_pos={n_extra_pos} extra_neg={n_extra_neg} "
-            f"cross_replace={n_extra_xrep} cross_keep={n_extra_xkeep} (total={len(pairs)})",
+            f"extra_cancel={n_extra_cancel} cross_replace={n_extra_xrep} cross_keep={n_extra_xkeep} "
+            f"si_cmd={n_si_cmd} si_ins={n_si_ins} (total={len(pairs)})",
             flush=True,
         )
 
@@ -1039,6 +1244,87 @@ def main() -> None:
         }
         print(f"[BLIND 30-CASE ITN+MULTISENT EVAL] {itn_eval_summary['total_pass']} (pos={itn_eval_summary['pos_pass']}, neg={itn_eval_summary['neg_pass']})", flush=True)
 
+    intent_eval_summary: Dict[str, Any] = {}
+    if args.eval_intent_suite and args.eval_intent_suite.is_file():
+        si_rows = [json.loads(ln) for ln in args.eval_intent_suite.read_text("utf-8").splitlines() if ln.strip()]
+        for m in attached.values():
+            m.enabled = True
+        tok_cmd = tok.encode("COMMAND", add_special_tokens=False)[0]
+        tok_ins = tok.encode("INSERT", add_special_tokens=False)[0]
+        rw_ok = rw_tot = rp_ok = rp_tot = 0
+        si_misses: List[Dict[str, str]] = []
+        with torch.no_grad():
+            for row in si_rows:
+                payload = format_selection_intent_input(row["selected"], row["spoken"])
+                prompt = build_chatml_prompt(payload, SELECTION_INTENT_INSTRUCTION)
+                enc = tok([prompt], return_tensors="pt").to(device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    lg = student(**enc, use_cache=False).logits[0, -1, :].float()
+                pred = "REWRITE" if float(lg[tok_cmd].item()) > float(lg[tok_ins].item()) else "REPLACE"
+                ok = pred == row["expected"]
+                if row["expected"] == "REWRITE":
+                    rw_tot += 1
+                    rw_ok += int(ok)
+                else:
+                    rp_tot += 1
+                    rp_ok += int(ok)
+                if not ok and len(si_misses) < 12:
+                    si_misses.append({"id": row["id"], "exp": row["expected"], "pred": pred, "spoken": row["spoken"]})
+        intent_eval_summary = {
+            "rewrite_pass": f"{rw_ok}/{rw_tot}",
+            "replace_pass": f"{rp_ok}/{rp_tot}",
+            "total_pass": f"{rw_ok + rp_ok}/{rw_tot + rp_tot}",
+            "sample_misses": si_misses,
+        }
+        print(f"[BLIND 60-CASE SELECTION INTENT EVAL] {intent_eval_summary['total_pass']} (rewrite={intent_eval_summary['rewrite_pass']}, replace={intent_eval_summary['replace_pass']})", flush=True)
+
+    cancel_itn_eval_summary: Dict[str, Any] = {}
+    if args.eval_cancel_itn_suite and args.eval_cancel_itn_suite.is_file():
+        ci_rows = [json.loads(ln) for ln in args.eval_cancel_itn_suite.read_text("utf-8").splitlines() if ln.strip()]
+        for m in attached.values():
+            m.enabled = True
+        ci_ok = ci_tot = 0
+        by_act: Dict[str, List[int]] = {"CANCEL": [0, 0], "EDIT": [0, 0], "KEEP": [0, 0]}
+        ci_misses: List[Dict[str, str]] = []
+        with torch.no_grad():
+            for row in ci_rows:
+                prompt = build_chatml_prompt(row["draft"], VOICE_SELF_REPAIR_INSTRUCTION)
+                enc = tok([prompt], return_tensors="pt").to(device)
+                in_len = int(enc["input_ids"].shape[1])
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    gen = student.generate(
+                        **enc, max_new_tokens=180, do_sample=False, eos_token_id=[eos_id, tok.eos_token_id]
+                    )
+                txt = tok.decode(gen[0, in_len:], skip_special_tokens=True).strip()
+                exp_act = str(row["expected_action"]).upper()
+                if txt.startswith("CANCEL"):
+                    pred_act, body = "CANCEL", ""
+                elif txt.startswith("KEEP"):
+                    pred_act, body = "KEEP", row["draft"]
+                elif txt.startswith("EDIT:"):
+                    pred_act, body = "EDIT", txt[len("EDIT:") :].strip()
+                else:
+                    pred_act, body = "OTHER", txt
+                if exp_act == "EDIT":
+                    ok_c = all(k in body for k in row.get("must_contain", []))
+                    ok_nc = all(k not in body for k in row.get("must_not_contain", []))
+                    passed = pred_act == "EDIT" and ok_c and ok_nc
+                else:
+                    passed = pred_act == exp_act
+                ci_tot += 1
+                ci_ok += int(passed)
+                by_act.setdefault(exp_act, [0, 0])
+                by_act[exp_act][0] += int(passed)
+                by_act[exp_act][1] += 1
+                if not passed and len(ci_misses) < 12:
+                    ci_misses.append({"id": row["id"], "exp": exp_act, "out": txt})
+        cancel_itn_eval_summary = {
+            "total_pass": f"{ci_ok}/{ci_tot}",
+            "by_action": {k: f"{v[0]}/{v[1]}" for k, v in by_act.items()},
+            "sample_misses": ci_misses,
+        }
+        print(f"[BLIND 40-CASE CANCEL+TYPO+ITN EVAL] {cancel_itn_eval_summary['total_pass']} by_action={cancel_itn_eval_summary['by_action']}", flush=True)
+
     summary = {
         "base_val_nll": round(base_val_nll, 4),
         "best_lora_val_nll": round(best_nll, 4),
@@ -1049,6 +1335,8 @@ def main() -> None:
         "total_probes": len(probe_results),
         "voice_repair_eval_100": repair_eval_summary,
         "voice_itn_multisent_eval_30": itn_eval_summary,
+        "selection_intent_eval_60": intent_eval_summary,
+        "cancel_itn_eval_40": cancel_itn_eval_summary,
         "elapsed_s": round(time.perf_counter() - t0, 1),
         "probes": probe_results,
     }

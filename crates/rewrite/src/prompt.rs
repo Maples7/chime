@@ -29,13 +29,53 @@ You are an inline text rewriting engine inside a keyboard input method.\nOutput 
 /// `tools/colab_train_rewrite_lora.py::VOICE_SELF_REPAIR_INSTRUCTION`.
 pub const VOICE_SELF_REPAIR_INSTRUCTION: &str =
     "\
-Check if the transcript needs spoken self-correction or ASR formatting normalization (such as \
-     spaced letters like 'p m'/'a i', spoken alphanumeric codes like 'A一百', or lowercase \
-     English sentence starts). If the input has [PREV] and [CURR] lines and [CURR] corrects \
-     [PREV], output REPLACE: followed immediately by the corrected [PREV] sentence only. \
-     Otherwise if the transcript corrects itself or has ASR formatting defects, output EDIT: \
-     followed immediately by the full cleaned transcript, preserving all preceding sentences and \
-     uncorrected content verbatim. If no edit is needed, output KEEP only.";
+Check if the transcript asks to discard/cancel the whole dictation, contains a spoken \
+     self-correction, or has ASR typos/formatting defects (such as spaced letters like 'p m'/'a \
+     i' -> 'p.m.'/'AI', spoken codes/versions/filenames like 'A一百'/'v 零点二八'/'cargo 点 \
+     toml', or lowercase English sentence starts). If the speaker wants to abort/cancel the \
+     dictation entirely, output CANCEL only. If [PREV] and [CURR] are given and [CURR] corrects \
+     [PREV], output REPLACE: followed by the corrected [PREV] sentence only. Otherwise if \
+     self-repair or ASR normalization is needed, output EDIT: followed by the full cleaned \
+     transcript, preserving all preceding sentences and uncorrected content verbatim. If no edit \
+     is needed, output KEEP only.";
+
+/// Exact instruction prompt used by the 1-token Selection Intent Gate (`COMMAND` vs `INSERT`)
+/// inside `Qwen3-1.7B` Rewrite `LoRA`, distinguishing spoken rewrite/edit commands from directly
+/// dictated replacement text when text is highlighted.
+///
+/// MUST remain byte-for-byte identical to
+/// `tools/colab_train_rewrite_lora.py::SELECTION_INTENT_INSTRUCTION`.
+pub const SELECTION_INTENT_INSTRUCTION: &str =
+    "\
+Decide whether [SPOKEN] is an instruction asking to rewrite, translate, polish, reformat, or edit \
+     the highlighted [SELECTED] text, or brand-new dictated text meant to directly overwrite \
+     [SELECTED]. Output COMMAND if [SPOKEN] is a rewrite/edit instruction for [SELECTED], or \
+     INSERT if [SPOKEN] is new text to insert verbatim. Output one word only: COMMAND or INSERT.";
+
+/// Formats the `[SELECTED]` + `[SPOKEN]` payload for the 1-token Selection Intent Gate, clamping
+/// very long selections cleanly on UTF-8 boundaries so prefix prefill stays `< 25 ms`.
+#[must_use]
+pub fn format_selection_intent_input(selected_text: &str, spoken_utterance: &str) -> String {
+    let sel = selected_text.trim();
+    let sel_clamped: String = if sel.chars().count() > 360 {
+        let head: String = sel.chars().take(240).collect();
+        let tail: String = sel
+            .chars()
+            .rev()
+            .take(100)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("{head} ... {tail}")
+    } else {
+        sel.to_string()
+    };
+    format!(
+        "[SELECTED] {sel_clamped}\n[SPOKEN] {}",
+        spoken_utterance.trim()
+    )
+}
 
 /// Formats the user payload for the DES-372 unified self-repair gate.
 #[must_use]

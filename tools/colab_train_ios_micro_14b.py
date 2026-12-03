@@ -283,9 +283,62 @@ def build_homophone_table(vocab: Sequence[str], max_group: int = DEFAULT_SUB_K) 
             group_mask[tid, : len(row)] = True
             group_weight[tid] = 1.0
 
+    # Explicitly merge polyphonic/high-impact IME confusion sets that `lazy_pinyin` splits
+    # (e.g. `地` defaults to `di` instead of `de`, leaving it out of `{的, 地, 得}`!) and boost
+    # high-frequency daily typing confusables (`3.0x` homophone subspace KL weight).
+    vocab_to_id = {t: i for i, t in enumerate(vocab)}
+    HIGH_IMPACT_CONFUSABLES: Tuple[Tuple[str, ...], ...] = (
+        ("的", "地", "得"),
+        ("在", "再"),
+        ("做", "作"),
+        ("他", "她", "它"),
+        ("那", "哪"),
+        ("以", "已"),
+        ("吧", "爸", "把", "拔"),
+        ("像", "象"),
+        ("须", "需"),
+        ("带", "代"),
+        ("长", "常"),
+        ("进", "近"),
+        ("连", "联"),
+        ("记", "纪"),
+        ("分", "份"),
+        ("必须", "必需"),
+        ("权利", "权力"),
+        ("座位", "作为"),
+        ("部署", "部属"),
+        ("反应", "反映"),
+        ("启用", "起用"),
+        ("盈利", "营利"),
+        ("截止", "截至"),
+        ("爆发", "暴发"),
+        ("制定", "制订"),
+    )
+    boosted_ids: set[int] = set()
+    for cset in HIGH_IMPACT_CONFUSABLES:
+        present = [vocab_to_id[w] for w in cset if w in vocab_to_id]
+        if len(present) < 2:
+            continue
+        for tid in present:
+            boosted_ids.add(tid)
+            existing = [
+                int(x)
+                for x, m in zip(group_ids[tid].tolist(), group_mask[tid].tolist())
+                if m and int(x) != tid
+            ]
+            merged = [tid] + [x for x in present if x != tid]
+            for x in existing:
+                if x not in merged and len(merged) < max_group:
+                    merged.append(x)
+            group_ids[tid].zero_()
+            group_mask[tid].zero_()
+            group_ids[tid, : len(merged)] = torch.tensor(merged, dtype=torch.long)
+            group_mask[tid, : len(merged)] = True
+            group_weight[tid] = 3.0
+
     print(
         f"[homophone-table] built {multi_groups:,} multi-entry homophone groups "
-        f"(active tokens={int(group_weight.sum().item()):,}/{v})",
+        f"(active tokens={int((group_weight > 0).sum().item()):,}/{v}, high_impact_boosted={len(boosted_ids)})",
         flush=True,
     )
     return {
@@ -624,13 +677,10 @@ def main() -> None:
         default=None,
         help="Optional clean JSONL (e.g. t1_dev_combined.jsonl) to gently mix into train_blocks (Wave 8d)",
     )
-    ap.add_argument(
-        "--extra-blocklist",
-        type=pathlib.Path,
-        default=None,
-        help="Holdout blocklist JSON used to strictly filter --extra-jsonl",
-    )
+    ap.add_argument("--extra-blocklist", type=pathlib.Path, default=None, help="Holdout blocklist JSON used to strictly filter --extra-jsonl")
     ap.add_argument("--extra-mix-frac", type=float, default=0.10, help="Target fraction of --extra-jsonl blocks (default 0.10)")
+    ap.add_argument("--local-base-vocab", type=pathlib.Path, default=None, help="Optional local 36K base vocab.json (avoids private HF download)")
+    ap.add_argument("--local-focus-dir", type=pathlib.Path, default=None, help="Optional local dir of clean bilingual JSONLs to mix into focus blocks")
     ap.add_argument("--seed", type=int, default=2028)
     args = ap.parse_args()
 
@@ -660,10 +710,13 @@ def main() -> None:
         vocab = json.loads(vocab_path.read_text("utf-8"))
         print(f"[vocab] reused {vocab_path} ({len(vocab)} tokens)", flush=True)
     else:
-        base_vocab_file = hf_hub_download(
-            HF_REPO, HF_BASE_VOCAB_PATH, local_dir=str(args.work_dir / "hf_cache")
-        )
-        base_vocab_36k = json.loads(pathlib.Path(base_vocab_file).read_text("utf-8"))
+        if args.local_base_vocab and args.local_base_vocab.is_file():
+            base_vocab_36k = json.loads(args.local_base_vocab.read_text("utf-8"))
+        else:
+            base_vocab_file = hf_hub_download(
+                HF_REPO, HF_BASE_VOCAB_PATH, local_dir=str(args.work_dir / "hf_cache")
+            )
+            base_vocab_36k = json.loads(pathlib.Path(base_vocab_file).read_text("utf-8"))
         vocab = curate_16k_vocab(base_vocab_36k, target_size=16_384)
         vocab_path.write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
         print(f"[vocab] curated and saved {vocab_path} ({len(vocab)} tokens)", flush=True)
@@ -700,53 +753,76 @@ def main() -> None:
             import tarfile
 
             focus_passages: List[str] = []
-            try:
-                dlv = hf_hub_download(
-                    HF_REPO,
-                    "voice/datasets/wave12_graduation_deliver.jsonl",
-                    local_dir=str(args.work_dir / "hf_cache"),
-                )
-                for line in pathlib.Path(dlv).read_text("utf-8").splitlines():
-                    if not line.strip():
+            if args.local_focus_dir and args.local_focus_dir.is_dir():
+                for jp in sorted(args.local_focus_dir.rglob("*.jsonl")):
+                    if "eval" in jp.name.lower() or "selection_intent" in jp.name.lower():
                         continue
-                    row = json.loads(line)
-                    for key in ("target", "draft", "prev"):
-                        txt = str(row.get(key, "")).strip()
-                        if len(txt) >= 8:
-                            focus_passages.append(txt)
-            except Exception as exc:
-                print(f"[focus WARN] wave12_graduation_deliver: {exc}", flush=True)
-            try:
-                tar_p = hf_hub_download(
-                    HF_REPO,
-                    "voice/datasets/chime_text_datasets_v13.tar.gz",
-                    local_dir=str(args.work_dir / "hf_cache"),
-                )
-                with tarfile.open(tar_p, "r:gz") as tf:
-                    for member in tf.getmembers():
-                        if not member.isfile() or not member.name.endswith((".jsonl", ".txt")):
+                    for ln in jp.read_text("utf-8", errors="ignore").splitlines()[:30_000]:
+                        ln = ln.strip()
+                        if not ln:
                             continue
-                        f = tf.extractfile(member)
-                        if f is None:
+                        try:
+                            obj = json.loads(ln)
+                        except Exception:
                             continue
-                        raw_lines = f.read().decode("utf-8", errors="ignore").splitlines()
-                        for ln in raw_lines[:30_000]:
-                            ln = ln.strip()
-                            if not ln:
+                        for k in ("target", "text", "output", "clean", "zh", "sentence"):
+                            v = obj.get(k)
+                            if isinstance(v, str):
+                                s = v.strip()
+                                for pfx in ("[APPEND]", "[REWRITE]", "EDIT:", "REPLACE:"):
+                                    if s.startswith(pfx):
+                                        s = s[len(pfx) :].strip()
+                                if len(s) >= 8 and s not in ("KEEP", "CANCEL", "[NOOP]"):
+                                    focus_passages.append(s)
+                print(f"[focus] loaded {len(focus_passages)} local bilingual spoken/tech passages from {args.local_focus_dir}", flush=True)
+            else:
+                try:
+                    dlv = hf_hub_download(
+                        HF_REPO,
+                        "voice/datasets/wave12_graduation_deliver.jsonl",
+                        local_dir=str(args.work_dir / "hf_cache"),
+                    )
+                    for line in pathlib.Path(dlv).read_text("utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        for key in ("target", "draft", "prev"):
+                            txt = str(row.get(key, "")).strip()
+                            if len(txt) >= 8:
+                                focus_passages.append(txt)
+                except Exception as exc:
+                    print(f"[focus WARN] wave12_graduation_deliver: {exc}", flush=True)
+                try:
+                    tar_p = hf_hub_download(
+                        HF_REPO,
+                        "voice/datasets/chime_text_datasets_v13.tar.gz",
+                        local_dir=str(args.work_dir / "hf_cache"),
+                    )
+                    with tarfile.open(tar_p, "r:gz") as tf:
+                        for member in tf.getmembers():
+                            if not member.isfile() or not member.name.endswith((".jsonl", ".txt")):
                                 continue
-                            if member.name.endswith(".jsonl"):
-                                try:
-                                    obj = json.loads(ln)
-                                except Exception:
+                            f = tf.extractfile(member)
+                            if f is None:
+                                continue
+                            raw_lines = f.read().decode("utf-8", errors="ignore").splitlines()
+                            for ln in raw_lines[:30_000]:
+                                ln = ln.strip()
+                                if not ln:
                                     continue
-                                for k in ("target", "text", "output", "clean", "zh", "sentence"):
-                                    v = obj.get(k)
-                                    if isinstance(v, str) and len(v.strip()) >= 8:
-                                        focus_passages.append(v.strip())
-                            elif len(ln) >= 8:
-                                focus_passages.append(ln)
-            except Exception as exc:
-                print(f"[focus WARN] chime_text_datasets_v13: {exc}", flush=True)
+                                if member.name.endswith(".jsonl"):
+                                    try:
+                                        obj = json.loads(ln)
+                                    except Exception:
+                                        continue
+                                    for k in ("target", "text", "output", "clean", "zh", "sentence"):
+                                        v = obj.get(k)
+                                        if isinstance(v, str) and len(v.strip()) >= 8:
+                                            focus_passages.append(v.strip())
+                                elif len(ln) >= 8:
+                                    focus_passages.append(ln)
+                except Exception as exc:
+                    print(f"[focus WARN] chime_text_datasets_v13: {exc}", flush=True)
             if focus_passages:
                 random.Random(args.seed).shuffle(focus_passages)
                 focus_blocks = pack_blocks(focus_passages, tok, seq_len=args.seq_len)

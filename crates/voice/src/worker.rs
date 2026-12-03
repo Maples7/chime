@@ -1454,6 +1454,9 @@ fn run_semantic_repair_gate_if_supported(
         if !remote.supported {
             return None;
         }
+        if remote.cancel {
+            return Some(chime_rewrite::VoiceRepairDecision::Cancel);
+        }
         return match (remote.repaired, remote.replace_prev) {
             (Some(text), true) => Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(text)),
             (Some(text), false) => Some(chime_rewrite::VoiceRepairDecision::Edit(text)),
@@ -1480,7 +1483,8 @@ fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<
         return match decision {
             chime_rewrite::VoiceRepairDecision::Edit(t)
             | chime_rewrite::VoiceRepairDecision::ReplacePrev(t) => Some(t),
-            chime_rewrite::VoiceRepairDecision::Keep => None,
+            chime_rewrite::VoiceRepairDecision::Keep
+            | chime_rewrite::VoiceRepairDecision::Cancel => None,
         };
     }
     with_lazy_semantic_repair_model(|model| {
@@ -1593,6 +1597,19 @@ fn try_edit_tagger_pass2(
                             "semantic_repair_gate_edit",
                         ));
                     }
+                    chime_rewrite::VoiceRepairDecision::Cancel => {
+                        return Some(DeliverPass2Outcome {
+                            text: String::new(),
+                            replace_prev: false,
+                            noop: true,
+                            rag_hits: rag_hits.to_vec(),
+                            pass2_raw: "[SEMANTIC_REPAIR_GATE][CANCEL]".to_string(),
+                            pass2_ms: total_ms,
+                            noop_guarded: false,
+                            guard_reason: "semantic_repair_gate_cancel",
+                            post_guard_text: String::new(),
+                        });
+                    }
                     chime_rewrite::VoiceRepairDecision::Keep => {}
                 }
             }
@@ -1667,6 +1684,19 @@ fn try_edit_tagger_pass2(
                             "SEMANTIC_REPAIR_GATE_RESCUE",
                             "semantic_repair_gate_noop_rescue",
                         ));
+                    }
+                    chime_rewrite::VoiceRepairDecision::Cancel => {
+                        return Some(DeliverPass2Outcome {
+                            text: String::new(),
+                            replace_prev: false,
+                            noop: true,
+                            rag_hits: rag_hits.to_vec(),
+                            pass2_raw: "[SEMANTIC_REPAIR_GATE][CANCEL]".to_string(),
+                            pass2_ms: total_ms,
+                            noop_guarded: false,
+                            guard_reason: "semantic_repair_gate_noop_cancel",
+                            post_guard_text: String::new(),
+                        });
                     }
                     chime_rewrite::VoiceRepairDecision::Keep => {}
                 }

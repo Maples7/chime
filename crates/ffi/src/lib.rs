@@ -1039,7 +1039,18 @@ pub unsafe extern "C" fn chime_classify_selection_intent(
         let sel = unsafe { CStr::from_ptr(selected_text) }.to_string_lossy();
         // SAFETY: Caller guarantees valid NUL-terminated UTF-8 strings when non-null.
         let utt = unsafe { CStr::from_ptr(spoken_utterance) }.to_string_lossy();
-        match chime_rewrite::classify_selection_intent(&sel, &utt, explicit_rewrite) {
+        if explicit_rewrite {
+            return 1;
+        }
+        if sel.trim().is_empty() || utt.trim().is_empty() {
+            return 0;
+        }
+        // Prefer the shared resident `Qwen3-1.7B` 1-token Selection Intent Gate (`~25 ms`) over
+        // `rewrite-worker.sock`; fall back only when no rewrite worker is running.
+        if let Some(is_cmd) = chime_rewrite::try_remote_selection_intent_gate(&sel, &utt) {
+            return i32::from(is_cmd);
+        }
+        match chime_rewrite::classify_selection_intent(&sel, &utt, false) {
             chime_rewrite::SelectionIntent::Rewrite { .. } => 1,
             chime_rewrite::SelectionIntent::DirectReplace => 0,
         }

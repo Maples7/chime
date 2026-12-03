@@ -673,6 +673,8 @@ pub enum VoiceRepairDecision {
     /// Cross-sentence self-correction amending the immediately preceding committed utterance
     /// (`REPLACE:<repaired_prev>`).
     ReplacePrev(String),
+    /// Speaker asked to abort/discard the entire utterance (`CANCEL` early-exit on token 0).
+    Cancel,
 }
 
 /// Runs the DES-372 1-token prefill-gated voice self-repair pass on `draft` (and optional
@@ -848,21 +850,27 @@ impl Qwen3RewriteModel {
         let keep_ids = self.tokenizer.encode_chatml("KEEP");
         let edit_ids = self.tokenizer.encode_chatml("EDIT");
         let replace_ids = self.tokenizer.encode_chatml("REPLACE");
+        let cancel_ids = self.tokenizer.encode_chatml("CANCEL");
         let distinct_first_toks = !keep_ids.is_empty()
             && !edit_ids.is_empty()
             && !replace_ids.is_empty()
+            && !cancel_ids.is_empty()
             && keep_ids[0] != edit_ids[0]
             && keep_ids[0] != replace_ids[0]
-            && edit_ids[0] != replace_ids[0];
+            && keep_ids[0] != cancel_ids[0]
+            && edit_ids[0] != replace_ids[0]
+            && edit_ids[0] != cancel_ids[0]
+            && replace_ids[0] != cancel_ids[0];
         if !distinct_first_toks {
             return self.run_voice_self_repair_gate_stream_fallback(draft, prev_commit, &prompt);
         }
         let tok_keep = keep_ids[0];
         let tok_edit = edit_ids[0];
         let tok_replace = replace_ids[0];
+        let tok_cancel = cancel_ids[0];
 
-        // Constrained 3-class token-0 argmax over `{KEEP, EDIT, REPLACE}` (0.0 = exact unbiased
-        // Bayes argmax; eliminates stray Q4 whitespace/punctuation token-0 flips).
+        // Constrained 4-class token-0 argmax over `{KEEP, EDIT, REPLACE, CANCEL}` (0.0 = exact
+        // unbiased Bayes argmax; eliminates stray Q4 whitespace/punctuation token-0 flips).
         let edit_margin_bias: f32 = std::env::var("CHIME_REPAIR_GATE_LOGIT_BIAS")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
@@ -887,8 +895,22 @@ impl Qwen3RewriteModel {
             .ok()
             .and_then(|i| slice.get(i).copied())
             .unwrap_or(f32::NEG_INFINITY);
+        let lg_cancel = usize::try_from(tok_cancel)
+            .ok()
+            .and_then(|i| slice.get(i).copied())
+            .unwrap_or(f32::NEG_INFINITY);
 
         let has_prev = prev_commit.is_some_and(|p| !p.trim().is_empty());
+        let best_non_cancel = if has_prev {
+            lg_keep.max(lg_edit).max(lg_replace)
+        } else {
+            lg_keep.max(lg_edit)
+        };
+        if lg_cancel > best_non_cancel {
+            self.save_prefix_cache(&prompt_ids, caches);
+            let total_ms = elapsed_ms_u64(start);
+            return Ok((VoiceRepairDecision::Cancel, ttft_ms, total_ms));
+        }
         let chosen_prefix = if has_prev && lg_replace >= lg_keep && lg_replace >= lg_edit {
             Some((tok_replace, true))
         } else if lg_edit - lg_keep >= edit_margin_bias {
@@ -969,6 +991,67 @@ impl Qwen3RewriteModel {
             return Ok((VoiceRepairDecision::Edit(valid), ttft_ms, total_ms));
         }
         Ok((VoiceRepairDecision::Keep, ttft_ms, total_ms))
+    }
+
+    /// Runs the 1-token Selection Intent Gate (`COMMAND` vs `INSERT`) using the shared
+    /// system-prompt KV prefix cache (`~25-35 ms` on Apple Silicon Metal 4-bit).
+    ///
+    /// # Errors
+    /// Returns [`RewriteError`] if MLX Metal forward execution fails.
+    pub fn run_selection_intent_gate(
+        &self,
+        selected_text: &str,
+        spoken_utterance: &str,
+    ) -> Result<(crate::intent::SelectionIntent, u64), RewriteError> {
+        let trimmed_utt = spoken_utterance.trim();
+        if selected_text.trim().is_empty() || trimmed_utt.is_empty() {
+            return Ok((crate::intent::SelectionIntent::DirectReplace, 0));
+        }
+        let payload = crate::prompt::format_selection_intent_input(selected_text, trimmed_utt);
+        let prompt =
+            build_qwen3_chatml_prompt(&payload, crate::prompt::SELECTION_INTENT_INSTRUCTION, &[]);
+        let prompt_ids = self.tokenizer.encode_chatml(&prompt);
+        if prompt_ids.is_empty() {
+            return Ok((crate::intent::SelectionIntent::DirectReplace, 0));
+        }
+
+        let cmd_ids = self.tokenizer.encode_chatml("COMMAND");
+        let ins_ids = self.tokenizer.encode_chatml("INSERT");
+        if cmd_ids.is_empty() || ins_ids.is_empty() || cmd_ids[0] == ins_ids[0] {
+            return Ok((
+                crate::intent::classify_selection_intent(selected_text, trimmed_utt, false),
+                0,
+            ));
+        }
+        let tok_cmd = cmd_ids[0];
+        let tok_ins = ins_ids[0];
+
+        let start = Instant::now();
+        let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
+        let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
+        let first_f32 = first_logits.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
+        eval([&first_f32]).map_err(mlx_err)?;
+        self.save_prefix_cache(&prompt_ids, caches);
+        let latency_ms = elapsed_ms_u64(start);
+
+        let slice = first_f32.as_slice::<f32>();
+        let lg_cmd = usize::try_from(tok_cmd)
+            .ok()
+            .and_then(|i| slice.get(i).copied())
+            .unwrap_or(f32::NEG_INFINITY);
+        let lg_ins = usize::try_from(tok_ins)
+            .ok()
+            .and_then(|i| slice.get(i).copied())
+            .unwrap_or(f32::NEG_INFINITY);
+
+        let decision = if lg_cmd > lg_ins {
+            crate::intent::SelectionIntent::Rewrite {
+                normalized_instruction: trimmed_utt.to_string(),
+            }
+        } else {
+            crate::intent::SelectionIntent::DirectReplace
+        };
+        Ok((decision, latency_ms))
     }
 
     fn run_voice_self_repair_gate_stream_fallback(

@@ -1025,6 +1025,10 @@ public final class ChimeVoiceController {
         target = (active.key, active.client)
         activeSpec = spec
         activeSelectedText = (selectedText?.isEmpty == false) ? selectedText : nil
+        // Pre-warm the shared `--rewrite-worker` Unix socket while the user is speaking so both
+        // Pass-2 voice self-repair/ITN and 1-token Selection Intent (`COMMAND` vs `INSERT`) run
+        // with zero cold-start latency and without duplicating `Qwen3-1.7B` in `--voice-worker`.
+        RewriteManager.shared.warmWorkerIfAvailable()
         activePrevCommit = eligiblePrev
         activeNativeWritten = false
         hasMarkedText = false

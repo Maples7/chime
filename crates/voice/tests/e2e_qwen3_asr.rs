@@ -730,6 +730,10 @@ fn des372_dual_channel_self_repair_gate5() {
                     edit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
                     (true, repaired)
                 }
+                Ok((chime_rewrite::VoiceRepairDecision::Cancel, _ttft, _tot)) => {
+                    keep_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                    (true, String::new())
+                }
                 Ok((chime_rewrite::VoiceRepairDecision::Keep, _ttft, _tot)) => {
                     keep_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
                     (false, fast_out)
@@ -1019,6 +1023,82 @@ fn des372_dual_channel_self_repair_gate5() {
             i_keep_ms.get(i_keep_ms.len() / 2).copied().unwrap_or(0.0),
             i_edit_ms.get(i_edit_ms.len() / 2).copied().unwrap_or(0.0),
         );
+
+        // Frozen 40-case CANCEL + ASR Typo + Full ITN Gate-5
+        // (`benchmarks/voice_cancel_and_full_itn_eval_40.jsonl`).
+        let ci_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/voice_cancel_and_full_itn_eval_40.jsonl");
+        if ci_path.is_file() {
+            #[derive(serde::Deserialize)]
+            struct CancelItnRow {
+                id: String,
+                cat: String,
+                expected_action: String,
+                draft: String,
+                must_contain: Vec<String>,
+                must_not_contain: Vec<String>,
+            }
+            let raw_ci = std::fs::read_to_string(&ci_path).expect("read cancel/itn eval");
+            let ci_rows: Vec<CancelItnRow> = raw_ci
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).expect("parse cancel/itn row"))
+                .collect();
+            let (mut cn_ok, mut cn_tot) = (0usize, 0);
+            let (mut ed_ok, mut ed_tot) = (0usize, 0);
+            let (mut kp_ok, mut kp_tot) = (0usize, 0);
+            for cr in &ci_rows {
+                let (dec, _, _) = rewriter
+                    .run_voice_self_repair_gate(&cr.draft, None, &[])
+                    .expect("cancel/itn gate");
+                let ok = match cr.expected_action.as_str() {
+                    "CANCEL" => {
+                        cn_tot += 1;
+                        let pass = matches!(dec, chime_rewrite::VoiceRepairDecision::Cancel);
+                        cn_ok += usize::from(pass);
+                        pass
+                    }
+                    "KEEP" => {
+                        kp_tot += 1;
+                        let pass = matches!(dec, chime_rewrite::VoiceRepairDecision::Keep);
+                        kp_ok += usize::from(pass);
+                        pass
+                    }
+                    "EDIT" => {
+                        ed_tot += 1;
+                        let pass = if let chime_rewrite::VoiceRepairDecision::Edit(ref rep) = dec {
+                            cr.must_contain.iter().all(|k| rep.contains(k.as_str()))
+                                && cr
+                                    .must_not_contain
+                                    .iter()
+                                    .all(|k| !rep.contains(k.as_str()))
+                        } else {
+                            false
+                        };
+                        ed_ok += usize::from(pass);
+                        pass
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    println!(
+                        "[MISS CANCEL/ITN {} {} exp={}] draft={:?} -> {:?}",
+                        cr.id, cr.cat, cr.expected_action, cr.draft, dec
+                    );
+                }
+            }
+            println!(
+                "=== DES-372 CANCEL + Typo + Full ITN Gate-5 (40 blind cases) ===\nCANCEL: {}/{}, \
+                 EDIT: {}/{}, KEEP: {}/{}, TOTAL: {}/40",
+                cn_ok,
+                cn_tot,
+                ed_ok,
+                ed_tot,
+                kp_ok,
+                kp_tot,
+                cn_ok + ed_ok + kp_ok,
+            );
+        }
 
         // Real held-out flight-recorder production probes (#658, #660, #644, #647).
         let prod_probes: [(&str, &str); 4] = [

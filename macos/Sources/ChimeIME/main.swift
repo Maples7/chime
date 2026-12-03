@@ -335,6 +335,10 @@ enum ChimeBootstrap {
         ChimeInputSourceRegistrar.scheduleDaemonRegistration(tryAutoEnable: tryAutoEnable)
         ChimeUpdateManager.shared.startBackgroundScheduler()
         CloudSyncManager.shared.startPeriodicSyncIfEnabled()
+        // Eagerly initialize RewriteManager on daemon startup so newly published Rewrite LoRA
+        // overlays (`LoRA v5/v6+`) sync automatically in the background after app upgrades without
+        // requiring the user to open Settings first.
+        _ = RewriteManager.shared
 
         let wsCenter = NSWorkspace.shared.notificationCenter
         sleepObserver = wsCenter.addObserver(
