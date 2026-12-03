@@ -1399,14 +1399,27 @@ fn has_min_repair_content_chars(draft: &str) -> bool {
         > 5
 }
 
-fn with_lazy_semantic_repair_model<T>(
-    f: impl FnOnce(&chime_rewrite::Qwen3RewriteModel) -> Option<T>,
-) -> Option<T> {
+fn drop_local_semantic_repair_model() {
+    with_lazy_semantic_repair_cell(|guard| {
+        if guard.model.is_some() {
+            guard.model = None;
+            guard.attempted_load = false;
+            let _ = mlx_rs::memory::clear_cache();
+        }
+    });
+}
+
+fn with_lazy_semantic_repair_cell<T>(f: impl FnOnce(&mut LazySemanticRepairModel) -> T) -> T {
     thread_local! {
         static ENGINE: RefCell<LazySemanticRepairModel> = RefCell::new(LazySemanticRepairModel::default());
     }
-    ENGINE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+    ENGINE.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+fn with_lazy_semantic_repair_model<T>(
+    f: impl FnOnce(&chime_rewrite::Qwen3RewriteModel) -> Option<T>,
+) -> Option<T> {
+    with_lazy_semantic_repair_cell(|guard| {
         if !guard.attempted_load {
             guard.attempted_load = true;
             if let Some(dir) = discover_rewrite_model_dir() {
@@ -1418,30 +1431,61 @@ fn with_lazy_semantic_repair_model<T>(
     })
 }
 
-/// Runs the DES-372 unified 1-token `KEEP` / `EDIT:` self-repair gate when a `Qwen3-1.7B`
-/// `rewrite_lora` with `supports_self_repair_gate: true` is installed locally.
-fn run_semantic_repair_gate_if_supported(draft: &str, rag_hits: &[String]) -> Option<String> {
-    if !has_min_repair_content_chars(draft) {
+/// Runs the DES-372 unified 1-token `KEEP` / `EDIT:` / `REPLACE:` self-repair gate when a
+/// `Qwen3-1.7B` `rewrite_lora` with `supports_self_repair_gate: true` is available.
+///
+/// Prefers the already-resident `Chime --rewrite-worker` Unix socket (`< 0.1 ms` IPC, sharing the
+/// exact same 4-bit weights + Prompt KV Prefix Cache and evicting any duplicate local copy to save
+/// `~950 MB` unified memory).
+fn run_semantic_repair_gate_if_supported(
+    draft: &str,
+    prev_commit: Option<&str>,
+    rag_hits: &[String],
+) -> Option<chime_rewrite::VoiceRepairDecision> {
+    // Allow slightly shorter follow-up utterances when `prev_commit` is present (e.g. `四点吧。`,
+    // `make it Bob`), while preserving the `> 5` char structural invariant for standalone drafts.
+    let has_prev = prev_commit.is_some_and(|p| !p.trim().is_empty());
+    if !has_prev && !has_min_repair_content_chars(draft) {
         return None;
+    }
+    if let Some(remote) = chime_rewrite::try_remote_voice_repair_gate(draft, prev_commit, rag_hits)
+    {
+        drop_local_semantic_repair_model();
+        if !remote.supported {
+            return None;
+        }
+        return match (remote.repaired, remote.replace_prev) {
+            (Some(text), true) => Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(text)),
+            (Some(text), false) => Some(chime_rewrite::VoiceRepairDecision::Edit(text)),
+            (None, _) => None,
+        };
     }
     with_lazy_semantic_repair_model(|model| {
         if !model.supports_self_repair_gate() {
             return None;
         }
-        model
-            .run_voice_self_repair_gate(draft, rag_hits)
-            .ok()
-            .and_then(|(repaired, _, _)| repaired)
+        match model
+            .run_voice_self_repair_gate(draft, prev_commit, rag_hits)
+            .ok()?
+            .0
+        {
+            chime_rewrite::VoiceRepairDecision::Keep => None,
+            other => Some(other),
+        }
     })
 }
 
 fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<String> {
+    if let Some(decision) = run_semantic_repair_gate_if_supported(draft, None, rag_hits) {
+        return match decision {
+            chime_rewrite::VoiceRepairDecision::Edit(t)
+            | chime_rewrite::VoiceRepairDecision::ReplacePrev(t) => Some(t),
+            chime_rewrite::VoiceRepairDecision::Keep => None,
+        };
+    }
     with_lazy_semantic_repair_model(|model| {
         if model.supports_self_repair_gate() {
-            return model
-                .run_voice_self_repair_gate(draft, rag_hits)
-                .ok()
-                .and_then(|(repaired, _, _)| repaired);
+            return None;
         }
         let instruction = if rag_hits.is_empty() {
             chime_rewrite::VOICE_SELF_REPAIR_INSTRUCTION.to_string()
@@ -1476,6 +1520,7 @@ fn build_semantic_repair_outcome(
     utt: &ActiveUtterance,
     rag_hits: &[String],
     repaired: String,
+    replace_prev: bool,
     pass2_ms: u64,
     tag: &str,
     guard_reason: &'static str,
@@ -1490,7 +1535,7 @@ fn build_semantic_repair_outcome(
     let final_text = finalize_pass2_text(utt, rag_hits, &body);
     DeliverPass2Outcome {
         text: final_text,
-        replace_prev: false,
+        replace_prev,
         noop: false,
         rag_hits: rag_hits.to_vec(),
         pass2_raw: format!("[{tag}]{body}"),
@@ -1517,20 +1562,38 @@ fn try_edit_tagger_pass2(
     let pass2_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
     match decision {
         EditTagDecision::Append(edited) => {
-            // Feed raw `draft` into the 1-token self-repair gate so spoken repair cues (`哦不对`,
-            // `呃我说反了`, `, no,`) are preserved intact for 91%+ recall; `build_semantic_repair_outcome`
-            // strips any residual hesitation fillers (`呃`/`嗯`) on `EDIT:` while `KEEP` commits
-            // `EditTagger v3`'s exact verified `edited`.
-            if let Some(repaired) = run_semantic_repair_gate_if_supported(draft, rag_hits) {
+            // Feed raw `draft` (plus `prev_opt` when `allow_rewrite` is active) into the unified
+            // 1-token `KEEP`/`EDIT:`/`REPLACE:` self-repair gate; `KEEP` commits `EditTagger v3`'s
+            // exact verified `edited`.
+            let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
+            if let Some(gate_dec) = run_semantic_repair_gate_if_supported(draft, gate_prev, rag_hits)
+            {
                 let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
-                return Some(build_semantic_repair_outcome(
-                    utt,
-                    rag_hits,
-                    repaired,
-                    total_ms,
-                    "SEMANTIC_REPAIR_GATE",
-                    "semantic_repair_gate_edit",
-                ));
+                match gate_dec {
+                    chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev) => {
+                        return Some(build_semantic_repair_outcome(
+                            utt,
+                            rag_hits,
+                            repaired_prev,
+                            true,
+                            total_ms,
+                            "SEMANTIC_REPAIR_REPLACE_PREV",
+                            "semantic_repair_gate_replace_prev",
+                        ));
+                    }
+                    chime_rewrite::VoiceRepairDecision::Edit(repaired) => {
+                        return Some(build_semantic_repair_outcome(
+                            utt,
+                            rag_hits,
+                            repaired,
+                            false,
+                            total_ms,
+                            "SEMANTIC_REPAIR_GATE",
+                            "semantic_repair_gate_edit",
+                        ));
+                    }
+                    chime_rewrite::VoiceRepairDecision::Keep => {}
+                }
             }
             // Protect real short utterances (e.g. `#460` `"五十。"`) if the tagger ever marks
             // every atom `DEL` without an explicit spoken cancel cue.
@@ -1576,16 +1639,35 @@ fn try_edit_tagger_pass2(
                     post_guard_text: String::new(),
                 });
             }
-            if let Some(repaired) = run_semantic_repair_gate_if_supported(draft, rag_hits) {
+            let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
+            if let Some(gate_dec) = run_semantic_repair_gate_if_supported(draft, gate_prev, rag_hits)
+            {
                 let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
-                return Some(build_semantic_repair_outcome(
-                    utt,
-                    rag_hits,
-                    repaired,
-                    total_ms,
-                    "SEMANTIC_REPAIR_GATE_RESCUE",
-                    "semantic_repair_gate_noop_rescue",
-                ));
+                match gate_dec {
+                    chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev) => {
+                        return Some(build_semantic_repair_outcome(
+                            utt,
+                            rag_hits,
+                            repaired_prev,
+                            true,
+                            total_ms,
+                            "SEMANTIC_REPAIR_REPLACE_PREV",
+                            "semantic_repair_gate_noop_replace_prev",
+                        ));
+                    }
+                    chime_rewrite::VoiceRepairDecision::Edit(repaired) => {
+                        return Some(build_semantic_repair_outcome(
+                            utt,
+                            rag_hits,
+                            repaired,
+                            false,
+                            total_ms,
+                            "SEMANTIC_REPAIR_GATE_RESCUE",
+                            "semantic_repair_gate_noop_rescue",
+                        ));
+                    }
+                    chime_rewrite::VoiceRepairDecision::Keep => {}
+                }
             }
             let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
             let final_text = finalize_pass2_text(utt, rag_hits, &fallback);
@@ -1601,7 +1683,23 @@ fn try_edit_tagger_pass2(
                 post_guard_text: fallback,
             })
         }
-        EditTagDecision::RewritePrev => None,
+        EditTagDecision::RewritePrev => {
+            if let Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev)) =
+                run_semantic_repair_gate_if_supported(draft, prev_opt, rag_hits)
+            {
+                let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Some(build_semantic_repair_outcome(
+                    utt,
+                    rag_hits,
+                    repaired_prev,
+                    true,
+                    total_ms,
+                    "SEMANTIC_REPAIR_REPLACE_PREV",
+                    "semantic_repair_gate_rewrite_prev",
+                ));
+            }
+            None
+        }
         EditTagDecision::SemanticRepair {
             fast_fallback,
             score_milli,

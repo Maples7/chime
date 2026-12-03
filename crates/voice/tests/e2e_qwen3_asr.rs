@@ -720,12 +720,17 @@ fn des372_dual_channel_self_repair_gate5() {
                 EditTagDecision::SemanticRepair { fast_fallback, .. } => fast_fallback,
             };
             let t1 = Instant::now();
-            match rewriter.run_voice_self_repair_gate(&row.draft, &[]) {
-                Ok((Some(repaired), _ttft, _tot)) => {
+            match rewriter.run_voice_self_repair_gate(&row.draft, None, &[]) {
+                Ok((
+                    chime_rewrite::VoiceRepairDecision::Edit(repaired)
+                    | chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired),
+                    _ttft,
+                    _tot,
+                )) => {
                     edit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
                     (true, repaired)
                 }
-                Ok((None, _ttft, _tot)) => {
+                Ok((chime_rewrite::VoiceRepairDecision::Keep, _ttft, _tot)) => {
                     keep_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
                     (false, fast_out)
                 }
@@ -843,4 +848,92 @@ fn des372_dual_channel_self_repair_gate5() {
         edit_p50,
         edit_ms.len(),
     );
+
+    // Optional frozen 20-case cross-sentence (`[PREV]` + `[CURR]` -> `REPLACE:` vs `KEEP`) Gate-5.
+    let cross_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/voice_cross_sentence_eval_20.jsonl");
+    if rewriter.supports_self_repair_gate() && cross_path.is_file() {
+        #[derive(serde::Deserialize)]
+        struct CrossRow {
+            id: String,
+            lang: String,
+            replace_prev: bool,
+            prev: String,
+            draft: String,
+            must_contain: Vec<String>,
+            must_not_contain: Vec<String>,
+        }
+        let raw_x = std::fs::read_to_string(&cross_path).expect("read cross-sentence eval");
+        let xrows: Vec<CrossRow> = raw_x
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse cross row"))
+            .collect();
+        let (mut x_pos_ok, mut x_pos_tot, mut x_neg_ok, mut x_neg_tot) = (0, 0, 0, 0);
+        let mut x_keep_ms = Vec::new();
+        let mut x_rep_ms = Vec::new();
+        for xr in &xrows {
+            let t1 = Instant::now();
+            let (dec, _, _) = rewriter
+                .run_voice_self_repair_gate(&xr.draft, Some(&xr.prev), &[])
+                .expect("cross gate");
+            let dt = t1.elapsed().as_secs_f64() * 1000.0;
+            if xr.replace_prev {
+                x_pos_tot += 1;
+                if let chime_rewrite::VoiceRepairDecision::ReplacePrev(rep) = dec {
+                    x_rep_ms.push(dt);
+                    let low = rep.to_lowercase();
+                    let ok = xr
+                        .must_contain
+                        .iter()
+                        .all(|k| low.contains(&k.to_lowercase()))
+                        && xr
+                            .must_not_contain
+                            .iter()
+                            .all(|k| !low.contains(&k.to_lowercase()));
+                    if ok {
+                        x_pos_ok += 1;
+                    } else {
+                        println!(
+                            "[MISS CROSS POS {} {}] prev={:?} draft={:?} -> rep={:?}",
+                            xr.id, xr.lang, xr.prev, xr.draft, rep
+                        );
+                    }
+                } else {
+                    x_keep_ms.push(dt);
+                    println!(
+                        "[MISS CROSS POS {} {}] prev={:?} draft={:?} -> {:?}",
+                        xr.id, xr.lang, xr.prev, xr.draft, dec
+                    );
+                }
+            } else {
+                x_neg_tot += 1;
+                if matches!(dec, chime_rewrite::VoiceRepairDecision::Keep) {
+                    x_keep_ms.push(dt);
+                    x_neg_ok += 1;
+                } else {
+                    x_rep_ms.push(dt);
+                    println!(
+                        "[MISS CROSS NEG {} {}] prev={:?} draft={:?} -> {:?}",
+                        xr.id, xr.lang, xr.prev, xr.draft, dec
+                    );
+                }
+            }
+        }
+        x_keep_ms.sort_by(f64::total_cmp);
+        x_rep_ms.sort_by(f64::total_cmp);
+        println!(
+            "=== DES-372 Cross-Sentence Gate-5 (20 blind cases) ===\nReplacePrev: {}/{} ({:.1}%), \
+             KeepNeg: {}/{} ({:.1}%), total={}/20 | keep_p50={:.1}ms, replace_p50={:.1}ms",
+            x_pos_ok,
+            x_pos_tot,
+            100.0 * f64::from(x_pos_ok) / f64::from(x_pos_tot.max(1)),
+            x_neg_ok,
+            x_neg_tot,
+            100.0 * f64::from(x_neg_ok) / f64::from(x_neg_tot.max(1)),
+            x_pos_ok + x_neg_ok,
+            x_keep_ms.get(x_keep_ms.len() / 2).copied().unwrap_or(0.0),
+            x_rep_ms.get(x_rep_ms.len() / 2).copied().unwrap_or(0.0),
+        );
+    }
 }

@@ -22,16 +22,28 @@ You are an inline text rewriting engine inside a keyboard input method.\nOutput 
      instruction asks to translate.";
 
 /// Exact instruction prompt used by the DES-372 Voice Pass-2 unified 1-token self-repair gate
-/// (`KEEP` vs `EDIT:<repaired>`) inside the local `Qwen3-1.7B` Rewrite/Repair `LoRA`.
+/// (`KEEP` / `EDIT:<repaired>` / `REPLACE:<repaired_prev>`) inside `Qwen3-1.7B` Rewrite/Repair
+/// `LoRA`.
 ///
 /// MUST remain byte-for-byte identical to
 /// `tools/colab_train_rewrite_lora.py::VOICE_SELF_REPAIR_INSTRUCTION`.
 pub const VOICE_SELF_REPAIR_INSTRUCTION: &str =
     "\
-Check if the transcript contains a spoken self-correction or mid-sentence repair. If yes, output \
-     EDIT: followed immediately by the repaired transcript only, preserving all uncorrected \
-     words, numbers, technical terms, and language verbatim. If there is no self-correction, \
-     output KEEP only.";
+Check if the transcript contains a spoken self-correction or mid-sentence repair. If the input has \
+     [PREV] and [CURR] lines and [CURR] corrects [PREV], output REPLACE: followed immediately by \
+     the corrected [PREV] sentence only. Otherwise if the transcript corrects itself, output EDIT: \
+     followed immediately by the repaired transcript only, preserving all uncorrected words, \
+     numbers, technical terms, and language verbatim. If there is no self-correction, output KEEP \
+     only.";
+
+/// Formats the user payload for the DES-372 unified self-repair gate.
+#[must_use]
+pub fn format_voice_self_repair_input(draft: &str, prev_commit: Option<&str>) -> String {
+    match prev_commit.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(prev) => format!("[PREV] {prev}\n[CURR] {}", draft.trim()),
+        None => draft.trim().to_string(),
+    }
+}
 
 /// Builds a Qwen3 Instruct `/no_think` `ChatML` prompt for single-turn or multi-turn follow-up
 /// rewriting.

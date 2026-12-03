@@ -47,6 +47,7 @@ image = (
         "accelerate>=1.5.0",
     )
     .add_local_file("tools/synth_v31_self_repair_14b.py", remote_path="/root/des372/synth_v31_self_repair_14b.py")
+    .add_local_file("tools/synth_v32_action_and_cross_14b.py", remote_path="/root/des372/synth_v32_action_and_cross_14b.py")
     .add_local_file("tools/train_v29_bidir_edit_tagger.py", remote_path="/root/des372/train_v29_bidir_edit_tagger.py")
     .add_local_file("tools/train_v31_edit_tagger_v8_router.py", remote_path="/root/des372/train_v31_edit_tagger_v8_router.py")
     .add_local_file("tools/colab_train_rewrite_lora.py", remote_path="/root/des372/colab_train_rewrite_lora.py")
@@ -247,6 +248,78 @@ def run_pipeline(stages: str = "1,2a,2b", synth_rounds: int = 65, rewrite_steps:
                 eval_suite,
                 "--hf-subdir",
                 "rewrite/qwen3_17b_rewrite_r16_v3",
+            ],
+            env,
+        )
+        vol.commit()
+
+    if "1v32" in selected:
+        v32_jsonl = str(work_dir / "v32_action_and_cross_14b.jsonl")
+        _run_step(
+            "Stage 1-v32: Synthesize Action-Reversal & Cross-Sentence Self-Repair Corpus (Qwen3-14B)",
+            [
+                sys.executable,
+                "-u",
+                "/root/des372/synth_v32_action_and_cross_14b.py",
+                "--work-dir",
+                str(work_dir),
+                "--out-jsonl",
+                v32_jsonl,
+                "--eval-blocklist",
+                eval_suite,
+                "--rounds",
+                "42",
+                "--batch-size",
+                "32",
+            ],
+            env,
+        )
+        vol.commit()
+
+    if "2b_v4" in selected:
+        import shutil
+
+        rw_v4 = work_dir / "rewrite_v4"
+        rw_v4.mkdir(parents=True, exist_ok=True)
+        cached_pairs = work_dir / "rewrite_v2" / "rewrite_pairs_14b.jsonl"
+        dst_pairs = rw_v4 / "rewrite_pairs_14b.jsonl"
+        if cached_pairs.is_file() and not dst_pairs.is_file():
+            shutil.copy2(cached_pairs, dst_pairs)
+            print(f"[DES-372] Reused cached Wave-6 rewrite pairs -> {dst_pairs}", flush=True)
+        v32_jsonl = str(work_dir / "v32_action_and_cross_14b.jsonl")
+        _run_step(
+            "Stage 2B-v4: Unified Rewrite + Intra/Cross-Sentence 1-Token Gate LoRA v4 (bs=16, ft_w=4.0)",
+            [
+                sys.executable,
+                "-u",
+                "/root/des372/colab_train_rewrite_lora.py",
+                "--work-dir",
+                str(rw_v4),
+                "--target-pairs",
+                "450",
+                "--steps",
+                str(rewrite_steps),
+                "--batch-size",
+                "16",
+                "--grad-accum",
+                "1",
+                "--lr",
+                "1e-4",
+                "--first-token-weight",
+                "4.0",
+                "--warm-start-hf-lora",
+                "rewrite/qwen3_17b_rewrite_r16_v1/rewrite_lora.safetensors",
+                "--voice-repair-jsonl",
+                synth_jsonl,
+                "--extra-repair-jsonl",
+                v32_jsonl,
+                "--v13-clean-dir",
+                str(work_dir / "hf_v13_extracted"),
+                "--self-repair-gate",
+                "--eval-repair-suite",
+                eval_suite,
+                "--hf-subdir",
+                "rewrite/qwen3_17b_rewrite_r16_v4",
             ],
             env,
         )

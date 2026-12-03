@@ -59,8 +59,10 @@ REWRITE_SYSTEM_PROMPT = (
 # Exact byte-for-byte match with `crates/rewrite/src/prompt.rs::VOICE_SELF_REPAIR_INSTRUCTION`
 VOICE_SELF_REPAIR_INSTRUCTION = (
     "Check if the transcript contains a spoken self-correction or mid-sentence repair. "
-    "If yes, output EDIT: followed immediately by the repaired transcript only, preserving "
-    "all uncorrected words, numbers, technical terms, and language verbatim. "
+    "If the input has [PREV] and [CURR] lines and [CURR] corrects [PREV], output REPLACE: "
+    "followed immediately by the corrected [PREV] sentence only. Otherwise if the transcript "
+    "corrects itself, output EDIT: followed immediately by the repaired transcript only, "
+    "preserving all uncorrected words, numbers, technical terms, and language verbatim. "
     "If there is no self-correction, output KEEP only."
 )
 
@@ -378,8 +380,10 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--hf-subdir", type=str, default="rewrite/qwen3_17b_rewrite_r16_v1")
     ap.add_argument("--voice-repair-jsonl", type=pathlib.Path, default=None, help="Optional DES-372 spoken self-repair JSONL")
+    ap.add_argument("--extra-repair-jsonl", type=pathlib.Path, default=None, help="Optional v32 action-reversal + cross-sentence JSONL")
     ap.add_argument("--v13-clean-dir", type=pathlib.Path, default=None, help="Optional extracted v13 dir for clean everyday KEEP negatives")
-    ap.add_argument("--self-repair-gate", action="store_true", help="Train 1-token KEEP vs EDIT:<repaired> self-repair gate")
+    ap.add_argument("--self-repair-gate", action="store_true", help="Train 1-token KEEP/EDIT:/REPLACE: self-repair gate")
+    ap.add_argument("--first-token-weight", type=float, default=1.0, help="Loss weight multiplier on first response token (decision margin)")
     ap.add_argument("--warm-start-hf-lora", type=str, default="", help="Optional HF repo path to warm-start LoRA weights")
     ap.add_argument("--eval-repair-suite", type=pathlib.Path, default=None, help="Optional frozen 100-case self-repair eval JSONL")
     ap.add_argument("--skip-hf-push", action="store_true")
@@ -646,8 +650,63 @@ def main() -> None:
                     }
                 )
                 n_nneg += 1
+        # Optional v32 targeted action-reversal + cross-sentence `[PREV]/[CURR]` corpus
+        n_v32_intra = n_v32_xrep = n_v32_xkeep = 0
+        if args.extra_repair_jsonl is not None and args.extra_repair_jsonl.is_file():
+            for ln in args.extra_repair_jsonl.read_text("utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                r = json.loads(ln)
+                mode = str(r.get("mode", "intra"))
+                d = str(r.get("draft", "")).strip()
+                t = str(r.get("target", "")).strip()
+                if not d or not t:
+                    continue
+                nd = re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", d.lower())
+                if nd in eval_blocked:
+                    continue
+                if mode == "cross":
+                    prev = str(r.get("prev", "")).strip()
+                    if not prev:
+                        continue
+                    src_txt = f"[PREV] {prev}\n[CURR] {d}"
+                    if bool(r.get("replace_prev")):
+                        for _ in range(2):
+                            pairs.append(
+                                {
+                                    "tag": "voice_cross_replace",
+                                    "src": src_txt,
+                                    "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                                    "target": f"REPLACE:{t}" if gate_mode else t,
+                                }
+                            )
+                            n_v32_xrep += 1
+                    else:
+                        for _ in range(2):
+                            pairs.append(
+                                {
+                                    "tag": "voice_cross_keep",
+                                    "src": src_txt,
+                                    "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                                    "target": "KEEP" if gate_mode else d,
+                                }
+                            )
+                            n_v32_xkeep += 1
+                elif bool(r.get("need_repair", True)):
+                    for _ in range(2):
+                        pairs.append(
+                            {
+                                "tag": "voice_v32_action_reversal",
+                                "src": d,
+                                "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                                "target": f"EDIT:{t}" if gate_mode else t,
+                            }
+                        )
+                        n_v32_intra += 1
+
         print(
-            f"[DES-372 Mix gate={gate_mode}] added pos={n_pos} hard_neg={n_hneg} norm_neg={n_nneg} (total={len(pairs)})",
+            f"[DES-372 Mix gate={gate_mode}] added pos={n_pos} hard_neg={n_hneg} norm_neg={n_nneg} "
+            f"v32_intra={n_v32_intra} v32_cross_replace={n_v32_xrep} v32_cross_keep={n_v32_xkeep} (total={len(pairs)})",
             flush=True,
         )
 
@@ -737,14 +796,34 @@ def main() -> None:
         opt.zero_grad(set_to_none=True)
 
         step_loss = 0.0
+        ft_w = float(args.first_token_weight)
         for _ in range(args.grad_accum):
             batch = [train_samples[rng.randrange(len(train_samples))] for _ in range(args.batch_size)]
             ids_t, am_t, lbl_t = collate(batch)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 logits = student(input_ids=ids_t, attention_mask=am_t, use_cache=False).logits
-            shift_lg = logits[:, :-1, :].float().reshape(-1, logits.shape[-1])
-            shift_lb = lbl_t[:, 1:].reshape(-1)
-            loss = F.cross_entropy(shift_lg, shift_lb, ignore_index=-100)
+            shift_lg = logits[:, :-1, :].float()
+            shift_lb = lbl_t[:, 1:]
+            if ft_w > 1.0:
+                per_tok = F.cross_entropy(
+                    shift_lg.reshape(-1, shift_lg.shape[-1]),
+                    shift_lb.reshape(-1),
+                    ignore_index=-100,
+                    reduction="none",
+                ).view_as(shift_lb)
+                valid = shift_lb != -100
+                weights = valid.float()
+                # Boost first response token (`KEEP` / `EDIT` / `REPLACE`) to counter token-length
+                # gradient imbalance and widen the Q4 decision margin.
+                first_mask = valid & (valid.cumsum(dim=1) == 1)
+                weights = torch.where(first_mask, weights * ft_w, weights)
+                loss = (per_tok * weights).sum() / weights.sum().clamp_min(1.0)
+            else:
+                loss = F.cross_entropy(
+                    shift_lg.reshape(-1, shift_lg.shape[-1]),
+                    shift_lb.reshape(-1),
+                    ignore_index=-100,
+                )
             assert torch.isfinite(loss), f"NaN/Inf loss at step {step}"
             (loss / args.grad_accum).backward()
             step_loss += float(loss.detach().item()) / args.grad_accum
