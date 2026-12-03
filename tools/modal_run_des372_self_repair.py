@@ -86,6 +86,8 @@ def run_pipeline(stages: str = "1,2a,2b", synth_rounds: int = 65, rewrite_steps:
     env["HF_HOME"] = str(hf_cache)
     env["HF_HUB_CACHE"] = str(hf_cache / "hub")
     env["HF_HUB_DISABLE_XET"] = "1"
+    env["DISABLE_KERNELS"] = "1"
+    env["USE_KERNELS"] = "0"
     env["TOKENIZERS_PARALLELISM"] = "false"
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     env["PYTHONPATH"] = "/root/des372"
@@ -121,9 +123,34 @@ def run_pipeline(stages: str = "1,2a,2b", synth_rounds: int = 65, rewrite_steps:
             )
             vol.commit()
 
+    if "1mix" in selected:
+        _run_step(
+            "Stage 1-Mix: Append CN-EN Code-Switched Self-Repair Rows (Qwen3-14B)",
+            [
+                sys.executable,
+                "-u",
+                "/root/des372/synth_v31_self_repair_14b.py",
+                "--work-dir",
+                str(work_dir),
+                "--out-jsonl",
+                synth_jsonl,
+                "--eval-blocklist",
+                eval_suite,
+                "--only-lang",
+                "mixed",
+                "--append",
+                "--rounds",
+                "80",
+                "--batch-size",
+                "32",
+            ],
+            env,
+        )
+        vol.commit()
+
     if "2a" in selected:
         _run_step(
-            "Stage 2A: Frozen-v3 BidirEditTagger v8 Semantic Repair Router",
+            "Stage 2A: Frozen-v3 BidirEditTagger v8b Transformer Semantic Repair Router",
             [
                 sys.executable,
                 "-u",
@@ -137,11 +164,11 @@ def run_pipeline(stages: str = "1,2a,2b", synth_rounds: int = 65, rewrite_steps:
                 "--eval-suite",
                 eval_suite,
                 "--steps",
-                "1400",
+                "2400",
                 "--batch-size",
                 "64",
                 "--lr",
-                "3e-4",
+                "6e-4",
                 "--hf-subdir",
                 "voice/edit_tagger_v8_router_bpe6l_q4_bf16",
             ],
@@ -176,6 +203,50 @@ def run_pipeline(stages: str = "1,2a,2b", synth_rounds: int = 65, rewrite_steps:
                 eval_suite,
                 "--hf-subdir",
                 "rewrite/qwen3_17b_rewrite_r16_v2",
+            ],
+            env,
+        )
+        vol.commit()
+
+    if "2b_gate" in selected:
+        import shutil
+
+        rw_v3 = work_dir / "rewrite_v3"
+        rw_v3.mkdir(parents=True, exist_ok=True)
+        cached_pairs = work_dir / "rewrite_v2" / "rewrite_pairs_14b.jsonl"
+        dst_pairs = rw_v3 / "rewrite_pairs_14b.jsonl"
+        if cached_pairs.is_file() and not dst_pairs.is_file():
+            shutil.copy2(cached_pairs, dst_pairs)
+            print(f"[DES-372] Reused cached Wave-6 rewrite pairs -> {dst_pairs}", flush=True)
+        _run_step(
+            "Stage 2B-Gate: Unified Qwen3-1.7B Rewrite + 1-Token KEEP/EDIT Self-Repair Gate LoRA v3",
+            [
+                sys.executable,
+                "-u",
+                "/root/des372/colab_train_rewrite_lora.py",
+                "--work-dir",
+                str(rw_v3),
+                "--target-pairs",
+                "450",
+                "--steps",
+                str(rewrite_steps),
+                "--batch-size",
+                "8",
+                "--grad-accum",
+                "2",
+                "--lr",
+                "1e-4",
+                "--warm-start-hf-lora",
+                "rewrite/qwen3_17b_rewrite_r16_v1/rewrite_lora.safetensors",
+                "--voice-repair-jsonl",
+                synth_jsonl,
+                "--v13-clean-dir",
+                str(work_dir / "hf_v13_extracted"),
+                "--self-repair-gate",
+                "--eval-repair-suite",
+                eval_suite,
+                "--hf-subdir",
+                "rewrite/qwen3_17b_rewrite_r16_v3",
             ],
             env,
         )

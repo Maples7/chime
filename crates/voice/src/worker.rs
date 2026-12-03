@@ -1374,7 +1374,34 @@ fn discover_rewrite_model_dir() -> Option<PathBuf> {
         .find(|d| d.join("config.json").is_file() && d.join("tokenizer.json").is_file())
 }
 
-fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<String> {
+fn has_min_repair_content_chars(draft: &str) -> bool {
+    draft
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    ',' | '.'
+                        | '!'
+                        | '?'
+                        | ';'
+                        | ':'
+                        | '，'
+                        | '。'
+                        | '！'
+                        | '？'
+                        | '；'
+                        | '：'
+                        | '、'
+                )
+        })
+        .count()
+        > 5
+}
+
+fn with_lazy_semantic_repair_model<T>(
+    f: impl FnOnce(&chime_rewrite::Qwen3RewriteModel) -> Option<T>,
+) -> Option<T> {
     thread_local! {
         static ENGINE: RefCell<LazySemanticRepairModel> = RefCell::new(LazySemanticRepairModel::default());
     }
@@ -1387,6 +1414,35 @@ fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<
             }
         }
         let model = guard.model.as_ref()?;
+        f(model)
+    })
+}
+
+/// Runs the DES-372 unified 1-token `KEEP` / `EDIT:` self-repair gate when a `Qwen3-1.7B`
+/// `rewrite_lora` with `supports_self_repair_gate: true` is installed locally.
+fn run_semantic_repair_gate_if_supported(draft: &str, rag_hits: &[String]) -> Option<String> {
+    if !has_min_repair_content_chars(draft) {
+        return None;
+    }
+    with_lazy_semantic_repair_model(|model| {
+        if !model.supports_self_repair_gate() {
+            return None;
+        }
+        model
+            .run_voice_self_repair_gate(draft, rag_hits)
+            .ok()
+            .and_then(|(repaired, _, _)| repaired)
+    })
+}
+
+fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<String> {
+    with_lazy_semantic_repair_model(|model| {
+        if model.supports_self_repair_gate() {
+            return model
+                .run_voice_self_repair_gate(draft, rag_hits)
+                .ok()
+                .and_then(|(repaired, _, _)| repaired);
+        }
         let instruction = if rag_hits.is_empty() {
             chime_rewrite::VOICE_SELF_REPAIR_INSTRUCTION.to_string()
         } else {
@@ -1416,6 +1472,36 @@ fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<
     })
 }
 
+fn build_semantic_repair_outcome(
+    utt: &ActiveUtterance,
+    rag_hits: &[String],
+    repaired: String,
+    pass2_ms: u64,
+    tag: &str,
+    guard_reason: &'static str,
+) -> DeliverPass2Outcome {
+    // Strip any residual spoken hesitation fillers (`呃`/`嗯`) without disturbing repaired wording.
+    let hygenic = clean_transcript_with_style(&repaired, VoiceOutputStyle::LightClean);
+    let body = if hygenic.trim().is_empty() {
+        repaired
+    } else {
+        hygenic
+    };
+    let final_text = finalize_pass2_text(utt, rag_hits, &body);
+    DeliverPass2Outcome {
+        text: final_text,
+        replace_prev: false,
+        noop: false,
+        rag_hits: rag_hits.to_vec(),
+        pass2_raw: format!("[{tag}]{body}"),
+        pass2_ms,
+        noop_guarded: false,
+        guard_reason,
+        post_guard_text: body,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn try_edit_tagger_pass2(
     tagger: &BidirEditTagger,
     utt: &ActiveUtterance,
@@ -1431,6 +1517,21 @@ fn try_edit_tagger_pass2(
     let pass2_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
     match decision {
         EditTagDecision::Append(edited) => {
+            // Feed raw `draft` into the 1-token self-repair gate so spoken repair cues (`哦不对`,
+            // `呃我说反了`, `, no,`) are preserved intact for 91%+ recall; `build_semantic_repair_outcome`
+            // strips any residual hesitation fillers (`呃`/`嗯`) on `EDIT:` while `KEEP` commits
+            // `EditTagger v3`'s exact verified `edited`.
+            if let Some(repaired) = run_semantic_repair_gate_if_supported(draft, rag_hits) {
+                let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Some(build_semantic_repair_outcome(
+                    utt,
+                    rag_hits,
+                    repaired,
+                    total_ms,
+                    "SEMANTIC_REPAIR_GATE",
+                    "semantic_repair_gate_edit",
+                ));
+            }
             // Protect real short utterances (e.g. `#460` `"五十。"`) if the tagger ever marks
             // every atom `DEL` without an explicit spoken cancel cue.
             if edited.trim().is_empty() && !should_allow_noop(draft) {
@@ -1474,6 +1575,17 @@ fn try_edit_tagger_pass2(
                     guard_reason: "bidir_edit_tagger_noop",
                     post_guard_text: String::new(),
                 });
+            }
+            if let Some(repaired) = run_semantic_repair_gate_if_supported(draft, rag_hits) {
+                let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Some(build_semantic_repair_outcome(
+                    utt,
+                    rag_hits,
+                    repaired,
+                    total_ms,
+                    "SEMANTIC_REPAIR_GATE_RESCUE",
+                    "semantic_repair_gate_noop_rescue",
+                ));
             }
             let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
             let final_text = finalize_pass2_text(utt, rag_hits, &fallback);

@@ -284,10 +284,17 @@ struct EditTaggerConfig {
     /// Calibrated probability threshold for escalating to the `Qwen3-1.7B` slow channel.
     #[serde(default = "default_repair_router_threshold")]
     repair_router_threshold: f32,
+    /// Attention heads in the optional 1-layer Transformer `SemanticRepairRouter` (`v8b+`).
+    #[serde(default = "default_repair_router_num_heads")]
+    repair_router_num_heads: usize,
 }
 
 const fn default_repair_router_threshold() -> f32 {
     0.70
+}
+
+const fn default_repair_router_num_heads() -> usize {
+    4
 }
 
 const fn default_rms_eps() -> f32 {
@@ -390,10 +397,157 @@ impl DenseLinearF32 {
     }
 }
 
-/// 4-probe attention-pooling binary router (`~2.1 MB` BF16, `< 0.1 ms`) mounted on frozen
+/// Optional 1-layer Bidirectional Self-Attention block (`d_model=256`, `4 heads`, `~1.7 MB` BF16)
+/// mounted inside [`RepairRouterHead`] so the router can attend across retracted and replacement
+/// spans while keeping all 84 `v3` backbone tensors 100% frozen (`DES-372`).
+#[derive(Debug)]
+struct RepairRouterTransformer {
+    in_proj: DenseLinearF32,
+    pos_emb: Array,
+    norm1: Array,
+    qkv: DenseLinearF32,
+    o_proj: DenseLinearF32,
+    norm2: Array,
+    ff1: DenseLinearF32,
+    ff2: DenseLinearF32,
+    d_model: usize,
+    num_heads: usize,
+    head_dim: usize,
+    max_pos: usize,
+}
+
+impl RepairRouterTransformer {
+    fn load(
+        raw: &mut std::collections::HashMap<String, Array>,
+        num_heads: usize,
+    ) -> Result<Self, VoiceError> {
+        let in_proj = DenseLinearF32::load(raw, "repair_router.in_proj")?;
+        let pos_emb = take_tensor(raw, "repair_router.pos_emb")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let norm1 = take_tensor(raw, "repair_router.norm1")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let qkv = DenseLinearF32::load(raw, "repair_router.qkv")?;
+        let o_proj = DenseLinearF32::load(raw, "repair_router.o_proj")?;
+        let norm2 = take_tensor(raw, "repair_router.norm2")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let ff1 = DenseLinearF32::load(raw, "repair_router.ff1")?;
+        let ff2 = DenseLinearF32::load(raw, "repair_router.ff2")?;
+        let shape = pos_emb.shape();
+        if shape.len() != 2 {
+            return Err(VoiceError::Mlx(format!(
+                "repair_router.pos_emb expected 2D shape, got {shape:?}"
+            )));
+        }
+        let max_pos =
+            usize::try_from(shape[0]).map_err(|_| VoiceError::Mlx("bad pos_emb".into()))?;
+        let d_model =
+            usize::try_from(shape[1]).map_err(|_| VoiceError::Mlx("bad pos_emb".into()))?;
+        if d_model == 0 || !d_model.is_multiple_of(num_heads) {
+            return Err(VoiceError::Mlx(format!(
+                "repair_router d_model={d_model} not divisible by num_heads={num_heads}"
+            )));
+        }
+        Ok(Self {
+            in_proj,
+            pos_emb,
+            norm1,
+            qkv,
+            o_proj,
+            norm2,
+            ff1,
+            ff2,
+            d_model,
+            num_heads,
+            head_dim: d_model / num_heads,
+            max_pos,
+        })
+    }
+
+    fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        self.in_proj.collect_arrays(out);
+        out.push(&self.pos_emb);
+        out.push(&self.norm1);
+        self.qkv.collect_arrays(out);
+        self.o_proj.collect_arrays(out);
+        out.push(&self.norm2);
+        self.ff1.collect_arrays(out);
+        self.ff2.collect_arrays(out);
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn forward(&self, h_draft: &Array) -> Result<Array, VoiceError> {
+        let seq = usize::try_from(h_draft.shape()[0])
+            .map_err(|_| VoiceError::Mlx("invalid router seq len".into()))?;
+        let s_i32 = mlx_dim("router_seq", seq)?;
+        let d_i32 = mlx_dim("router_d_model", self.d_model)?;
+        let nh_i32 = mlx_dim("router_heads", self.num_heads)?;
+        let hd_i32 = mlx_dim("router_head_dim", self.head_dim)?;
+
+        let mut x = self.in_proj.forward(h_draft)?; // [S, d_model]
+        let pos_slice = if seq <= self.max_pos {
+            self.pos_emb
+                .try_index((..s_i32, ..))
+                .map_err(|e| VoiceError::Mlx(format!("router pos_emb slice failed: {e}")))?
+        } else {
+            let max_last = mlx_dim("router_max_pos_last", self.max_pos.saturating_sub(1))?;
+            let idx: Vec<i32> = (0..seq)
+                .map(|i| mlx_dim("pos_i", i).map(|v| v.min(max_last)))
+                .collect::<Result<_, _>>()?;
+            let idx_arr = Array::from_slice(&idx, &[s_i32]);
+            take_axis(&self.pos_emb, &idx_arr, 0)
+                .map_err(|e| VoiceError::Mlx(format!("router pos_emb gather failed: {e}")))?
+        };
+        x = x
+            .add(&pos_slice)
+            .map_err(|e| VoiceError::Mlx(format!("router pos add failed: {e}")))?;
+
+        // 1. Bidirectional self-attention block
+        let xn = rms_norm(&x, Some(&self.norm1), 1e-6)
+            .map_err(|e| VoiceError::Mlx(format!("router norm1 failed: {e}")))?;
+        let qkv = self.qkv.forward(&xn)?; // [S, 3*d_model]
+        let q = qkv
+            .try_index((.., ..d_i32))
+            .and_then(|a| a.reshape(&[1, s_i32, nh_i32, hd_i32]))
+            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let k = qkv
+            .try_index((.., d_i32..2 * d_i32))
+            .and_then(|a| a.reshape(&[1, s_i32, nh_i32, hd_i32]))
+            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let v = qkv
+            .try_index((.., 2 * d_i32..))
+            .and_then(|a| a.reshape(&[1, s_i32, nh_i32, hd_i32]))
+            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let scale = 1.0_f32 / (self.head_dim as f32).sqrt();
+        let attn = scaled_dot_product_attention(&q, &k, &v, scale, None, None)
+            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+            .and_then(|a| a.reshape(&[s_i32, d_i32]))
+            .map_err(|e| VoiceError::Mlx(format!("router sdpa failed: {e}")))?;
+        let o_out = self.o_proj.forward(&attn)?;
+        x = x
+            .add(&o_out)
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+
+        // 2. SiLU FFN block
+        let xn2 = rms_norm(&x, Some(&self.norm2), 1e-6)
+            .map_err(|e| VoiceError::Mlx(format!("router norm2 failed: {e}")))?;
+        let f1 = self.ff1.forward(&xn2)?;
+        let f_act = silu(&f1).map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let f2 = self.ff2.forward(&f_act)?;
+        x.add(&f2).map_err(|e| VoiceError::Mlx(e.to_string()))
+    }
+}
+
+/// Binary semantic self-repair router (`~2.2 MB` BF16, `< 0.25 ms`) mounted on frozen
 /// `BidirEditTagger v3` hidden states (`DES-372`) to detect intra-utterance spoken self-repairs.
 #[derive(Debug)]
 struct RepairRouterHead {
+    transformer: Option<RepairRouterTransformer>,
     probes_t: Array,
     fc1: DenseLinearF32,
     fc2: DenseLinearF32,
@@ -405,17 +559,25 @@ impl RepairRouterHead {
     fn load(
         raw: &mut std::collections::HashMap<String, Array>,
         hidden_size: usize,
+        num_heads: usize,
         threshold: f32,
     ) -> Result<Self, VoiceError> {
+        let transformer = if raw.contains_key("repair_router.in_proj.weight") {
+            Some(RepairRouterTransformer::load(raw, num_heads.max(1))?)
+        } else {
+            None
+        };
         let probes = take_tensor(raw, "repair_router.probes")?
             .as_dtype(MlxDtype::Float32)
             .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let probes_t = transpose_2d(&probes)?; // [D, P]
+        let probes_t = transpose_2d(&probes)?; // [D_pool, P]
         let fc1 = DenseLinearF32::load(raw, "repair_router.fc1")?;
         let fc2 = DenseLinearF32::load(raw, "repair_router.fc2")?;
+        let pool_dim = transformer.as_ref().map_or(hidden_size, |t| t.d_model);
         #[allow(clippy::cast_precision_loss)]
-        let inv_sqrt_d = 1.0_f32 / (hidden_size as f32).sqrt();
+        let inv_sqrt_d = 1.0_f32 / (pool_dim as f32).sqrt();
         Ok(Self {
+            transformer,
             probes_t,
             fc1,
             fc2,
@@ -425,6 +587,9 @@ impl RepairRouterHead {
     }
 
     fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        if let Some(ref tr) = self.transformer {
+            tr.collect_arrays(out);
+        }
         out.push(&self.probes_t);
         self.fc1.collect_arrays(out);
         self.fc2.collect_arrays(out);
@@ -432,8 +597,12 @@ impl RepairRouterHead {
 
     /// Computes scalar router logit `[1, 1]` over `[S_draft, D]` FP32 hidden states.
     fn forward_logit(&self, h_draft: &Array) -> Result<Array, VoiceError> {
+        let h_in = match &self.transformer {
+            Some(tr) => tr.forward(h_draft)?,
+            None => h_draft.clone(),
+        };
         let scale = Array::from_f32(self.inv_sqrt_d);
-        let scores = h_draft
+        let scores = h_in
             .matmul(&self.probes_t)
             .and_then(|s| s.multiply(&scale))
             .map_err(|e| VoiceError::Mlx(format!("repair_router score matmul failed: {e}")))?;
@@ -441,7 +610,7 @@ impl RepairRouterHead {
             .map_err(|e| VoiceError::Mlx(format!("repair_router softmax failed: {e}")))?;
         let attn_t = transpose_2d(&attn)?; // [P, S_draft]
         let pooled = attn_t
-            .matmul(h_draft)
+            .matmul(&h_in)
             .map_err(|e| VoiceError::Mlx(format!("repair_router pool matmul failed: {e}")))?;
         let flat_dim = pooled.size();
         let flat = pooled
@@ -581,6 +750,7 @@ impl BidirEditTagger {
             Some(RepairRouterHead::load(
                 &mut raw,
                 cfg.hidden_size,
+                cfg.repair_router_num_heads,
                 cfg.repair_router_threshold,
             )?)
         } else {
@@ -674,7 +844,16 @@ impl BidirEditTagger {
         let h_all = self.forward_hidden(&ids)?; // [1, S, D]
 
         // Optional DES-372 frozen-backbone SemanticRepairRouter evaluated in the same forward pass.
-        let repair_logit_opt = if let Some(ref router) = self.repair_router {
+        // Structural information-theoretic invariant (zero keywords): a micro-utterance with <= 5
+        // non-punctuation/non-whitespace characters (`大样。`, `五十。`, `你好。`, `呃，算了。`)
+        // cannot contain both a retracted clause and a replacement clause.
+        let content_chars = draft
+            .chars()
+            .filter(|c| !c.is_whitespace() && !is_punct_char(*c))
+            .count();
+        let repair_logit_opt = if content_chars > 5
+            && let Some(ref router) = self.repair_router
+        {
             let dl = mlx_dim("draft_tok_len", draft_tok_len.max(1))?;
             let h_draft = h_all
                 .try_index((0, ..dl, ..))

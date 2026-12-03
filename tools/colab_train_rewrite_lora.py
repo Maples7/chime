@@ -58,9 +58,10 @@ REWRITE_SYSTEM_PROMPT = (
 
 # Exact byte-for-byte match with `crates/rewrite/src/prompt.rs::VOICE_SELF_REPAIR_INSTRUCTION`
 VOICE_SELF_REPAIR_INSTRUCTION = (
-    "Apply the speaker's spoken self-corrections and remove hesitation fillers verbatim; "
-    "preserve all uncorrected words, numbers, technical terms, and language without paraphrasing. "
-    "If there is no self-correction, output the original text verbatim."
+    "Check if the transcript contains a spoken self-correction or mid-sentence repair. "
+    "If yes, output EDIT: followed immediately by the repaired transcript only, preserving "
+    "all uncorrected words, numbers, technical terms, and language verbatim. "
+    "If there is no self-correction, output KEEP only."
 )
 
 # High-value curated engineering + daily bilingual seeds (with inline code, paths, numbers, URLs)
@@ -290,7 +291,11 @@ def load_warm_start_lora(attached: Dict[str, LoraLinear], st_path: pathlib.Path,
 
 
 def export_rewrite_lora(
-    attached: Dict[str, LoraLinear], out_dir: pathlib.Path, rank: int, alpha: float
+    attached: Dict[str, LoraLinear],
+    out_dir: pathlib.Path,
+    rank: int,
+    alpha: float,
+    supports_self_repair_gate: bool = False,
 ) -> Tuple[pathlib.Path, pathlib.Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     sd: Dict[str, torch.Tensor] = {}
@@ -307,6 +312,7 @@ def export_rewrite_lora(
         "scale": alpha / float(rank),
         "target_modules": ["self_attn.q_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.down_proj"],
         "tensors": len(sd),
+        "supports_self_repair_gate": bool(supports_self_repair_gate),
     }
     cfg_path = out_dir / "rewrite_lora_config.json"
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
@@ -372,6 +378,8 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--hf-subdir", type=str, default="rewrite/qwen3_17b_rewrite_r16_v1")
     ap.add_argument("--voice-repair-jsonl", type=pathlib.Path, default=None, help="Optional DES-372 spoken self-repair JSONL")
+    ap.add_argument("--v13-clean-dir", type=pathlib.Path, default=None, help="Optional extracted v13 dir for clean everyday KEEP negatives")
+    ap.add_argument("--self-repair-gate", action="store_true", help="Train 1-token KEEP vs EDIT:<repaired> self-repair gate")
     ap.add_argument("--warm-start-hf-lora", type=str, default="", help="Optional HF repo path to warm-start LoRA weights")
     ap.add_argument("--eval-repair-suite", type=pathlib.Path, default=None, help="Optional frozen 100-case self-repair eval JSONL")
     ap.add_argument("--skip-hf-push", action="store_true")
@@ -504,14 +512,28 @@ def main() -> None:
         print(f"[Stage A DONE] Saved {len(pairs)} clean verified rewrite pairs -> {pairs_cache}", flush=True)
 
     # 2. Stage B: Train Rank-16 LoRA on Qwen/Qwen3-1.7B with 4-bit Group-64 base parity
-    s_snap = pathlib.Path(snapshot_download(args.student_id))
+    try:
+        s_snap = pathlib.Path(snapshot_download(args.student_id, local_files_only=True))
+    except Exception:
+        s_snap = pathlib.Path(snapshot_download(args.student_id))
     tok = AutoTokenizer.from_pretrained(str(s_snap))
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
     im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
     eos_id = im_end_id if isinstance(im_end_id, int) and im_end_id >= 0 else tok.eos_token_id
 
-    student = AutoModelForCausalLM.from_pretrained(str(s_snap), dtype=torch.bfloat16).to(device)
+    try:
+        student = AutoModelForCausalLM.from_pretrained(
+            str(s_snap), dtype=torch.bfloat16, attn_implementation="sdpa", use_kernels=False
+        ).to(device)
+    except TypeError:
+        student = AutoModelForCausalLM.from_pretrained(
+            str(s_snap), dtype=torch.bfloat16, attn_implementation="sdpa"
+        ).to(device)
+    if hasattr(student, "set_use_kernels"):
+        student.set_use_kernels(False)
+    if hasattr(student, "use_kernels"):
+        student.use_kernels = False
     # One-shot 4-bit Group-64 parity simulation on frozen linear weights so LoRA matches mlx-community/Qwen3-1.7B-4bit
     n_q = 0
     with torch.no_grad():
@@ -524,11 +546,27 @@ def main() -> None:
         p.requires_grad_(False)
     attached = attach_rewrite_loras(student, rank=args.rank, alpha=args.alpha)
     if args.warm_start_hf_lora:
-        ws_p = pathlib.Path(
-            hf_hub_download(HF_REPO, args.warm_start_hf_lora, local_dir=str(args.work_dir / "hf_cache"))
-        )
+        local_ws = args.work_dir / "hf_cache" / args.warm_start_hf_lora
+        if local_ws.is_file():
+            ws_p = local_ws
+        else:
+            ws_p = pathlib.Path(
+                hf_hub_download(HF_REPO, args.warm_start_hf_lora, local_dir=str(args.work_dir / "hf_cache"))
+            )
         ws_n = load_warm_start_lora(attached, ws_p, device)
         print(f"[Warm-Start LoRA] loaded {ws_n}/{len(attached)} modules from {args.warm_start_hf_lora}", flush=True)
+
+    gate_mode = bool(args.self_repair_gate)
+    eval_blocked: set[str] = set()
+    if args.eval_repair_suite and args.eval_repair_suite.is_file():
+        for ln in args.eval_repair_suite.read_text("utf-8").splitlines():
+            if not ln.strip():
+                continue
+            er = json.loads(ln)
+            for k in ("draft", "expected"):
+                v = str(er.get(k, "")).strip().lower()
+                if v:
+                    eval_blocked.add(re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", v))
 
     if args.voice_repair_jsonl is not None:
         rp = args.voice_repair_jsonl
@@ -537,25 +575,81 @@ def main() -> None:
                 hf_hub_download(HF_REPO, "voice/datasets/v31_self_repair_14b.jsonl", local_dir=str(args.work_dir / "hf_cache"))
             )
         repair_rows = [json.loads(ln) for ln in rp.read_text("utf-8").splitlines() if ln.strip()]
-        # Upsample Wave 6 selected-text rewrite anchors (~20% of mix) so selected-text rewrite never drifts.
+        # Upsample Wave 6 selected-text rewrite anchors (~15-20% of mix) so selected-text rewrite never drifts.
         if len(pairs) > 0 and len(repair_rows) > len(pairs) * 3:
-            mult = min(4, max(1, len(repair_rows) // (len(pairs) * 3)))
+            mult = min(5, max(1, len(repair_rows) // (len(pairs) * 2)))
             pairs = pairs * mult
-        n_rep = 0
+        n_pos = n_hneg = n_nneg = 0
         for r in repair_rows:
             d = str(r.get("draft", "")).strip()
             t = str(r.get("target", "")).strip()
-            if d and t:
+            if not d or not t:
+                continue
+            nd = re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", d.lower())
+            if nd in eval_blocked:
+                continue
+            if bool(r.get("need_repair")):
+                tgt = f"EDIT:{t}" if gate_mode else t
+                lg = str(r.get("lang", "en"))
+                reps = 3 if lg == "mixed" else (2 if lg == "zh" else 1)
+                for _ in range(reps):
+                    pairs.append(
+                        {
+                            "tag": f"voice_self_repair_{lg}",
+                            "src": d,
+                            "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                            "target": tgt,
+                        }
+                    )
+                    n_pos += 1
+            else:
+                tgt = "KEEP" if gate_mode else d
                 pairs.append(
                     {
-                        "tag": "voice_self_repair" if r.get("need_repair") else "voice_repair_identity",
+                        "tag": "voice_repair_hard_neg",
                         "src": d,
                         "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
-                        "target": t,
+                        "target": tgt,
                     }
                 )
-                n_rep += 1
-        print(f"[DES-372 Mix] added {n_rep} voice self-repair/identity pairs (total={len(pairs)})", flush=True)
+                n_hneg += 1
+
+        # Add clean everyday normal dictation KEEP negatives from v13 so normal speech never false-triggers!
+        if gate_mode and args.v13_clean_dir and args.v13_clean_dir.is_dir():
+            rng_n = random.Random(args.seed + 77)
+            norm_pool: List[str] = []
+            for jp in sorted(args.v13_clean_dir.rglob("*.jsonl")):
+                if "eval" in jp.name.lower() or jp.stat().st_size < 1024:
+                    continue
+                for ln in jp.read_text("utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    row = json.loads(ln)
+                    d = str(row.get("draft", "")).strip()
+                    t = str(row.get("target", "")).strip()
+                    if not d or not t.startswith("[APPEND]"):
+                        continue
+                    nd = re.sub(r"[\s,.;:!?，。！？；：、\"'“”‘’()（）\-]+", "", d.lower())
+                    if nd in eval_blocked:
+                        continue
+                    body = t[len("[APPEND]") :].strip()
+                    if abs(len(body) - len(d)) <= 4 and not any(k in d for k in ("不对", "说错了", "改成", "算了")):
+                        norm_pool.append(d)
+            rng_n.shuffle(norm_pool)
+            for d in norm_pool[:3200]:
+                pairs.append(
+                    {
+                        "tag": "voice_repair_norm_neg",
+                        "src": d,
+                        "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                        "target": "KEEP",
+                    }
+                )
+                n_nneg += 1
+        print(
+            f"[DES-372 Mix gate={gate_mode}] added pos={n_pos} hard_neg={n_hneg} norm_neg={n_nneg} (total={len(pairs)})",
+            flush=True,
+        )
 
     lora_params = [p for m in attached.values() for p in (m.lora_A, m.lora_B)]
     print(
@@ -592,6 +686,12 @@ def main() -> None:
             am_t[i, :L] = 1
             lbl_t[i, :L] = torch.tensor(lbl, dtype=torch.long, device=device)
         return ids_t, am_t, lbl_t
+
+    # Disable transformers v5 hub-kernel auto-patching on train()/eval() so zero HF API calls occur mid-run.
+    import transformers.modeling_utils as _tmu
+    if hasattr(_tmu, "PreTrainedModel"):
+        student.train = lambda mode=True: nn.Module.train(student, mode)  # type: ignore[method-assign]
+        student.eval = lambda: nn.Module.train(student, False)  # type: ignore[method-assign]
 
     @torch.no_grad()
     def eval_val_nll(lora_on: bool) -> float:
@@ -669,10 +769,10 @@ def main() -> None:
             print(f"[EVAL step {step}] val_nll={val_nll:.4f} (base={base_val_nll:.4f}, delta={val_nll-base_val_nll:+.4f})", flush=True)
             if val_nll < best_nll:
                 best_nll = val_nll
-                export_rewrite_lora(attached, out_dir, args.rank, args.alpha)
+                export_rewrite_lora(attached, out_dir, args.rank, args.alpha, supports_self_repair_gate=gate_mode)
 
     if not (out_dir / "rewrite_lora.safetensors").is_file():
-        export_rewrite_lora(attached, out_dir, args.rank, args.alpha)
+        export_rewrite_lora(attached, out_dir, args.rank, args.alpha, supports_self_repair_gate=gate_mode)
 
     if not args.skip_hf_push:
         hf_push(out_dir / "rewrite_lora.safetensors", f"{args.hf_subdir}/rewrite_lora.safetensors")
@@ -717,9 +817,24 @@ def main() -> None:
                         **enc, max_new_tokens=160, do_sample=False, eos_token_id=[eos_id, tok.eos_token_id]
                     )
                 txt = tok.decode(gen[0, in_len:], skip_special_tokens=True).strip()
-                ok_c = all(k.lower() in txt.lower() for k in row.get("must_contain", []))
-                ok_nc = all(k.lower() not in txt.lower() for k in row.get("must_not_contain", []))
-                passed = ok_c and ok_nc and is_clean_rewrite(row["draft"], txt)
+                if gate_mode:
+                    if txt.startswith("KEEP"):
+                        eval_txt = row["draft"]
+                        gate_fired = False
+                    elif txt.startswith("EDIT:"):
+                        eval_txt = txt[len("EDIT:") :].strip()
+                        gate_fired = True
+                    else:
+                        eval_txt = row["draft"]
+                        gate_fired = False
+                    ok_c = all(k.lower() in eval_txt.lower() for k in row.get("must_contain", []))
+                    ok_nc = all(k.lower() not in eval_txt.lower() for k in row.get("must_not_contain", []))
+                    passed = (ok_c and ok_nc and bool(eval_txt)) if row["need_repair"] else (not gate_fired or (ok_c and ok_nc))
+                else:
+                    eval_txt = txt
+                    ok_c = all(k.lower() in eval_txt.lower() for k in row.get("must_contain", []))
+                    ok_nc = all(k.lower() not in eval_txt.lower() for k in row.get("must_not_contain", []))
+                    passed = ok_c and ok_nc and is_clean_rewrite(row["draft"], eval_txt)
                 if row["need_repair"]:
                     pos_tot += 1
                     pos_ok += int(passed)

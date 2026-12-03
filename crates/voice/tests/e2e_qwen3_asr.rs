@@ -700,7 +700,10 @@ fn des372_dual_channel_self_repair_gate5() {
     let mut e2e_neg_ok = 0usize;
     let mut e2e_neg_tot = 0usize;
     let mut fast_ms = Vec::new();
-    let mut slow_ms = Vec::new();
+    let mut keep_ms = Vec::new();
+    let mut edit_ms = Vec::new();
+    let mut by_lang_ok: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
 
     for row in &rows {
         let t0 = Instant::now();
@@ -710,32 +713,54 @@ fn des372_dual_channel_self_repair_gate5() {
         let f_ms = t0.elapsed().as_secs_f64() * 1000.0;
         fast_ms.push(f_ms);
 
-        let (routed, final_out) = match decision {
-            EditTagDecision::SemanticRepair {
-                fast_fallback,
-                score_milli,
-            } => {
-                let t1 = Instant::now();
-                let mut sampling = chime_rewrite::SamplingConfig::greedy();
-                sampling.max_tokens = Some(160);
-                let out = rewriter
-                    .generate_stream(
+        let (routed, final_out) = if rewriter.supports_self_repair_gate() {
+            let fast_out = match decision {
+                EditTagDecision::Append(s) => s,
+                EditTagDecision::AbortNoop | EditTagDecision::RewritePrev => row.draft.clone(),
+                EditTagDecision::SemanticRepair { fast_fallback, .. } => fast_fallback,
+            };
+            let t1 = Instant::now();
+            match rewriter.run_voice_self_repair_gate(&row.draft, &[]) {
+                Ok((Some(repaired), _ttft, _tot)) => {
+                    edit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                    (true, repaired)
+                }
+                Ok((None, _ttft, _tot)) => {
+                    keep_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                    (false, fast_out)
+                }
+                Err(_) => (false, fast_out),
+            }
+        } else {
+            match decision {
+                EditTagDecision::SemanticRepair {
+                    fast_fallback,
+                    score_milli,
+                } => {
+                    let t1 = Instant::now();
+                    let mut sampling = chime_rewrite::SamplingConfig::greedy();
+                    sampling.max_tokens = Some(160);
+                    let out = match rewriter.generate_stream(
                         &row.draft,
                         chime_rewrite::VOICE_SELF_REPAIR_INSTRUCTION,
                         &[],
                         &sampling,
                         |_| true,
-                    )
-                    .map_or(fast_fallback, |r| {
-                        chime_rewrite::strip_conversational_wrapper(&row.draft, &r.final_text)
-                    });
-                slow_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
-                let _ = score_milli;
-                (true, out)
+                    ) {
+                        Ok(r) => {
+                            keep_ms.push(r.ttft_ms as f64);
+                            chime_rewrite::strip_conversational_wrapper(&row.draft, &r.final_text)
+                        }
+                        Err(_) => fast_fallback,
+                    };
+                    edit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                    let _ = score_milli;
+                    (true, out)
+                }
+                EditTagDecision::Append(s) => (false, s),
+                EditTagDecision::AbortNoop => (false, String::new()),
+                EditTagDecision::RewritePrev => (false, row.draft.clone()),
             }
-            EditTagDecision::Append(s) => (false, s),
-            EditTagDecision::AbortNoop => (false, String::new()),
-            EditTagDecision::RewritePrev => (false, row.draft.clone()),
         };
 
         if row.need_repair {
@@ -765,8 +790,11 @@ fn des372_dual_channel_self_repair_gate5() {
             .all(|k| !lower.contains(&k.to_lowercase()));
         let ok = ok_c && ok_nc && !final_out.trim().is_empty();
         if row.need_repair {
+            let entry = by_lang_ok.entry(row.lang.clone()).or_insert((0, 0));
+            entry.1 += 1;
             if ok {
                 e2e_pos_ok += 1;
+                entry.0 += 1;
             } else {
                 println!(
                     "[MISS POS {:7} {} routed={}] draft={:?} -> out={:?} (exp={:?})",
@@ -784,13 +812,17 @@ fn des372_dual_channel_self_repair_gate5() {
     }
 
     fast_ms.sort_by(f64::total_cmp);
-    slow_ms.sort_by(f64::total_cmp);
+    keep_ms.sort_by(f64::total_cmp);
+    edit_ms.sort_by(f64::total_cmp);
     let fast_p50 = fast_ms.get(fast_ms.len() / 2).copied().unwrap_or(0.0);
-    let slow_p50 = slow_ms.get(slow_ms.len() / 2).copied().unwrap_or(0.0);
+    let keep_p50 = keep_ms.get(keep_ms.len() / 2).copied().unwrap_or(0.0);
+    let edit_p50 = edit_ms.get(edit_ms.len() / 2).copied().unwrap_or(0.0);
     println!(
-        "\n=== DES-372 Apple Silicon Metal Gate-5 (100 blind cases) ===\nRouter: recall={}/{} \
-         ({:.1}%), FPR={}/{} ({:.1}%)\nEnd-to-End: pos={}/{} ({:.1}%), neg={}/{} ({:.1}%), \
-         total={}/100\nLatency: fast_p50={:.1}ms, slow_p50={:.1}ms (triggered={})",
+        "\n=== DES-372 Apple Silicon Metal Gate-5 (100 blind cases, gate_mode={}) ===\nGate: \
+         recall={}/{} ({:.1}%), FPR={}/{} ({:.1}%)\nEnd-to-End: pos={}/{} ({:.1}%), neg={}/{} \
+         ({:.1}%), total={}/100 | by_lang={:?}\nLatency: v3_p50={:.1}ms, keep_1tok_p50={:.1}ms \
+         (n={}), edit_p50={:.1}ms (n={})",
+        rewriter.supports_self_repair_gate(),
         router_tp,
         router_tp + router_fn,
         100.0 * router_tp as f64 / (router_tp + router_fn).max(1) as f64,
@@ -804,8 +836,11 @@ fn des372_dual_channel_self_repair_gate5() {
         e2e_neg_tot,
         100.0 * e2e_neg_ok as f64 / e2e_neg_tot.max(1) as f64,
         e2e_pos_ok + e2e_neg_ok,
+        by_lang_ok,
         fast_p50,
-        slow_p50,
-        slow_ms.len(),
+        keep_p50,
+        keep_ms.len(),
+        edit_p50,
+        edit_ms.len(),
     );
 }

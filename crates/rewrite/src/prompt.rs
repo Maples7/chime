@@ -21,16 +21,17 @@ You are an inline text rewriting engine inside a keyboard input method.\nOutput 
      instruction explicitly asks to change them.\nKeep the original language unless the \
      instruction asks to translate.";
 
-/// Exact instruction prompt used by the DES-372 Voice Pass-2 slow channel when `BidirEditTagger`
-/// routes a spoken self-repair utterance to the local `Qwen3-1.7B` Rewrite/Repair `LoRA`.
+/// Exact instruction prompt used by the DES-372 Voice Pass-2 unified 1-token self-repair gate
+/// (`KEEP` vs `EDIT:<repaired>`) inside the local `Qwen3-1.7B` Rewrite/Repair `LoRA`.
 ///
 /// MUST remain byte-for-byte identical to
 /// `tools/colab_train_rewrite_lora.py::VOICE_SELF_REPAIR_INSTRUCTION`.
 pub const VOICE_SELF_REPAIR_INSTRUCTION: &str =
     "\
-Apply the speaker's spoken self-corrections and remove hesitation fillers verbatim; preserve all \
-     uncorrected words, numbers, technical terms, and language without paraphrasing. If there is \
-     no self-correction, output the original text verbatim.";
+Check if the transcript contains a spoken self-correction or mid-sentence repair. If yes, output \
+     EDIT: followed immediately by the repaired transcript only, preserving all uncorrected \
+     words, numbers, technical terms, and language verbatim. If there is no self-correction, \
+     output KEEP only.";
 
 /// Builds a Qwen3 Instruct `/no_think` `ChatML` prompt for single-turn or multi-turn follow-up
 /// rewriting.

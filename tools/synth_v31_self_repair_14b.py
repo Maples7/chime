@@ -107,10 +107,17 @@ SCENARIOS: List[Tuple[str, str, bool, str]] = [
         "mixed",
         "mixed_eng_slot_replace",
         True,
-        "生成 12 条真实的软件工程师中英混说语音听写句子（含 Git, PR, API, Docker, AWS, Python, Rust, Swift, "
-        "staging, prod, batch size, latency, GPU, LoRA 等），说话人在句中用中文或英文改口词（不对、不是、wait、"
-        "no、actually、sorry、I mean、scratch that、算了、改成）替换技术名词、版本号、数字或操作目标。"
-        "目标句子原地替换并保留所有未错中英文与大小写。need_repair 设为 true。",
+        "生成 8 条真实的软件工程师中英混说语音听写句子（含 Git, PR, API, Docker, AWS, Python, Rust, Swift, "
+        "staging, prod, batch size, latency, GPU, LoRA, Redis, Postgres, Xcode, Slack 等），"
+        "说话人在句中用英文或中文改口词（wait, no, no wait, actually, sorry, I mean, scratch that, 不对, 哦不对, 改成）"
+        "替换技术名词、版本号、数字、分支名或环境名。目标句子原地替换并保留所有未错中英文与大小写。need_repair 设为 true。",
+    ),
+    (
+        "mixed",
+        "mixed_action_restart",
+        True,
+        "生成 8 条中英混说职场/研发口语听写句子，说话人在句中改口换掉前面的工具、渠道或操作（例如「先跑一下 docker build，算了，直接跑 pytest 吧」、"
+        "「把日志发到 Slack，wait no，贴到 GitHub issue 里」），目标句子去掉被撤回部分和改口词，流畅自然。need_repair 设为 true。",
     ),
     (
         "en",
@@ -168,15 +175,23 @@ def parse_json_array(raw: str) -> List[Dict[str, Any]]:
         txt = re.sub(r"\s*```$", "", txt).strip()
     l_idx = txt.find("[")
     r_idx = txt.rfind("]")
-    if l_idx < 0 or r_idx <= l_idx:
-        return []
-    try:
-        arr = json.loads(txt[l_idx : r_idx + 1])
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(arr, list):
-        return []
-    return [x for x in arr if isinstance(x, dict)]
+    if l_idx >= 0 and r_idx > l_idx:
+        try:
+            arr = json.loads(txt[l_idx : r_idx + 1])
+            if isinstance(arr, list):
+                return [x for x in arr if isinstance(x, dict)]
+        except json.JSONDecodeError:
+            pass
+    # Fallback: salvage complete JSON objects even if the trailing array bracket was truncated.
+    recovered: List[Dict[str, Any]] = []
+    for m in re.finditer(r"\{[^{}]*\}", txt):
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict) and "draft" in obj and "target" in obj:
+                recovered.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return recovered
 
 
 def validate_item(
@@ -244,6 +259,8 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=22)
     ap.add_argument("--hf-path", type=str, default="voice/datasets/v31_self_repair_14b.jsonl")
     ap.add_argument("--seed", type=int, default=20261203)
+    ap.add_argument("--only-lang", type=str, default="", help="Optional comma-separated lang filter (e.g. mixed)")
+    ap.add_argument("--append", action="store_true", help="Append new unique rows to existing --out-jsonl")
     ap.add_argument("--skip-hf-push", action="store_true")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
@@ -300,8 +317,11 @@ def main() -> None:
         "customer support and release operations",
         "writing, editing, and document review",
     ]
+    only_langs = {x.strip() for x in args.only_lang.split(",") if x.strip()}
+    active_scenarios = [s for s in SCENARIOS if not only_langs or s[0] in only_langs]
+    assert active_scenarios, f"No scenarios matched --only-lang={args.only_lang!r}"
     for r_idx in range(args.rounds):
-        for lang, cat, need_repair, base_instr in SCENARIOS:
+        for lang, cat, need_repair, base_instr in active_scenarios:
             hint = topic_hints[(r_idx + hash(cat)) % len(topic_hints)]
             prompt_user = (
                 f"{base_instr}\n"
@@ -319,6 +339,21 @@ def main() -> None:
     seen: Set[str] = set()
     kept_rows: List[Dict[str, Any]] = []
     stats: Dict[str, int] = {"en_pos": 0, "zh_pos": 0, "mixed_pos": 0, "neg": 0}
+    if args.append and args.out_jsonl.is_file():
+        for ln in args.out_jsonl.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            d = str(row.get("draft", "")).strip()
+            if d:
+                seen.add(normalize_for_dedup(d))
+                kept_rows.append(row)
+                if bool(row.get("need_repair")):
+                    lg = str(row.get("lang", "en"))
+                    stats[f"{lg}_pos"] = stats.get(f"{lg}_pos", 0) + 1
+                else:
+                    stats["neg"] += 1
+        print(f"[Synth Append] loaded {len(kept_rows)} existing rows stats={stats}", flush=True)
 
     for start in range(0, len(jobs), args.batch_size):
         batch = jobs[start : start + args.batch_size]
@@ -328,7 +363,7 @@ def main() -> None:
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
             gen = model.generate(
                 **enc,
-                max_new_tokens=960,
+                max_new_tokens=1152,
                 do_sample=True,
                 temperature=0.85,
                 top_p=0.92,

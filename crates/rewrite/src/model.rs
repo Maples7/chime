@@ -496,11 +496,14 @@ struct RewriteLoraConfig {
     alpha: Option<f32>,
     #[serde(default)]
     scale: Option<f32>,
+    #[serde(default)]
+    supports_self_repair_gate: bool,
 }
 
 struct RawLoraBundle {
     tensors: HashMap<String, Array>,
     scale: f32,
+    supports_self_repair_gate: bool,
 }
 
 fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>, RewriteError> {
@@ -508,24 +511,29 @@ fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>,
     if !st_path.is_file() {
         return Ok(None);
     }
-    let scale = {
+    let (scale, supports_self_repair_gate) = {
         let cfg_path = model_dir.join("rewrite_lora_config.json");
         if cfg_path.is_file() {
             let bytes = fs::read(&cfg_path).map_err(|e| {
                 RewriteError::InvalidPack(format!("failed to read {}: {e}", cfg_path.display()))
             })?;
             let cfg: RewriteLoraConfig = serde_json::from_slice(&bytes)?;
-            cfg.scale.unwrap_or_else(|| match (cfg.alpha, cfg.rank) {
+            let sc = cfg.scale.unwrap_or_else(|| match (cfg.alpha, cfg.rank) {
                 (Some(a), Some(r)) if r > 0.0 => a / r,
                 _ => 1.0,
-            })
+            });
+            (sc, cfg.supports_self_repair_gate)
         } else {
-            1.0
+            (1.0, false)
         }
     };
     let tensors = Array::load_safetensors(&st_path)
         .map_err(|e| RewriteError::Mlx(format!("failed to load {}: {e}", st_path.display())))?;
-    Ok(Some(RawLoraBundle { tensors, scale }))
+    Ok(Some(RawLoraBundle {
+        tensors,
+        scale,
+        supports_self_repair_gate,
+    }))
 }
 
 fn take_optional_lora(
@@ -663,6 +671,7 @@ pub struct Qwen3RewriteModel {
     layers: Vec<Qwen3Layer>,
     final_norm: Array,
     lm_head: Linear,
+    supports_self_repair_gate: bool,
 }
 
 impl Qwen3RewriteModel {
@@ -697,6 +706,9 @@ impl Qwen3RewriteModel {
         let tokenizer = RewriteTokenizer::load_dir(model_dir, &config)?;
         let mut raw = load_safetensors_dir(model_dir)?;
         let mut lora_raw = load_optional_rewrite_lora(model_dir)?;
+        let supports_self_repair_gate = lora_raw
+            .as_ref()
+            .is_some_and(|b| b.supports_self_repair_gate);
 
         let qcfg = config.effective_quant().map(|qc| QuantConfig {
             group_size: qc.group_size,
@@ -735,6 +747,7 @@ impl Qwen3RewriteModel {
             layers,
             final_norm,
             lm_head,
+            supports_self_repair_gate,
         })
     }
 
@@ -742,6 +755,71 @@ impl Qwen3RewriteModel {
     #[must_use]
     pub const fn config(&self) -> &Qwen3Config {
         &self.config
+    }
+
+    /// Returns `true` when the loaded `rewrite_lora` supports the DES-372 1-token `KEEP` / `EDIT:`
+    /// spoken self-repair gate.
+    #[must_use]
+    pub const fn supports_self_repair_gate(&self) -> bool {
+        self.supports_self_repair_gate
+    }
+
+    /// Runs the DES-372 1-token prefill-gated voice self-repair pass on `draft`.
+    ///
+    /// - Emits `KEEP` on token 0 for normal dictation and halts decoding immediately (`Ok(None)`),
+    ///   preserving `BidirEditTagger v3`'s exact verified output.
+    /// - Emits `EDIT:<repaired>` seamlessly from the same prefilled KV cache when `draft` contains
+    ///   an intra-utterance spoken self-correction (`Ok(Some(repaired))`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RewriteError`] if MLX Metal generation fails.
+    pub fn run_voice_self_repair_gate(
+        &self,
+        draft: &str,
+        rag_hits: &[String],
+    ) -> Result<(Option<String>, u64, u64), RewriteError> {
+        let instruction = if rag_hits.is_empty() {
+            crate::prompt::VOICE_SELF_REPAIR_INSTRUCTION.to_string()
+        } else {
+            format!(
+                "{}\nPreferred domain spellings if relevant: {}",
+                crate::prompt::VOICE_SELF_REPAIR_INSTRUCTION,
+                rag_hits.join(", ")
+            )
+        };
+        let mut sampling = SamplingConfig::greedy();
+        sampling.max_tokens = Some(220);
+        let mut acc = String::with_capacity(64);
+        let t0 = Instant::now();
+        let res = match self.generate_stream(draft, &instruction, &[], &sampling, |delta| {
+            acc.push_str(delta);
+            // Early-exit on token 0 the instant `KEEP` is emitted (zero extra decode steps!).
+            !acc.trim_start().starts_with("KEEP")
+        }) {
+            Ok(r) => r,
+            Err(RewriteError::Cancelled) if acc.trim_start().starts_with("KEEP") => {
+                let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Ok((None, elapsed_ms, elapsed_ms));
+            }
+            Err(e) => return Err(e),
+        };
+        let raw_trimmed = res.raw_text.trim();
+        let Some(rest) = raw_trimmed.strip_prefix("EDIT:") else {
+            return Ok((None, res.ttft_ms, res.total_ms));
+        };
+        let cleaned = crate::prompt::strip_conversational_wrapper(draft, rest.trim());
+        let trimmed = cleaned.trim();
+        let draft_chars = draft.trim().chars().count();
+        let out_chars = trimmed.chars().count();
+        if trimmed.is_empty()
+            || draft_chars == 0
+            || out_chars * 5 < draft_chars
+            || out_chars * 100 > draft_chars * 140 + 16
+        {
+            return Ok((None, res.ttft_ms, res.total_ms));
+        }
+        Ok((Some(trimmed.to_string()), res.ttft_ms, res.total_ms))
     }
 
     /// Returns a reference to the loaded tokenizer.
