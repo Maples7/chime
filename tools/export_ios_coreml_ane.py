@@ -153,8 +153,11 @@ def compute_exact_budget(
         f"Projected CoreML size {(untied_weight_bytes + mil_metadata_bytes) / (1024 * 1024):.2f} MiB "
         f"exceeds 12 MiB gate!"
     )
-    assert kv_per_tensor_bytes == 65_536 or max_seq_len != 64, (
-        f"Expected 65,536 bytes (64 KiB) per KV tensor at max_seq=64, got {kv_per_tensor_bytes}"
+    assert kv_per_tensor_bytes == num_layers * num_kv_heads * max_seq_len * head_dim * 2, (
+        f"Unexpected KV tensor byte size {kv_per_tensor_bytes}"
+    )
+    assert kv_per_tensor_bytes <= 256 * 1024, (
+        f"KV tensor {kv_per_tensor_bytes} bytes exceeds 256 KiB budget"
     )
     assert jetsam_headroom_mb >= MIN_APPEX_HEADROOM_MB, (
         f"Projected Jetsam headroom {jetsam_headroom_mb:.1f} MB < {MIN_APPEX_HEADROOM_MB:.1f} MB"
