@@ -358,11 +358,13 @@ final class BackgroundVoiceDaemon {
     private func handleRemoteCancel() async {
         lastActivityDate = Date()
         stopSpeechTapOnly()
-        await ChimeVoiceBackendFactory.shared.resetAudio()
+        // Immediately restore `.standby` BEFORE awaiting actor-isolated `resetAudio()` so cancel
+        // never deadlocks behind an in-flight background CPU `flush()`.
         if isKeepaliveActive {
             phase = .standby
             publishState(phase: .standby)
         }
+        await ChimeVoiceBackendFactory.shared.resetAudio()
     }
 
     private func stopSpeechTapOnly() {

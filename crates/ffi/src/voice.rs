@@ -367,12 +367,23 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
     let t0 = Instant::now();
     let eng = h.engine.lock().unwrap_or_else(PoisonError::into_inner);
     let res = match eng.transcribe(&pcm, &prompt, 384) {
-        Ok(raw) => InProcessVoiceResult {
-            text: chime_voice::deliver_single_utterance(&eng, &raw, &prompt, style),
-            elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-            audio_ms,
-            error: None,
-        },
+        Ok(raw) => {
+            // In iOS background CPU mode (`USE_CPU_MODE == true`), skip the slow second
+            // autoregressive LLM `deliver_text` pass on CPU and apply `< 1 ms` deterministic
+            // filler/punctuation cleanup instead (cuts background latency 2.5-3x and prevents iOS
+            // background watchdog stalls).
+            let text = if INPROCESS_CPU_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+                chime_voice::clean_transcript_with_style(&raw, style)
+            } else {
+                chime_voice::deliver_single_utterance(&eng, &raw, &prompt, style)
+            };
+            InProcessVoiceResult {
+                text,
+                elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                audio_ms,
+                error: None,
+            }
+        }
         Err(e) => InProcessVoiceResult {
             text: String::new(),
             elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -383,6 +394,9 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
     to_c_string(&serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
 }
 
+static INPROCESS_CPU_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Switches the MLX default compute device between Apple Accelerate CPU (`use_cpu = true`,
 /// legally permitted while an iOS app runs in background audio mode!) and Metal GPU
 /// (`use_cpu = false`, optimal for foreground dictation).
@@ -392,6 +406,7 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
 /// Must not race with an in-flight `chime_voice_inprocess_flush` call on another thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_inprocess_set_cpu_mode(use_cpu: bool) -> bool {
+    INPROCESS_CPU_MODE.store(use_cpu, std::sync::atomic::Ordering::Relaxed);
     let dev = if use_cpu {
         mlx_rs::Device::cpu()
     } else {

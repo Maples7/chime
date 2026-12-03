@@ -38,6 +38,10 @@ final class KeyboardViewController: UIInputViewController {
     private var lastIdleSpaceTapTime: TimeInterval = 0
     private var lastIdleSpaceEligibleForDoubleTap: Bool = false
     private var lastIdleSpaceContextSnapshot: String = ""
+    /// True strictly between `viewDidAppear` and `viewWillDisappear` so Darwin `voiceReady`
+    /// notifications received while the host app is backgrounded never consume & drop handoff text.
+    private var isKeyboardVisible: Bool = false
+    private var voiceDecodingWatchdog: DispatchWorkItem?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -58,12 +62,25 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.needsGlobeKey = needsInputModeSwitchKey
         syncSurroundingContext()
         updateReturnKeyAppearance()
-        consumePendingVoiceHandoffIfSafe()
         refreshUI()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        isKeyboardVisible = true
+        consumePendingVoiceHandoffIfSafe()
+        // Some host apps (e.g. WeChat) finish attaching `textDocumentProxy` one runloop after
+        // `viewDidAppear`; re-check once after 150 ms in case the handoff arrived mid-transition.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.consumePendingVoiceHandoffIfSafe()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        isKeyboardVisible = false
+        voiceDecodingWatchdog?.cancel()
+        voiceDecodingWatchdog = nil
         flushMarkedPreeditIfNeeded()
     }
 
@@ -188,14 +205,19 @@ final class KeyboardViewController: UIInputViewController {
             self?.setGridExpanded(false)
         }
 
-        inlineVoiceOverlay.onStopAndTranscribe = {
+        inlineVoiceOverlay.onStopAndTranscribe = { [weak self] in
             ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgStopNotificationName)
+            self?.armVoiceDecodingWatchdog()
         }
         inlineVoiceOverlay.onCancel = { [weak self] in
+            self?.voiceDecodingWatchdog?.cancel()
+            self?.voiceDecodingWatchdog = nil
             ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgCancelNotificationName)
             self?.inlineVoiceOverlay.isHidden = true
         }
         inlineVoiceOverlay.onOpenFullStudio = { [weak self] in
+            self?.voiceDecodingWatchdog?.cancel()
+            self?.voiceDecodingWatchdog = nil
             ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgCancelNotificationName)
             self?.inlineVoiceOverlay.isHidden = true
             self?.openURLViaResponderChain(ChimeAppGroup.dictateKeepaliveURL)
@@ -739,30 +761,61 @@ final class KeyboardViewController: UIInputViewController {
         flushMarkedPreeditIfNeeded()
         setGridExpanded(false)
 
-        // Mode B: if `Chime.app` background audio daemon is alive, stay right inside the host
-        // app (WeChat / Notes) with zero app switching!
-        if VoiceBackgroundStateStore.isBackgroundSessionAlive() {
+        // Mode B: if `Chime.app` background audio daemon is alive AND ready in `.standby`, stay
+        // right inside the host app (WeChat / Notes) with zero app switching! If the daemon is
+        // wedged in `.decoding` or `.error`, open foreground `Chime.app` Metal GPU studio directly.
+        if VoiceBackgroundStateStore.isBackgroundSessionAlive(),
+           let bgState = VoiceBackgroundStateStore.read(),
+           bgState.phase == .standby
+        {
+            voiceDecodingWatchdog?.cancel()
+            voiceDecodingWatchdog = nil
             inlineVoiceOverlay.resetForListening()
             inlineVoiceOverlay.isHidden = false
             ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgStartNotificationName)
             return
         }
 
-        // One-time wake to activate 10-minute background keepalive + foreground Metal GPU studio.
+        // One-time wake (or instant recovery) to foreground Metal GPU studio (~650 ms).
         openURLViaResponderChain(ChimeAppGroup.dictateKeepaliveURL)
+    }
+
+    private func armVoiceDecodingWatchdog() {
+        voiceDecodingWatchdog?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.inlineVoiceOverlay.isHidden else { return }
+            self.inlineVoiceOverlay.apply(
+                state: VoiceBackgroundState(
+                    phase: .error,
+                    errorMessage: "后台 CPU 识别超时，请点右下角「极速大屏」"
+                )
+            )
+        }
+        voiceDecodingWatchdog = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 18.0, execute: work)
     }
 
     private func handleBackgroundVoiceStateUpdate() {
         guard !inlineVoiceOverlay.isHidden, let state = VoiceBackgroundStateStore.read() else { return }
         inlineVoiceOverlay.apply(state: state)
         if state.phase == .standby || state.phase == .inactive {
+            voiceDecodingWatchdog?.cancel()
+            voiceDecodingWatchdog = nil
             inlineVoiceOverlay.isHidden = true
+        } else if state.phase == .error {
+            voiceDecodingWatchdog?.cancel()
+            voiceDecodingWatchdog = nil
         }
     }
 
     private func consumePendingVoiceHandoffIfSafe() {
-        guard !isSecureTextField, hasFullAccess else { return }
+        // Strictly require `isKeyboardVisible`: never consume & delete `voice-handoff.json` while
+        // the host app (WeChat) is backgrounded, because iOS silently drops `insertText()` then!
+        guard isKeyboardVisible, !isSecureTextField, hasFullAccess else { return }
         guard let payload = VoiceHandoffStore.consumePending() else { return }
+        voiceDecodingWatchdog?.cancel()
+        voiceDecodingWatchdog = nil
+        inlineVoiceOverlay.isHidden = true
         textDocumentProxy.insertText(payload.finalText)
         engineBridge?.recordVoiceCommit(payload.finalText)
         syncSurroundingContext()
