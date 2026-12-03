@@ -56,6 +56,13 @@ REWRITE_SYSTEM_PROMPT = (
     "Keep the original language unless the instruction asks to translate."
 )
 
+# Exact byte-for-byte match with `crates/rewrite/src/prompt.rs::VOICE_SELF_REPAIR_INSTRUCTION`
+VOICE_SELF_REPAIR_INSTRUCTION = (
+    "Apply the speaker's spoken self-corrections and remove hesitation fillers verbatim; "
+    "preserve all uncorrected words, numbers, technical terms, and language without paraphrasing. "
+    "If there is no self-correction, output the original text verbatim."
+)
+
 # High-value curated engineering + daily bilingual seeds (with inline code, paths, numbers, URLs)
 CURATED_TEXT_SEEDS = [
     "这个 PR 修了 `crates/core/src/lib.rs` 里 `pending_route_a_gen` 的竞态问题，并且把 `L1-CPU` 从 14% 压到了 6.4%，建议今天合进 `main`。",
@@ -344,6 +351,9 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--hf-subdir", type=str, default="rewrite/qwen3_17b_rewrite_r16_v1")
+    ap.add_argument("--voice-repair-jsonl", type=pathlib.Path, default=None, help="Optional DES-372 spoken self-repair JSONL")
+    ap.add_argument("--warm-start-hf-lora", type=str, default="", help="Optional HF repo path to warm-start LoRA weights")
+    ap.add_argument("--eval-repair-suite", type=pathlib.Path, default=None, help="Optional frozen 100-case self-repair eval JSONL")
     ap.add_argument("--skip-hf-push", action="store_true")
     ap.add_argument("--seed", type=int, default=202806)
     ap.add_argument("--smoke-test", action="store_true")
@@ -493,6 +503,48 @@ def main() -> None:
     for p in student.parameters():
         p.requires_grad_(False)
     attached = attach_rewrite_loras(student, rank=args.rank, alpha=args.alpha)
+    if args.warm_start_hf_lora:
+        ws_p = pathlib.Path(
+            hf_hub_download(HF_REPO, args.warm_start_hf_lora, local_dir=str(args.work_dir / "hf_cache"))
+        )
+        ws_sd = load_file(str(ws_p))
+        ws_n = 0
+        with torch.no_grad():
+            for key, mod in attached.items():
+                ka, kb = f"{key}.lora_a", f"{key}.lora_b"
+                if ka in ws_sd and kb in ws_sd:
+                    # MLX LoRA convention stores lora_a [in, r], lora_b [r, out] -> transpose back to PyTorch [r, in], [out, r]
+                    ta = ws_sd[ka].to(device=device, dtype=torch.float32)
+                    tb = ws_sd[kb].to(device=device, dtype=torch.float32)
+                    mod.lora_A.copy_(ta.t() if ta.shape != mod.lora_A.shape else ta)
+                    mod.lora_B.copy_(tb.t() if tb.shape != mod.lora_B.shape else tb)
+                    ws_n += 1
+        assert ws_n == len(attached), f"Warm-start LoRA mismatch: {ws_n}/{len(attached)}"
+        print(f"[Warm-Start LoRA] loaded {ws_n}/{len(attached)} modules from {args.warm_start_hf_lora}", flush=True)
+
+    if args.voice_repair_jsonl is not None:
+        rp = args.voice_repair_jsonl
+        if not rp.is_file():
+            rp = pathlib.Path(
+                hf_hub_download(HF_REPO, "voice/datasets/v31_self_repair_14b.jsonl", local_dir=str(args.work_dir / "hf_cache"))
+            )
+        repair_rows = [json.loads(ln) for ln in rp.read_text("utf-8").splitlines() if ln.strip()]
+        n_rep = 0
+        for r in repair_rows:
+            d = str(r.get("draft", "")).strip()
+            t = str(r.get("target", "")).strip()
+            if d and t:
+                pairs.append(
+                    {
+                        "tag": "voice_self_repair" if r.get("need_repair") else "voice_repair_identity",
+                        "src": d,
+                        "instruction": VOICE_SELF_REPAIR_INSTRUCTION,
+                        "target": t,
+                    }
+                )
+                n_rep += 1
+        print(f"[DES-372 Mix] added {n_rep} voice self-repair/identity pairs (total={len(pairs)})", flush=True)
+
     lora_params = [p for m in attached.values() for p in (m.lora_A, m.lora_B)]
     print(
         f"[Stage B] {args.student_id} (4-bit parity layers={n_q}) | LoRA rank={args.rank} alpha={args.alpha} "
@@ -636,6 +688,42 @@ def main() -> None:
                 row[mode] = {"text": txt, "kept_tokens": kept, "clean": clean}
             probe_results.append(row)
 
+    repair_eval_summary: Dict[str, Any] = {}
+    if args.eval_repair_suite and args.eval_repair_suite.is_file():
+        eval_rows = [json.loads(ln) for ln in args.eval_repair_suite.read_text("utf-8").splitlines() if ln.strip()]
+        for m in attached.values():
+            m.enabled = True
+        pos_ok = pos_tot = neg_ok = neg_tot = 0
+        sample_misses: List[Dict[str, str]] = []
+        with torch.no_grad():
+            for row in eval_rows:
+                prompt = build_chatml_prompt(row["draft"], VOICE_SELF_REPAIR_INSTRUCTION)
+                enc = tok([prompt], return_tensors="pt").to(device)
+                in_len = int(enc["input_ids"].shape[1])
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    gen = student.generate(
+                        **enc, max_new_tokens=160, do_sample=False, eos_token_id=[eos_id, tok.eos_token_id]
+                    )
+                txt = tok.decode(gen[0, in_len:], skip_special_tokens=True).strip()
+                ok_c = all(k.lower() in txt.lower() for k in row.get("must_contain", []))
+                ok_nc = all(k.lower() not in txt.lower() for k in row.get("must_not_contain", []))
+                passed = ok_c and ok_nc and is_clean_rewrite(row["draft"], txt)
+                if row["need_repair"]:
+                    pos_tot += 1
+                    pos_ok += int(passed)
+                else:
+                    neg_tot += 1
+                    neg_ok += int(passed)
+                if not passed and len(sample_misses) < 12:
+                    sample_misses.append({"id": row["id"], "draft": row["draft"], "out": txt, "expected": row["expected"]})
+        repair_eval_summary = {
+            "pos_pass": f"{pos_ok}/{pos_tot}",
+            "neg_pass": f"{neg_ok}/{neg_tot}",
+            "total_pass": f"{pos_ok + neg_ok}/{pos_tot + neg_tot}",
+            "sample_misses": sample_misses,
+        }
+        print(f"[BLIND 100-CASE VOICE REPAIR EVAL] {repair_eval_summary['total_pass']} (pos={repair_eval_summary['pos_pass']}, neg={repair_eval_summary['neg_pass']})", flush=True)
+
     summary = {
         "base_val_nll": round(base_val_nll, 4),
         "best_lora_val_nll": round(best_nll, 4),
@@ -644,6 +732,7 @@ def main() -> None:
         "base_clean_probes": sum(1 for r in probe_results if r["base"]["clean"] and r["base"]["kept_tokens"]),
         "lora_clean_probes": sum(1 for r in probe_results if r["lora"]["clean"] and r["lora"]["kept_tokens"]),
         "total_probes": len(probe_results),
+        "voice_repair_eval_100": repair_eval_summary,
         "elapsed_s": round(time.perf_counter() - t0, 1),
         "probes": probe_results,
     }
