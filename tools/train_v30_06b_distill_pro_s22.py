@@ -26,7 +26,7 @@ import tempfile
 import time
 from typing import List, Tuple
 
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "0")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
@@ -104,6 +104,7 @@ def main() -> None:
     torch.cuda.manual_seed_all(args.seed)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     sys.path.insert(0, str(args.work_dir))
     from huggingface_hub import hf_hub_download, snapshot_download
     from qwen_asr.core.transformers_backend import Qwen3ASRForConditionalGeneration, Qwen3ASRProcessor  # type: ignore[import-not-found]
@@ -121,7 +122,12 @@ def main() -> None:
         golden_ckpt = pathlib.Path(
             hf_hub_download(HF_REPO, "voice/pro-1.7b/s2_2_q3_qat_fp16/model.safetensors", local_dir=str(args.work_dir / "hf_cache"))
         )
-    vocab_map = json.loads((args.work_dir / "vocab_map.json").read_text("utf-8"))
+    vmap_path = args.work_dir / "vocab_map.json"
+    if not vmap_path.is_file():
+        import shutil
+        dl_vm = hf_hub_download(HF_REPO, "voice/vocab_map.json", repo_type="model")
+        shutil.copy2(dl_vm, vmap_path)
+    vocab_map = json.loads(vmap_path.read_text("utf-8"))
     keep_ids = [int(x) for x in vocab_map["keep_ids"]]
     new_vocab = int(vocab_map.get("new_vocab_size", len(keep_ids)))
     sp = vocab_map["specials"]
