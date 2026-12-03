@@ -1432,21 +1432,13 @@ impl ChimeEngine {
             }
         }
         if best_idx > 0 && (best_score - base_score) >= HYSTERESIS_MARGIN {
-            let winner_text = variants[best_idx].text.clone();
-            cands[0].text.clone_from(&winner_text);
-            let mut seen_top = false;
-            cands.retain(|c| {
-                if c.text == winner_text {
-                    if seen_top {
-                        false
-                    } else {
-                        seen_top = true;
-                        true
-                    }
-                } else {
-                    true
-                }
-            });
+            let mut winner = variants[best_idx].clone();
+            let winner_text = winner.text.clone();
+            // Place the winning variant at Top-1 WITHOUT overwriting/erasing the original Top-1
+            // (so e.g. promoting `得` for `de` keeps `的` immediately accessible at Top-2!).
+            winner.score = cands[0].score + (best_score - base_score);
+            cands.retain(|c| c.text != winner_text);
+            cands.insert(0, winner);
         }
     }
 
@@ -4460,5 +4452,58 @@ mod tests {
         );
         let tab_resp = engine.process_key(sid, key(0, 0x30), 300);
         assert_eq!(tab_resp.committed_text, "天生我材必有用");
+    }
+
+    #[test]
+    fn test_polish_de_particles_preserves_original_top1_candidate() {
+        #[derive(Debug)]
+        struct PreferDeVerbReranker;
+        impl NeuralReranker for PreferDeVerbReranker {
+            fn score_batch(
+                &self,
+                _left_context: &str,
+                _app_bundle_id: &str,
+                candidates: &[Candidate],
+            ) -> Vec<f32> {
+                candidates
+                    .iter()
+                    .map(|c| match c.text.as_str() {
+                        "得" | "走得很快" => 1.0,
+                        "的" | "走的很快" => 0.2,
+                        _ => 0.0,
+                    })
+                    .collect()
+            }
+        }
+
+        let make_cand = |text: &str, score: f32| Candidate {
+            text: text.to_string(),
+            consumed_bytes: 2,
+            score,
+            kind: MatchKind::Exact,
+        };
+
+        // Single-char `de`: promoting `得` to Top-1 MUST keep `的` right at Top-2,
+        // NEVER erasing `的` from the candidate list.
+        let mut cands = vec![
+            make_cand("的", 10.0),
+            make_cand("得", 9.0),
+            make_cand("地", 8.0),
+            make_cand("德", 7.0),
+        ];
+        ChimeEngine::polish_top_candidate_de_particles("说", "com.tencent.xin", &PreferDeVerbReranker, &mut cands);
+        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["得", "的", "地", "德"]);
+
+        // Multi-char phrase: promoting swapped `走得很快` MUST also preserve original `走的很快`.
+        let mut phrase_cands = vec![make_cand("走的很快", 10.0), make_cand("走得很块", 8.0)];
+        ChimeEngine::polish_top_candidate_de_particles(
+            "他",
+            "com.tencent.xin",
+            &PreferDeVerbReranker,
+            &mut phrase_cands,
+        );
+        let phrase_texts: Vec<&str> = phrase_cands.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(phrase_texts, vec!["走得很快", "走的很快", "走得很块"]);
     }
 }
