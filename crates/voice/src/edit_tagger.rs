@@ -1022,7 +1022,45 @@ fn is_sub_span_grounded(span_atoms: &[String], entity: &str) -> bool {
         return false;
     }
     if entity_has_cjk {
-        return true;
+        let span_has_cjk = joined.chars().any(is_cjk);
+        let entity_has_ascii = entity.chars().any(|c| c.is_ascii_alphanumeric());
+        // Invariant 3: a pure-CJK entity (`是要`) MUST NEVER overwrite a pure-ASCII span
+        // (`rewrite`), and any CJK replacement requires phonetic or character grounding.
+        if !span_has_cjk && !entity_has_ascii {
+            return false;
+        }
+        if joined == entity {
+            return true;
+        }
+        if !PhoneticMemoryIndex::from_terms([entity])
+            .retrieve_for_draft(&joined, 1)
+            .is_empty()
+        {
+            return true;
+        }
+        let shared_cjk = joined
+            .chars()
+            .filter(|&c| is_cjk(c) && entity.chars().any(|ec| ec == c))
+            .count();
+        if shared_cjk >= 1 && joined.chars().filter(|&c| is_cjk(c)).count() >= 2 {
+            return true;
+        }
+        if entity_has_ascii {
+            let span_alnum: String = joined
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let ent_alnum: String = entity
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !span_alnum.is_empty() && span_alnum == ent_alnum {
+                return true;
+            }
+        }
+        return false;
     }
 
     let span_has_ascii = span_atoms
@@ -1542,19 +1580,34 @@ pub(crate) fn normalize_script_punctuation_and_spacing(input: &str) -> String {
         let nxt = chars[i + 1];
         if matches!(ch, ',' | '?' | '!' | ';') && nxt.is_ascii_alphabetic() {
             out.push(' ');
-        } else if ch == '.' && nxt.is_ascii_uppercase() {
-            // Insert space after `.` only when preceded by a multi-char ASCII word (`>= 2`
-            // alnum) or closing quote/paren (`"`, `'`, `)`) and followed by a TitleCase word
-            // (`Uppercase` + `lowercase`, e.g. `"yes".Although` -> `"yes". Although`), so
-            // acronyms (`U.S.`), versions (`v0.27`), and filenames (`agents.md`) stay intact.
-            let next_is_title_word = i + 2 < n && chars[i + 2].is_ascii_lowercase();
-            let prev_is_closing = i > 0 && matches!(chars[i - 1], '"' | '\'' | ')');
-            let prev_word_len = (0..i)
-                .rev()
-                .take_while(|&k| chars[k].is_ascii_alphanumeric())
-                .count();
-            if next_is_title_word && (prev_is_closing || prev_word_len >= 2) {
+        } else if ch == '.' && nxt.is_ascii_alphanumeric() {
+            // 1. Dotted single-letter abbreviations (`p.m.`, `a.m.`, `e.g.`, `i.e.`, `U.S.`)
+            //    followed by an English word (`3 p.m.tomorrow` -> `3 p.m. tomorrow`), without
+            //    splitting longer dotted acronyms (`U.S.A.`), filenames (`agents.md`), versions
+            //    (`v0.28`), or decimals (`3.14`).
+            let is_dotted_abbrev = i >= 3
+                && chars[i - 1].is_ascii_alphabetic()
+                && chars[i - 2] == '.'
+                && chars[i - 3].is_ascii_alphabetic()
+                && (i == 3 || !chars[i - 4].is_ascii_alphanumeric())
+                && !(i + 2 < n && chars[i + 2] == '.');
+            if is_dotted_abbrev && nxt.is_ascii_alphabetic() {
                 out.push(' ');
+            } else if nxt.is_ascii_uppercase() {
+                // 2. Insert space after `.` only when preceded by a multi-char ASCII word (`>= 2`
+                //    alnum) or closing quote/paren (`"`, `'`, `)`) and followed by a TitleCase word
+                //    (`Uppercase` + `lowercase`, e.g. `"yes".Although` -> `"yes". Although`), so
+                //    acronyms (`U.S.`), versions (`v0.27`), and filenames (`agents.md`) stay
+                //    intact.
+                let next_is_title_word = i + 2 < n && chars[i + 2].is_ascii_lowercase();
+                let prev_is_closing = i > 0 && matches!(chars[i - 1], '"' | '\'' | ')');
+                let prev_word_len = (0..i)
+                    .rev()
+                    .take_while(|&k| chars[k].is_ascii_alphanumeric())
+                    .count();
+                if next_is_title_word && (prev_is_closing || prev_word_len >= 2) {
+                    out.push(' ');
+                }
             }
         }
     }
@@ -1949,6 +2002,31 @@ mod tests {
             &["ML".to_string(), "Training".to_string()],
             "ML Training"
         ));
+        // #645: pure-CJK entity (`是要`) MUST NEVER overwrite pure-ASCII (`rewrite`) or an
+        // unrelated CJK span (`没有`), while phonetically grounded CJK repairs (`受精体` ->
+        // `瘦金体`, `低信原理` -> `第一性原理`) stay allowed.
+        assert!(!is_sub_span_grounded(&["rewrite".to_string()], "是要"));
+        assert!(!is_sub_span_grounded(
+            &["rewrite".to_string(), "呃".to_string()],
+            "是要"
+        ));
+        assert!(!is_sub_span_grounded(
+            &["没".to_string(), "有".to_string()],
+            "是要"
+        ));
+        assert!(is_sub_span_grounded(
+            &["受".to_string(), "精".to_string(), "体".to_string()],
+            "瘦金体"
+        ));
+        assert!(is_sub_span_grounded(
+            &[
+                "低".to_string(),
+                "信".to_string(),
+                "原".to_string(),
+                "理".to_string()
+            ],
+            "第一性原理"
+        ));
     }
 
     #[test]
@@ -1959,6 +2037,18 @@ mod tests {
                 r#"My thoughts of the candidate is a "yes".Although I have a little bit concern on the decisions that you use clickhouse，for the work，they do so"#
             ),
             r#"My thoughts of the candidate is a "yes". Although I have a little bit concern on the decisions that you use clickhouse, for the work, they do so"#
+        );
+        // #644: dotted time/Latin abbreviations (`p.m.`, `a.m.`, `e.g.`) preserve space before
+        // words
+        assert_eq!(
+            normalize_script_punctuation_and_spacing(
+                "let's do a meeting at 3 p.m.tomorrow afternoon, no, at 4 p.m."
+            ),
+            "let's do a meeting at 3 p.m. tomorrow afternoon, no, at 4 p.m."
+        );
+        assert_eq!(
+            normalize_script_punctuation_and_spacing("Meet at 9 a.m.in U.S.A.office, e.g.Room 2."),
+            "Meet at 9 a.m. in U.S.A. office, e.g. Room 2."
         );
         // Preserves filenames, versions, acronyms, and normal mixed Chinese punctuation
         assert_eq!(
