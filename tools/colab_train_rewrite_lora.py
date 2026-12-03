@@ -225,18 +225,28 @@ def hf_push(local_path: pathlib.Path, remote_path: str) -> None:
     print(f"[HF Push] {local_path.name} -> {HF_REPO}:{remote_path} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
 
-def build_chatml_prompt(selected_text: str, instruction: str) -> str:
-    instr = instruction.strip()
-    user_turn = (
-        f"Instruction: {instr}\n\nText:\n{selected_text}"
-        if instr
-        else f"Rewrite the following text cleanly:\n\n{selected_text}"
-    )
-    return (
-        f"<|im_start|>system\n{REWRITE_SYSTEM_PROMPT}<|im_end|>\n"
-        f"<|im_start|>user\n{user_turn}<|im_end|>\n"
-        f"<|im_start|>assistant\n<think>\n\n</think>\n"
-    )
+def build_chatml_prompt(
+    selected_text: str,
+    instruction: str,
+    follow_up_history: Optional[List[Dict[str, str]]] = None,
+) -> str:
+    def _initial_user_turn(sel: str, ins: str) -> str:
+        s = ins.strip()
+        return f"Instruction: {s}\n\nText:\n{sel}" if s else f"Rewrite the following text cleanly:\n\n{sel}"
+
+    parts = [f"<|im_start|>system\n{REWRITE_SYSTEM_PROMPT}<|im_end|>\n"]
+    if not follow_up_history:
+        parts.append(f"<|im_start|>user\n{_initial_user_turn(selected_text, instruction)}<|im_end|>\n")
+    else:
+        for idx, turn in enumerate(follow_up_history):
+            t_ins = str(turn.get("instruction", "")).strip()
+            t_out = str(turn.get("output", turn.get("response", ""))).strip()
+            u = _initial_user_turn(selected_text, t_ins) if idx == 0 else t_ins
+            parts.append(f"<|im_start|>user\n{u}<|im_end|>\n")
+            parts.append(f"<|im_start|>assistant\n<think>\n\n</think>\n{t_out}<|im_end|>\n")
+        parts.append(f"<|im_start|>user\n{instruction.strip()}<|im_end|>\n")
+    parts.append("<|im_start|>assistant\n<think>\n\n</think>\n")
+    return "".join(parts)
 
 
 def extract_protected_tokens(text: str) -> List[str]:
@@ -841,7 +851,25 @@ def main() -> None:
                 if not ln.strip():
                     continue
                 r = json.loads(ln)
-                mode = str(r.get("mode", "intra"))
+                if str(r.get("task", "")) == "multiturn_rewrite":
+                    sel = str(r.get("selected", "")).strip()
+                    hist = r.get("history") or []
+                    ins2 = str(r.get("instruction", "")).strip()
+                    out2 = str(r.get("output", "")).strip()
+                    if sel and hist and ins2 and out2:
+                        for _ in range(2):
+                            pairs.append(
+                                {
+                                    "tag": str(r.get("cat", "multiturn_rewrite")),
+                                    "src": sel,
+                                    "instruction": ins2,
+                                    "history": hist,
+                                    "target": out2,
+                                }
+                            )
+                            n_extra_pos += 1
+                    continue
+                mode = str(r.get("mode", "cancel_itn" if str(r.get("task", "")) == "voice_gate" else "intra"))
                 d = str(r.get("draft", "")).strip()
                 t = str(r.get("target", "")).strip()
                 if not d:
@@ -988,7 +1016,10 @@ def main() -> None:
     # Pre-tokenize dataset with exact response-only label masking
     encoded_samples: List[Tuple[List[int], List[int]]] = []
     for p in pairs:
-        p_ids = tok.encode(build_chatml_prompt(p["src"], p["instruction"]), add_special_tokens=False)
+        p_ids = tok.encode(
+            build_chatml_prompt(p["src"], p["instruction"], p.get("history")),
+            add_special_tokens=False,
+        )
         r_ids = tok.encode(p["target"], add_special_tokens=False) + [eos_id]
         if len(p_ids) + len(r_ids) > 768 or len(r_ids) < 2:
             continue

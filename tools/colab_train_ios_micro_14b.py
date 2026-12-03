@@ -482,11 +482,13 @@ def compute_distill_loss(
         idx_h = has_g.nonzero(as_tuple=False).squeeze(-1)
         sub_s = z_s_v[idx_h].gather(1, g_ids[idx_h]).masked_fill(~g_msk[idx_h], -1e4)
         sub_t = z_t_v[idx_h].gather(1, g_ids[idx_h]).masked_fill(~g_msk[idx_h], -1e4)
-        hom_loss = F.kl_div(
+        per_tok_hom = F.kl_div(
             F.log_softmax(sub_s, dim=-1),
             F.softmax(sub_t, dim=-1),
-            reduction="batchmean",
-        )
+            reduction="none",
+        ).sum(dim=-1)
+        w_h = g_w[idx_h]
+        hom_loss = (per_tok_hom * w_h).sum() / w_h.sum().clamp_min(1.0)
     else:
         hom_loss = z_s_v.sum() * 0.0
 
@@ -667,6 +669,12 @@ def main() -> None:
         help="Optional existing model.safetensors to warm-start from (Wave 2 QAT4 refinement)",
     )
     ap.add_argument(
+        "--anchor-kl-weight",
+        type=float,
+        default=0.0,
+        help="Optional frozen warm-start Self-KL anchor weight (locks general-domain basin during refinement)",
+    )
+    ap.add_argument(
         "--bilingual-focus",
         action="store_true",
         help="Mix HF chime_text_datasets_v13 + wave12 spoken/engineering bilingual lines into training blocks",
@@ -706,7 +714,12 @@ def main() -> None:
 
     # 1. Build / reuse curated 16,384 bilingual vocabulary
     vocab_path = args.work_dir / "vocab_16k.json"
-    if vocab_path.is_file():
+    warm_vocab_path = (args.warm_start.parent / "vocab.json") if args.warm_start is not None else None
+    if warm_vocab_path is not None and warm_vocab_path.is_file():
+        vocab = json.loads(warm_vocab_path.read_text("utf-8"))
+        vocab_path.write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
+        print(f"[vocab] exact warm-start vocab from {warm_vocab_path} ({len(vocab)} tokens)", flush=True)
+    elif vocab_path.is_file():
         vocab = json.loads(vocab_path.read_text("utf-8"))
         print(f"[vocab] reused {vocab_path} ({len(vocab)} tokens)", flush=True)
     else:
@@ -908,10 +921,20 @@ def main() -> None:
     )
     cfg.validate()
     student = ChimeIOS4LForCausalLM(cfg).to(device)
+    warm_start_sd_cpu: Optional[Dict[str, torch.Tensor]] = None
+    anchor_model: Optional[ChimeIOS4LForCausalLM] = None
     if args.warm_start is not None:
         assert args.warm_start.is_file(), f"warm-start checkpoint not found: {args.warm_start}"
-        load_clean_state_dict(student, load_file(str(args.warm_start)))
+        warm_start_sd_cpu = load_file(str(args.warm_start))
+        load_clean_state_dict(student, warm_start_sd_cpu)
         print(f"[warm-start] loaded clean weights from {args.warm_start}", flush=True)
+        if args.anchor_kl_weight > 0.0:
+            anchor_model = ChimeIOS4LForCausalLM(cfg).to(device)
+            load_clean_state_dict(anchor_model, warm_start_sd_cpu)
+            anchor_model.eval()
+            for p in anchor_model.parameters():
+                p.requires_grad_(False)
+            print(f"[warm-start] frozen anchor model enabled (anchor_kl_weight={args.anchor_kl_weight})", flush=True)
     attach_qat_wrappers(student, bits=4, group_size=64)
     qat_start_step = int(args.steps * args.qat_start_frac)
     set_qat_enabled(student, qat_start_step <= 0)  # Phase 1: BF16 KD; Phase 2 (or warm-start): QAT4
@@ -1059,6 +1082,22 @@ def main() -> None:
                 hom_weight=args.hom_weight,
                 snlm_lambda=args.snlm_lambda,
             )
+            if anchor_model is not None and args.anchor_kl_weight > 0.0:
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    a_logits = anchor_model(batch)[:, :-1, :]
+                vtok_a = valid_tok.reshape(-1)
+                if vtok_a.any():
+                    z_sa = s_logits.reshape(-1, len(vocab)).float()[vtok_a]
+                    z_aa = a_logits.reshape(-1, len(vocab)).float()[vtok_a]
+                    z_sa = z_sa.masked_fill(~valid_vocab_mask.unsqueeze(0), -1e4)
+                    z_aa = z_aa.masked_fill(~valid_vocab_mask.unsqueeze(0), -1e4)
+                    anchor_kl = F.kl_div(
+                        F.log_softmax(z_sa, dim=-1),
+                        F.softmax(z_aa, dim=-1),
+                        reduction="batchmean",
+                    )
+                    loss = loss + args.anchor_kl_weight * anchor_kl
+                    parts["akl"] = float(anchor_kl.detach().item())
             assert torch.isfinite(loss), f"NaN/Inf loss at step {step}: {parts}"
             (loss / args.grad_accum).backward()
             accum_loss += float(loss.detach().item()) / args.grad_accum
@@ -1145,8 +1184,32 @@ def main() -> None:
 
     # Strict reload round-trip verification before uploading
     verify_model = ChimeIOS4LForCausalLM(cfg).cpu()
-    load_clean_state_dict(verify_model, load_file(str(args.out_dir / "model.safetensors")))
+    best_sd_cpu = load_file(str(args.out_dir / "model.safetensors"))
+    load_clean_state_dict(verify_model, best_sd_cpu)
     print(f"[verify] clean reload OK! best={best_metrics}", flush=True)
+
+    # Export same-basin 50/50 Model Soup with warm-start checkpoint
+    if warm_start_sd_cpu is not None:
+        soup_sd: Dict[str, torch.Tensor] = {}
+        cos_vals: List[float] = []
+        for k, v_best in best_sd_cpu.items():
+            v_base = warm_start_sd_cpu[k].to(dtype=torch.float32)
+            v_new = v_best.to(dtype=torch.float32)
+            if v_new.ndim >= 2:
+                c = float(F.cosine_similarity(v_base.reshape(-1), v_new.reshape(-1), dim=0).item())
+                cos_vals.append(c)
+            soup_sd[k] = (0.5 * v_base + 0.5 * v_new).to(dtype=v_best.dtype)
+        mean_cos = sum(cos_vals) / max(1, len(cos_vals))
+        save_file(soup_sd, str(args.out_dir / "model_soup50.safetensors"))
+        soup_model = ChimeIOS4LForCausalLM(cfg).to(device)
+        load_clean_state_dict(soup_model, soup_sd)
+        soup_model.eval()
+        p_ok_s, p_tot_s = evaluate_homophone_probes(soup_model, tok, device)
+        print(
+            f"[soup50] saved model_soup50.safetensors (mean_weight_cos={mean_cos:.4f}, probes={p_ok_s}/{p_tot_s})",
+            flush=True,
+        )
+        del soup_model
 
     if not args.skip_hf_push:
         push_to_hf_hub(args.out_dir, args.hf_subdir)
