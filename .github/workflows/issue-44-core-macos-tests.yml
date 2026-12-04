@@ -1,0 +1,45 @@
+name: Issue 44 Core and macOS regression
+on:
+  push:
+    branches:
+      - ci/issue-44-core-macos-tests
+permissions:
+  contents: read
+jobs:
+  rust-core:
+    name: Complete Rust Core (no MLX)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9a5659f61c83c24154a3e61e8512f10dcc4112a7
+          persist-credentials: false
+      - name: Verify revision and toolchain
+        run: |
+          git rev-parse HEAD
+          rustc --version
+          cargo --version
+      - name: Run entire Core test suite
+        run: cargo test -p chime-core --no-default-features
+  macos-xctest:
+    name: macOS XCTest (project Makefile)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9a5659f61c83c24154a3e61e8512f10dcc4112a7
+          persist-credentials: false
+      - name: Verify revision and toolchain
+        run: |
+          git rev-parse HEAD
+          uname -m
+          sw_vers
+          xcodebuild -version
+          swift --version
+          rustc --version
+          cargo --version
+          mkdir -p /tmp/chime-mlx-metallib
+      - name: Run Chime macOS XCTest suite
+        run: make swift-test
