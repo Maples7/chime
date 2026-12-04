@@ -1,0 +1,26 @@
+name: Issue 44 Rust regression tests
+on:
+  push:
+    branches:
+      - ci/issue-44-rust-tests
+permissions:
+  contents: read
+jobs:
+  rust-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+      - name: Standalone punctuation regression
+        run: |
+          rustc --edition=2024 --test crates/core/src/punctuation.rs -o "$RUNNER_TEMP/chime-punctuation-tests"
+          "$RUNNER_TEMP/chime-punctuation-tests"
+      - name: Core engine corner quote regression
+        run: cargo test -p chime-core --no-default-features corner_quotes
