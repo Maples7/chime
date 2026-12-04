@@ -1,0 +1,86 @@
+name: Issue 44 macOS SQLite diagnostic
+on:
+  push:
+    branches:
+      - ci/issue-44-sqlite-diagnostic
+permissions:
+  contents: read
+jobs:
+  baseline:
+    name: Upstream baseline (unmodified make swift-test)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bb94806461ffb8ca27aa38e2d5e2ca5dace4dda0
+          persist-credentials: false
+      - name: Verify baseline revision and toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = "bb94806461ffb8ca27aa38e2d5e2ca5dace4dda0"
+          git rev-parse HEAD
+          uname -m
+          sw_vers
+          if [ -d /Applications/Xcode_16.4.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+      - name: Run unmodified upstream build and tests
+        run: |
+          xcodebuild -version
+          swift --version
+          rustc --version
+          mkdir -p /tmp/chime-mlx-metallib
+          make swift-test
+  sqlite-workaround:
+    name: PR head (explicit modern SQLite linkage)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9a5659f61c83c24154a3e61e8512f10dcc4112a7
+          persist-credentials: false
+      - name: Verify PR revision and toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = "9a5659f61c83c24154a3e61e8512f10dcc4112a7"
+          git rev-parse HEAD
+          uname -m
+          sw_vers
+          if [ -d /Applications/Xcode_16.4.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+      - name: Check SQLite library and SDK symbol
+        run: |
+          xcodebuild -version
+          swift --version
+          rustc --version
+          if ! brew list --versions sqlite; then brew install sqlite; fi
+          sqlite_prefix="$(brew --prefix sqlite)"
+          "$sqlite_prefix/bin/sqlite3" --version
+          test -f "$sqlite_prefix/lib/libsqlite3.dylib"
+          nm -gU "$sqlite_prefix/lib/libsqlite3.dylib" | grep '_sqlite3_set_clientdata'
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDK: $sdk"
+          grep -n '_sqlite3_set_clientdata' "$sdk/usr/lib/libsqlite3.tbd" || true
+          echo "SQLITE_PREFIX=$sqlite_prefix" >> "$GITHUB_ENV"
+      - name: Build Rust FFI against the same SQLite library
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          export CMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          export MLX_RS_METAL_PATH=/tmp/chime-mlx-metallib
+          export SQLITE3_LIB_DIR="$SQLITE_PREFIX/lib"
+          export SQLITE3_INCLUDE_DIR="$SQLITE_PREFIX/include"
+          export PKG_CONFIG_PATH="$SQLITE_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          mkdir -p "$MLX_RS_METAL_PATH"
+          pkg-config --modversion sqlite3
+          cargo build --locked --release -p chime-ffi
+          target="$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)"
+          echo "CHIME_CARGO_TARGET=$target" >> "$GITHUB_ENV"
+      - name: Run full macOS XCTest with explicit SQLite linkage
+        working-directory: macos
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          swift test -Xlinker "-L$SQLITE_PREFIX/lib" -Xlinker "-L$CHIME_CARGO_TARGET/release" -Xlinker -rpath -Xlinker "$SQLITE_PREFIX/lib" -Xlinker -w
+      - name: Verify checkout remains unchanged
+        if: always()
+        run: git diff --exit-code
